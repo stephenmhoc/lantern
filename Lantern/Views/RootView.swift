@@ -160,14 +160,25 @@ struct RootView: View {
     private var splitView: some View {
         NavigationSplitView(columnVisibility: $columns) {
             #if targetEnvironment(macCatalyst)
+            // The sidebar button right after the window's buttons, so it opens and closes the
+            // sidebar without moving the pointer: ours while the sidebar shows (the system's sits
+            // at the sidebar's far edge), the system's once it's hidden, which is in the same place.
+            // (A second item in the sidebar's part of the title bar crashes AppKit's toolbar layout
+            // on macOS 26, so New Chat stays the chat's.)
             macSidebar
+                .toolbar(removing: columns == .detailOnly ? nil : .sidebarToggle)
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button("Hide Sidebar", systemImage: "sidebar.left") { toggleSidebar() }.help("Hide Sidebar (⌃⌘S)")
+                    }
+                }
             #else
             sidebar
             #endif
         } detail: {
             chat
                 .toolbar {
-                    #if !targetEnvironment(macCatalyst)  // the Mac's own sidebar button stays in the title bar
+                    #if !targetEnvironment(macCatalyst)  // the Mac's sidebar button is the sidebar's (above)
                     if columns == .detailOnly {
                         ToolbarItem(placement: .topBarLeading) {
                             Button("Show Sidebar", systemImage: "sidebar.left") { toggleSidebar() }

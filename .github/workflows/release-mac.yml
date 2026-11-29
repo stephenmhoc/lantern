@@ -274,9 +274,15 @@ jobs:
 
       - name: Write the Appcast
         env:
+          GH_TOKEN: ${{ github.token }}
           RELEASE_NOTES: ${{ github.event.inputs.release_notes }}
         run: |
-          NOTES="${RELEASE_NOTES:-<p>Lantern $VERSION.</p>}"
+          # The update window shows what changed (release-notes/<version>.md), as HTML.
+          if [ -z "$RELEASE_NOTES" ]; then
+            RELEASE_NOTES=$(scripts/release-notes.sh --changes "$VERSION" \
+              | gh api markdown -F text=@- -f mode=gfm 2>/dev/null || echo "<p>Lantern $VERSION.</p>")
+          fi
+          NOTES="$RELEASE_NOTES"
           cat > build/appcast.xml <<EOF
           <?xml version="1.0" encoding="utf-8"?>
           <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
@@ -300,16 +306,22 @@ jobs:
           xmllint --noout build/appcast.xml
 
       # The release may already exist: the iOS release (release.yml) runs on the same tag.
+      # The notes are the iOS release's too (scripts/release-notes.sh): where to get each, what changed.
       - name: Publish the DMG and Zip
         env:
           GH_TOKEN: ${{ github.token }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
         run: |
+          TESTFLIGHT=$(IOS_BUNDLE_ID="$BUNDLE_ID" ruby Tools/app_store_connect_signing.rb public-link || true)
+          scripts/release-notes.sh "$VERSION" "$TESTFLIGHT" > "$RUNNER_TEMP/notes.md"
           if ! gh release view "$TAG" -R "$RELEASES_REPO" >/dev/null 2>&1; then
             gh release create "$TAG" -R "$RELEASES_REPO" --target "$GITHUB_SHA" \
-              --title "Lantern $VERSION" --notes "Lantern $VERSION." \
+              --title "Lantern $VERSION" --notes-file "$RUNNER_TEMP/notes.md" \
               || gh release view "$TAG" -R "$RELEASES_REPO" >/dev/null  # created meanwhile by the iOS release
           fi
           gh release upload "$TAG" "$DMG" "$ZIP" -R "$RELEASES_REPO" --clobber
+          gh release edit "$TAG" -R "$RELEASES_REPO" --notes-file "$RUNNER_TEMP/notes.md"
 
       # A fixed URL no other release can take over: a prerelease, so it's never "Latest" (which the
       # TestFlight refresh reads).

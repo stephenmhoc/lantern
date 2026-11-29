@@ -589,6 +589,9 @@ final class AssistantCell: UICollectionViewCell, UITextViewDelegate {
 
         var notes: [String] = []
         if let f = message.footnote { notes.append(ReplyFootnote.shown(f)) }
+        if UserDefaults.standard.bool(forKey: Engine.showStatsKey), let stats = message.metrics?.statsLine {
+            notes.append(stats)
+        }
         notes.removeAll(where: \.isEmpty)
         footnote.text = notes.joined(separator: " · ")
 

@@ -47,6 +47,8 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
     private var attachmentsBeforeEdit: [Attachment] = []
     private var draftSave: Task<Void, Never>?
     private var wasTyping = false
+    /// Settings › Show Reply Stats as the answers were last drawn.
+    private var showsStats = UserDefaults.standard.bool(forKey: Engine.showStatsKey)
 
     init(conversation: Conversation, engine: Engine) {
         self.conversation = conversation
@@ -73,6 +75,8 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(defaultsChanged), name: UserDefaults.didChangeNotification, object: nil)
 
         // Messages keep to `columnInsets`. Cells add no side margins of their own.
         let layout = UICollectionViewCompositionalLayout { [weak self] _, environment in
@@ -403,6 +407,19 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
         composer.attachments = m.attachments ?? []
         composer.textView.becomeFirstResponder()
         refreshEditingCells()
+    }
+
+    /// Show Reply Stats flipped in Settings: the answers' footnotes again.
+    @objc private func defaultsChanged() {
+        let shows = UserDefaults.standard.bool(forKey: Engine.showStatsKey)
+        guard shows != showsStats else { return }
+        showsStats = shows
+        DispatchQueue.main.async { [weak self] in
+            guard let self, isViewLoaded else { return }
+            var snapshot = dataSource.snapshot()
+            snapshot.reconfigureItems(snapshot.itemIdentifiers.filter { self.message($0)?.isUser == false })
+            dataSource.apply(snapshot, animatingDifferences: false)
+        }
     }
 
     private func cancelEditing() {

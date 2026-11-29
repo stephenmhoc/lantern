@@ -40,6 +40,7 @@ struct SettingsView: View {
     @Environment(ModelStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     @AppStorage(Engine.customPromptKey) private var customPrompt = ""
+    @AppStorage(Engine.showStatsKey) private var showStats = false
     /// The Tavily key as typed; saved to the Keychain as it changes.
     @State private var searchKey = WebSearcher.storedKey ?? ""
     /// Whether iCloud is signed in, for the chats' sync (nil until known).
@@ -89,11 +90,19 @@ struct SettingsView: View {
                     LabeledContent {
                         Text(customPrompt.isEmpty || Engine.customInstructions == nil ? "Default" : "Custom")
                     } label: {
-                        Label("Instructions", systemImage: "text.quote")
+                        Label("Personalization", systemImage: "person.text.rectangle")
                     }
                 }
             } footer: {
-                Text("What the model is told at the start of every new chat.")
+                Text("Your instructions: what the model is told at the start of every new chat.")
+            }
+
+            Section {
+                Toggle(isOn: $showStats) {
+                    Label("Show Reply Stats", systemImage: "gauge.with.dots.needle.33percent")
+                }
+            } footer: {
+                Text("Under each answer: the tokens it wrote, how fast, how long it took, and how much of the chat's context is used.")
             }
 
             Section {

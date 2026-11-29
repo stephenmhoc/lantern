@@ -85,6 +85,11 @@ Debug launch arguments (`DebugLaunch.swift`): `-model e2b|e4b`, `-seedChats`,
 `open -n --stdout <log> <Lantern.app> --args …` (e.g. `-role serve -e2e -mac`), not its binary: run
 from a shell, the CloudKit store's setup waits forever on RunningBoard.
 
+Releases: write `release-notes/<version>.md` (a few bullets a user cares about), commit, tag
+`v<version>`. Both workflows publish the same GitHub release body from it
+(`scripts/release-notes.sh`: the DMG and TestFlight links, then What's new), and it's TestFlight's
+What to Test and the Mac's update notes.
+
 The Mac release: `.github/workflows/release-mac.yml` (tags `v*`, beside the iOS `release.yml`):
 Developer ID archive with the profile from `Tools/app_store_connect_signing.rb prepare-mac`,
 `scripts/mac-sign.sh` (inside-out re-sign and checks), notarized with the ASC key, DMG and zip on
@@ -138,6 +143,8 @@ DEVELOPER_ID_CERT_PASSWORD and SPARKLE_PRIVATE_KEY.
 - **An unpaired Mac is never selected.** `Conversation.answeringMode` is what answers: a chat
   stored as `mac` answers on this device while no Mac is paired, and the picker's Mac row then
   leads to Settings (on a Mac, always `mac`, with a banner until it can answer). Use `answeringMode`, not `mode`, to decide where a reply goes.
+- **Reply stats are opt-in** (Settings › Show Reply Stats, `Engine.showStatsKey`): tokens,
+  tok/s, time and context from `ReplyMetrics`, appended to the footnote when drawn, never stored in it.
 - **Per-model settings live in `CatalogModel`.** E2B/E4B: lazy embeddings, F16 cache.
 - **llama.cpp is pinned** in `scripts/fetch-llama.sh`. Before moving the pin or touching
   `LlamaModel.run`/`reuse`, run the smoke test on each Gemma (`--state`, `--think --stop`, with

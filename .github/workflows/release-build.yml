@@ -254,19 +254,27 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_NOTES_INPUT: ${{ github.event.inputs.release_notes }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
         run: |
-          RELEASE_NOTES="$RELEASE_NOTES_INPUT"
-          if [ -z "$RELEASE_NOTES" ]; then
-            RELEASE_NOTES="Uploaded build ${BUILD_NUMBER} to TestFlight."
+          # Where to get it (the Mac's DMG, the TestFlight link), then release-notes/<version>.md,
+          # unless notes were typed when running the workflow by hand.
+          TESTFLIGHT=$(ruby Tools/app_store_connect_signing.rb public-link || true)
+          if [ -n "$RELEASE_NOTES_INPUT" ]; then
+            printf '%s\n' "$RELEASE_NOTES_INPUT" > "$RUNNER_TEMP/notes.md"
+          else
+            scripts/release-notes.sh "$VERSION" "$TESTFLIGHT" > "$RUNNER_TEMP/notes.md"
           fi
 
+          # The Mac release may have made it first: then only the IPA and the same notes.
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$IPA_PATH" --clobber
+            gh release edit "$TAG" --notes-file "$RUNNER_TEMP/notes.md"
           else
             gh release create "$TAG" "$IPA_PATH" \
               --target "$GITHUB_SHA" \
               --title "Lantern $VERSION" \
-              --notes "$RELEASE_NOTES"
+              --notes-file "$RUNNER_TEMP/notes.md"
           fi
 
       # A rejected submission mustn't fail a release that's already in TestFlight, and
@@ -276,8 +284,11 @@ jobs:
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
-          TEST_NOTES: ${{ github.event.inputs.release_notes }}
-        run: ruby Tools/app_store_connect_signing.rb distribute
+          TEST_NOTES_INPUT: ${{ github.event.inputs.release_notes }}
+        run: |
+          # What to Test: what changed, as plain text.
+          TEST_NOTES="${TEST_NOTES_INPUT:-$(scripts/release-notes.sh --changes "$VERSION" | sed 's/\*\*//g')}" \
+            ruby Tools/app_store_connect_signing.rb distribute
 
       - name: Upload Archive Artifact
         uses: actions/upload-artifact@v4

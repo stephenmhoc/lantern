@@ -526,6 +526,19 @@ def distribute
   puts "Submitted the build for Beta App Review"
 end
 
+# The TestFlight public link of the app's first external group that has one, for the release
+# notes; nothing (and success) when there is none, so a release never fails over it.
+def public_link
+  client = AppStoreConnectClient.new
+  app_id = find_app(client)
+  groups = client.get("/v1/apps/#{app_id}/betaGroups?limit=200").fetch("data")
+  link = groups.map { |g| g.fetch("attributes") }
+               .find { |a| !a["isInternalGroup"] && a["publicLinkEnabled"] && a["publicLink"] }
+  puts link["publicLink"] if link
+rescue StandardError => e
+  warn "No TestFlight link: #{e.message}"
+end
+
 case ARGV.fetch(0, "prepare")
 when "prepare"
   prepare
@@ -535,9 +548,11 @@ when "wait"
   wait_for_processing
 when "distribute"
   distribute
+when "public-link"
+  public_link
 when "create-distribution-cert"
   create_distribution_cert
 else
-  warn "Usage: #{File.basename($PROGRAM_NAME)} [prepare|prepare-mac|create-distribution-cert|wait|distribute]"
+  warn "Usage: #{File.basename($PROGRAM_NAME)} [prepare|prepare-mac|create-distribution-cert|wait|distribute|public-link]"
   exit 1
 end

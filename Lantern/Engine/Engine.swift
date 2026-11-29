@@ -269,6 +269,15 @@ final class Engine {
         metrics.cutOff = cutOff?.rawValue
         metrics.stopped = stats == nil && error == nil ? true : nil
         if pair != nil, let id = comparing?.id { metrics.compareID = id }
+        // The numbers Settings › Show Reply Stats puts under the answer.
+        if let stats {
+            metrics.promptTokens = stats.promptTokens
+            metrics.reusedTokens = live.mode == .mac ? nil : stats.reusedTokens
+            metrics.generatedTokens = stats.generatedTokens
+            metrics.generateSeconds = stats.generateSeconds
+            metrics.tokensPerSecond = stats.generateSeconds > 0 ? stats.tokensPerSecond : nil
+            metrics.totalSeconds = Date().timeIntervalSince(live.started)
+        }
         write(live, to: conversation, finished: true) {
             $0.footnote = parts.joined(separator: " · ")
             $0.error = error?.localizedDescription
@@ -333,6 +342,9 @@ final class Engine {
     /// The user's own instructions for new chats (Settings > Personalization), in place of the
     /// default ones; empty for the default.
     nonisolated static let customPromptKey = "customPrompt"
+
+    /// Settings › Show Reply Stats: tokens, tokens per second, time and context under each answer.
+    nonisolated static let showStatsKey = "chat.showStats"
 
     /// The default instructions, as the Personalization page shows them to start from.
     nonisolated static let defaultInstructions = """

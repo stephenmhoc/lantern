@@ -163,6 +163,12 @@ enum DebugLaunch {
         searched.content = "A sourdough loaf stays good for **three to five days** at room temperature. Its acidity slows both staling and mould, so it outlasts most yeasted breads."
         searched.footnote = device
         searched.metrics = ReplyMetrics(modeRaw: Mode.device.rawValue, modelTitle: device)
+        // What Show Reply Stats shows.
+        searched.metrics?.promptTokens = 1_284
+        searched.metrics?.generatedTokens = 46
+        searched.metrics?.generateSeconds = 1.9
+        searched.metrics?.tokensPerSecond = 24.2
+        searched.metrics?.totalSeconds = 4.6
 
         let compareID = UUID()
         var a = ReplyMetrics(modeRaw: Mode.device.rawValue, modelTitle: device)

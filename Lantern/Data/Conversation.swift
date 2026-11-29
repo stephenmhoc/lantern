@@ -291,7 +291,9 @@ nonisolated struct ReplyMetrics: Codable, Hashable, Sendable {
     /// comparison of one model with thinking on and off.
     var labeledTitle: String { thinking == true ? "\(modelTitle) · Thinking" : modelTitle }
 
-    // MARK: No longer recorded
+    // MARK: Reply stats
+    // `promptTokens`, `reusedTokens`, `generatedTokens`, `generateSeconds`, `tokensPerSecond` and
+    // `totalSeconds` are recorded again (2.0.2), for Settings › Show Reply Stats; the rest no longer are.
 
     /// Loading the model before the reply could start (on device, or Ollama's load on the Mac).
     /// About 0 when it was already loaded. Never included in the first-token times or tokens/s.
@@ -326,6 +328,19 @@ nonisolated struct ReplyMetrics: Codable, Hashable, Sendable {
     var route: String?
     /// Mac only: Ollama's own `total_duration` (load, read and generate on the Mac, no network).
     var serverSeconds: Double?
+
+    /// "412 tokens · 24 tok/s · 3,516 in context": what Show Reply Stats adds under an answer.
+    /// Nil for a reply without them (stopped, failed, or from 2.0.0–2.0.1).
+    var statsLine: String? {
+        guard let generatedTokens else { return nil }
+        var parts = ["\(generatedTokens.formatted()) tokens"]
+        if let tokensPerSecond, tokensPerSecond > 0 {
+            parts.append("\(tokensPerSecond.formatted(.number.precision(.fractionLength(tokensPerSecond < 10 ? 1 : 0)))) tok/s")
+        }
+        if let totalSeconds { parts.append("\(totalSeconds.formatted(.number.precision(.fractionLength(1)))) s") }
+        if let promptTokens { parts.append("\((promptTokens + generatedTokens).formatted()) in context") }
+        return parts.joined(separator: " · ")
+    }
 }
 
 /// What went wrong with a reply, so the chat can offer something better than the message alone.
