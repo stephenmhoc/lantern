@@ -158,13 +158,18 @@ jobs:
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
         run: |
           ruby Tools/app_store_connect_signing.rb prepare-mac
-          PROFILE_UUID=$(security cms -D -i "$MAC_PROFILE_PATH" | plutil -extract UUID raw -o - -)
+          # Its GITHUB_ENV lines only reach later steps: the path it writes to, and the name in it.
+          PROFILE_PATH="$RUNNER_TEMP/mac.provisionprofile"
+          PROFILE_PLIST="$RUNNER_TEMP/mac-profile.plist"
+          security cms -D -i "$PROFILE_PATH" > "$PROFILE_PLIST"
+          PROFILE_UUID=$(plutil -extract UUID raw -o - "$PROFILE_PLIST")
+          PROFILE_NAME=$(plutil -extract Name raw -o - "$PROFILE_PLIST")
           for dir in "$HOME/Library/MobileDevice/Provisioning Profiles" "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"; do
             mkdir -p "$dir"
-            cp "$MAC_PROFILE_PATH" "$dir/$PROFILE_UUID.provisionprofile"
+            cp "$PROFILE_PATH" "$dir/$PROFILE_UUID.provisionprofile"
           done
           echo "MAC_PROFILE_UUID=$PROFILE_UUID" >> "$GITHUB_ENV"
-          echo "Profile: $MAC_PROFILE_NAME ($PROFILE_UUID)"
+          echo "Profile: $PROFILE_NAME ($PROFILE_UUID)"
 
       - name: Resolve Swift Packages
         run: |
