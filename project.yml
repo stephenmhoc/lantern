@@ -109,6 +109,10 @@ targets:
           # iPhone and iPad keep one window.
           if [ "${IS_MACCATALYST:-NO}" = YES ]; then
             plutil -replace UIApplicationSceneManifest.UIApplicationSupportsMultipleScenes -bool YES "${TARGET_BUILD_DIR}/${INFOPLIST_PATH}"
+            # The bundled bridge's version: a bridge still running from an older Lantern is
+            # restarted (MacServer.bundledBridgeVersion).
+            bridge_version=$(sed -n 's/^const version = "\(.*\)"$/\1/p' "$SRCROOT/Bridge/bridge.go")
+            plutil -replace LanternBridgeVersion -string "$bridge_version" "${TARGET_BUILD_DIR}/${INFOPLIST_PATH}"
           fi
     settings:
       base:

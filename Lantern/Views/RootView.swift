@@ -11,7 +11,6 @@ struct RootView: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.openWindow) private var openWindow
-    @Environment(\.colorSchemeContrast) private var contrast
     @Query(sort: \Conversation.lastActive, order: .reverse) private var conversations: [Conversation]
     @State private var selection: Conversation?
     @State private var started = false
@@ -86,9 +85,8 @@ struct RootView: View {
         } message: { _ in
             Text("This can't be undone.")
         }
-        .environment(\.showModel, OpenSheetAction { showSettings(.model) })
+        .environment(\.showModel, OpenSheetAction { showSettings(.models) })
         .environment(\.showSettings, OpenSheetAction { showSettings() })
-        .environment(\.showMacSettings, OpenSheetAction { showSettings(.mac) })
         .environment(\.openChat, OpenChatAction { selection = $0 })
         .focusedSceneValue(\.sceneActions, sceneActions)
         .onAppear(perform: start)
@@ -143,34 +141,34 @@ struct RootView: View {
     private var splitView: some View {
         NavigationSplitView(columnVisibility: $columns) {
             #if targetEnvironment(macCatalyst)
-            // The sidebar button right after the window's buttons, so it opens and closes the
-            // sidebar without moving the pointer: ours while the sidebar shows (the system's sits
-            // at the sidebar's far edge), the system's once it's hidden, which is in the same place.
-            // New Chat at the sidebar's trailing edge, a toolbar item of its own (only images draw
-            // there, and nothing else in the title bar takes a click).
+            // The sidebar's part of the title bar has only the system's sidebar button: any item of
+            // ours there crashes AppKit's toolbar layout on macOS 26 as the sidebar hides or shows
+            // (a constraint outside its item group).
             macSidebar
-                .toolbar(removing: columns == .detailOnly ? nil : .sidebarToggle)
-                .toolbar {
-                    ToolbarItem(placement: .topBarLeading) {
-                        Button("Hide Sidebar", systemImage: "sidebar.left") { toggleSidebar() }.help("Hide Sidebar (⌃⌘S)")
-                    }
-                    ToolbarItem(placement: .topBarTrailing) { macNewChatButton }
-                }
             #else
             sidebar
             #endif
         } detail: {
             chat
+                // The iPad: the title after the leading items (the sidebar button and New Chat).
+                .toolbarRole(.editor)
                 .toolbar {
-                    // The sidebar has New Chat while it shows (the Mac's in its part of the title bar).
+                    #if targetEnvironment(macCatalyst)
+                    // New Chat at the chat's trailing edge, always there: added and removed with the
+                    // sidebar, it trips the same AppKit crash. (Only the system's sidebar button
+                    // can come before the window's title: AppKit puts every other item after it,
+                    // whatever SwiftUI's placement.)
+                    ToolbarItem(placement: .topBarTrailing) { newChatButton }
+                    #else
+                    // The sidebar has New Chat while it shows. Hidden, the chat's leading items are
+                    // the sidebar button and New Chat, then its title.
                     if columns == .detailOnly {
-                        #if !targetEnvironment(macCatalyst)  // the Mac's sidebar button is the sidebar's (above)
                         ToolbarItem(placement: .topBarLeading) {
                             Button("Show Sidebar", systemImage: "sidebar.left") { toggleSidebar() }
                         }
-                        #endif
-                        ToolbarItem(placement: .topBarTrailing) { newChatButton.help("New Chat (⌘N)") }
+                        ToolbarItem(placement: .topBarLeading) { newChatButton }
                     }
+                    #endif
                 }
         }
     }
@@ -182,23 +180,12 @@ struct RootView: View {
         }
     }
 
-    #if targetEnvironment(macCatalyst)
-    /// The Mac's New Chat, in the sidebar's part of the title bar at its trailing edge: the iPad's
-    /// amber circle at title-bar size, in the toolbar's glass. A toolbar item on the Mac is AppKit's
-    /// and draws only an image (a SwiftUI view in it is reduced to its first one; an SF Symbol is
-    /// redrawn in AppKit's colours), so the circle and its glyph are drawn into a bitmap.
-    private var macNewChatButton: some View {
-        Button { newChat() } label: {
-            Label { Text("New Chat") } icon: { Image(uiImage: AmberCircleImage.newChat(highContrast: contrast == .increased)) }
-        }
-        .help("New Chat (⌘N)")
-    }
-    #endif
-
-    /// Nothing to do on the new-chat page itself.
+    /// New Chat in a toolbar: the chat's on the Mac, and on the iPad with the sidebar hidden. Nothing
+    /// to do on the new-chat page itself.
     private var newChatButton: some View {
         Button("New Chat", systemImage: "square.and.pencil") { newChat() }
             .disabled(selection?.messages.isEmpty ?? false)
+            .help("New Chat (⌘N)")
     }
 
     // MARK: - iPhone side panel
@@ -219,9 +206,10 @@ struct RootView: View {
                             Button("Chats and Settings", systemImage: "sidebar.left") { setDrawer(true) }
                                 .overlay(alignment: .topTrailing) { if needsAttention { attentionBadge } }
                         }
-                        // The drawer has its own New Chat at its far right: one at a time.
+                        // Beside the drawer's button, as on the iPad with its sidebar hidden. The
+                        // drawer has its own: one at a time.
                         if !drawerOpen {
-                            ToolbarItem(placement: .topBarTrailing) { newChatButton }
+                            ToolbarItem(placement: .topBarLeading) { newChatButton }
                         }
                     }
                 }
@@ -340,8 +328,8 @@ struct RootView: View {
 
     #if targetEnvironment(macCatalyst)
     /// The Mac's sidebar is the system's: a sidebar list with its own selection, the search field
-    /// and the sidebar button where a Mac app has them. Settings is in the app menu, New Chat in
-    /// the title bar at the sidebar's trailing edge.
+    /// and the sidebar button where a Mac app has them. Settings is in the app menu, New Chat at the
+    /// chat's leading edge in the title bar.
     private var macSidebar: some View {
         let byID = Dictionary(conversations.map { ($0.persistentModelID, $0) }, uniquingKeysWith: { a, _ in a })
         let picked = Binding<Conversation?>(
@@ -392,33 +380,13 @@ struct RootView: View {
                 Image(systemName: "flame.fill").foregroundStyle(.tint).accessibilityHidden(true)
                 Text("Lantern").font(.title3.weight(.bold)).accessibilityAddTraits(.isHeader)
                 Spacer()
+                // Glass buttons, like Settings at the bottom. ⌘N lives in the menu bar
+                // (LanternCommands), so it works with the sidebar hidden. On the new chat already,
+                // New Chat just puts the drawer away.
                 if isWide {
-                    Button("Hide Sidebar", systemImage: "sidebar.left") { toggleSidebar() }
-                        .labelStyle(.iconOnly)
-                        .font(.title3)
-                        .frame(minWidth: 44, minHeight: 44)
-                        .contentShape(.rect)
-                        .buttonStyle(.borderless)
-                        .tint(.primary)
+                    headerButton("Hide Sidebar", systemImage: "sidebar.left") { toggleSidebar() }
                 }
-                // ⌘N lives in the menu bar (LanternCommands), so it works with the sidebar hidden.
-                // On the new chat already, it just puts the drawer away.
-                Button { newChat() } label: {
-                    Image(systemName: "square.and.pencil")
-                        .font(.system(size: 17, weight: .semibold))
-                        // Black on the amber: white on it is about 2.3:1, black about 9:1, in light
-                        // and dark mode alike (the fill doesn't change).
-                        .foregroundStyle(.black)
-                        .offset(x: 1, y: -1)  // the pencil's optical centre
-                        .frame(width: 36, height: 36)
-                        .modifier(AmberGlassCircle())
-                        .frame(width: 44, height: 44)
-                        .contentShape(.circle)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("New Chat")
-                .hoverEffect(.lift)
-                .padding(.trailing, -4)
+                headerButton("New Chat", systemImage: "square.and.pencil") { newChat() }
             }
             .frame(minHeight: 44)
             HStack(spacing: 6) {
@@ -441,6 +409,17 @@ struct RootView: View {
         .padding(.horizontal, 16)
         .padding(.top, isWide ? 4 : 8)
         .padding(.bottom, 8)
+    }
+
+    private func headerButton(_ title: String, systemImage: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: systemImage)
+                .labelStyle(.iconOnly)
+                .font(.title3)
+                .frame(width: 28, height: 28)
+        }
+        .modifier(RoundGlass(prominent: false))
+        .tint(.primary)
     }
 
     /// Settings on the left (badged when it needs a look), as a round glass button.
@@ -592,7 +571,7 @@ struct RootView: View {
         #endif
         newChat()
         #if targetEnvironment(macCatalyst)
-        // A Mac has no model to download here: its bridge runs its models (Settings › Model).
+        // A Mac has no model to download here: its bridge runs its models (Settings › Models).
         MacServer.shared.resume(engine)
         MacUpdater.start()
         #else
@@ -687,6 +666,7 @@ struct RootView: View {
             settings: { showSettings($0) },
             sheet: { sheet = $0 },
             sidebar: { if isWide { columns = .all } else { setDrawer(true) } },
+            toggleSidebar: { toggleSidebar() },
             search: { query = $0 },
             open: { title in if let c = conversations.first(where: { $0.title == title }) { selection = c } })
     }
@@ -752,46 +732,6 @@ private struct SidebarRowStyle: ButtonStyle {
             .onHover { hovering = $0 }
     }
 }
-
-/// The iPhone and iPad New Chat button's circle: the amber accent as glass on iOS 26, filled before.
-private struct AmberGlassCircle: ViewModifier {
-    func body(content: Content) -> some View {
-        if #available(iOS 26, *) {
-            content
-                .background(Color.accentColor, in: .circle)
-                .glassEffect(.regular.tint(.accentColor).interactive(), in: .circle)
-        } else {
-            content.background(Color.accentColor, in: .circle)
-        }
-    }
-}
-
-#if targetEnvironment(macCatalyst)
-/// The amber circle with a black glyph, as an image for the Mac's title bar (`macNewChatButton`).
-/// The amber is the same in light and dark mode; Increase Contrast has a deeper one.
-@MainActor enum AmberCircleImage {
-    private static var cache: [Bool: UIImage] = [:]
-
-    static func newChat(highContrast: Bool) -> UIImage {
-        if let image = cache[highContrast] { return image }
-        let side: CGFloat = 28
-        let traits = UITraitCollection(accessibilityContrast: highContrast ? .high : .normal)
-        let amber = (UIColor(named: "AccentColor") ?? .orange).resolvedColor(with: traits)
-        let glyph = UIImage(systemName: "square.and.pencil", withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold))?
-            .withTintColor(.black, renderingMode: .alwaysOriginal)  // white on the amber is about 2.3:1
-        let image = UIGraphicsImageRenderer(size: CGSize(width: side, height: side)).image { _ in
-            amber.setFill()
-            UIBezierPath(ovalIn: CGRect(x: 0, y: 0, width: side, height: side)).fill()
-            if let glyph {
-                // Centred, nudged to the pencil's optical centre.
-                glyph.draw(at: CGPoint(x: (side - glyph.size.width) / 2 + 0.5, y: (side - glyph.size.height) / 2 - 0.5))
-            }
-        }.withRenderingMode(.alwaysOriginal)
-        cache[highContrast] = image
-        return image
-    }
-}
-#endif
 
 /// A round button: glass on iOS 26 (prominent glass in the accent colour for the main action),
 /// bordered before.

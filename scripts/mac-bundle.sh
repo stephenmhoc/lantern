@@ -57,6 +57,14 @@ case "$PRODUCT_BUNDLE_IDENTIFIER" in
       -c "Add :EnvironmentVariables:LANTERN_BRIDGE_DIR string $HOME/Library/Application Support/Lantern Dev/Bridge" "$plist"
     if [ "${LANTERN_DEV_UPSTREAM:-}" = none ]; then
       /usr/libexec/PlistBuddy -c "Add :EnvironmentVariables:LANTERN_SPLASH_PORT string 11481" "$plist"
+      # LANTERN_DEV_SPLASH_BIN and LANTERN_DEV_BREW_BIN stand in for splash and brew (a path
+      # that doesn't exist: a Mac without them).
+      for v in SPLASH BREW; do
+        eval "path=\${LANTERN_DEV_${v}_BIN:-}"
+        if [ -n "$path" ]; then
+          /usr/libexec/PlistBuddy -c "Add :EnvironmentVariables:LANTERN_${v}_BIN string $path" "$plist"
+        fi
+      done
     else
       /usr/libexec/PlistBuddy -c "Add :EnvironmentVariables:LANTERN_BRIDGE_UPSTREAM string ${LANTERN_DEV_UPSTREAM:-http://127.0.0.1:8000}" "$plist"
     fi

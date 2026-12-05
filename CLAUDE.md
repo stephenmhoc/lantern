@@ -4,7 +4,7 @@ An assistant that keeps working in an internet or power outage. iPhone and iPad,
 Mac through Mac Catalyst (the same target; see The Mac). Swift 6 with MainActor default isolation, SwiftData. Lantern 2.0 is deliberately small: few features, each
 finished. When in doubt, delete.
 
-Every chat is answered by the one model picked in Settings › Model (`ModelSelection`, UserDefaults
+Every chat is answered by the one model picked in Settings › Models (`ModelSelection`, UserDefaults
 `model.selection`): per device, never synced. The places it can be:
 
 - **This device's Gemmas** (`ModelStore`, iPhone and iPad): the ones its memory runs
@@ -19,7 +19,7 @@ Every chat is answered by the one model picked in Settings › Model (`ModelSele
 - **This Mac** (Catalyst, `MacLink(slot: .own)`): the Mac's own bridge and Splash, on 127.0.0.1.
 
 A Mac serves one model at a time from the bridge's catalog (Inkling 2 Mini, Qwen 4 35B-A3B):
-picking another of its models in Settings › Model switches it for every device that uses it.
+picking another of its models in Settings › Models switches it for every device that uses it.
 Thinking follows the model's listed `thinking` flag ("high", or "none", which the bridge makes
 "minimal"). The bridge's 503 and the catalog's `loading` mean Splash is starting a model: shown as
 such, rechecked. Pairing (`MacPairing`) is by the QR code's link or by the code it shows, typed and
@@ -48,13 +48,18 @@ Apple Intelligence only names chats (`ChatTitler`).
 - `Lantern/Data`: `Conversation` (the one stored model) and `ChatStore` (its container).
 - `Lantern/Compare`: `CompareView`, two answers side by side with Continue With.
 - `Lantern/Views`: `RootView` (one window: sidebar column on iPad, drawer on iPhone; chats with
-  search, Rename and Delete by swipe or menu; New Chat at the sidebar's top right), `ModelsView`
-  (Settings › Model: every model on this device and the Macs, downloads, picking),
-  `ModelSetupView` (the welcome only), `SettingsView` (the model, the Mac, the masked
-  Tavily key, Instructions, the build's expiry), `PersonalizationView`, `Computers/` (Settings › Mac: the paired Mac, or pairing;
+  search, Rename and Delete by swipe or menu; New Chat, a plain glass `square.and.pencil`, at the
+  sidebar's top right and, with it hidden, beside its button; on the Mac at the chat's trailing edge,
+  since AppKit crashes on our items in the sidebar's part and puts them after the title), `ModelsView`
+  (Settings › Models: every model on this device and the Macs, downloads, picking; on a Mac,
+  On This Mac is never blank: built-in rows until the bridge answers, and the Splash row),
+  `ModelSetupView` (the welcome only), `SettingsView` (`SettingsPage`; three parts: General, the
+  masked Tavily key, Personalization, Show Reply Stats, iCloud; Models; Connections, the Mac and
+  Tailscale; the sheet's root lists them with their values, then the build and its expiry),
+  `PersonalizationView`, `Computers/` (Settings › Connections: the paired Mac, or pairing;
   `MacSectionStatus`, a Mac's problem with its one fix),
   `LanternCommands` (the iPad menu bar, `BuildExpiry`), `DebugLaunch` (launch arguments, the e2e).
-- `Lantern/Mac` (Catalyst only): `MacServer`, `MacSettings`, `SettingsWindow`, `MacUpdater`. `MacSupport/` is a bundle loaded at launch for AppKit and Sparkle (`MacSupportAPI`).
+- `Lantern/Mac` (Catalyst only): `MacServer`, `MacSettings`, `SettingsWindow` (a tab per part in a preference-style toolbar), `MacUpdater`. `MacSupport/` is a bundle loaded at launch for AppKit and Sparkle (`MacSupportAPI`).
 - `Bridge/` (Go): runs Splash (one model at a time from its catalog, loopback only) and serves it
   to paired devices on :11443: switching models, explicit downloads, installing Splash with
   Homebrew, and a tsnet node for the tailnet. `scripts/mac-bundle.sh` builds it into the Mac app with its LaunchAgent.
@@ -90,10 +95,11 @@ scripts/e2e.sh --mac    # the paired Mac, if the simulator is paired
 ```
 
 Debug launch arguments (`DebugLaunch.swift`): `-model e2b|e4b`, `-seedChats`,
-`-ui welcome|modelpage|settings|mac|personalization|sidebar|search:<text>|chat|picker|compare|comparepicker`,
+`-ui welcome|modelpage|settings|general|mac|othermac|personalization|sidebar|sidebarhidden|sidebarstress|search:<text>|chat|picker|compare|comparepicker`
+(`modelpage` is Models, `mac` Connections; `sidebarstress` hides and shows the sidebar 40 times, resizing, and prints `STRESS done`),
 `-testflight`, `-e2e [-mac]` (`-mac` picks the Mac for the run), `-pairCode <code> [-pairAt host:port@fingerprint]`.
 `-model` picks that Gemma for the run, not stored. The Mac also takes
-`-ui pair`, `-light`/`-dark` and `-snapshot <path> [-snapshotDelay s]`
+`-ui pair`, `-freshMac` (Debug: unregisters the agent and forgets both pairings, as a first launch), `-light`/`-dark` and `-snapshot <path> [-snapshotDelay s]`
 (saves the windows and any sheet as PNGs, then quits). Launch the Mac app with
 `open -n --stdout <log> <Lantern.app> --args …` (e.g. `-e2e -mac`), not its binary: run
 from a shell, the CloudKit store's setup waits forever on RunningBoard.
@@ -121,14 +127,20 @@ DEVELOPER_ID_CERT_PASSWORD and SPARKLE_PRIVATE_KEY.
 - **The bridge, always where it can serve.** On a Mac that can (Apple silicon M3+, macOS 26.4+,
   `MacServer.canServe`) the bridge's LaunchAgent is registered with `SMAppService` at launch,
   always; other Macs register it only once signed in to Tailscale (it's their tailnet node). No
-  first-run choice: a fresh Mac opens on a chat whose banner leads to Settings › Model, where
+  first-run choice: a fresh Mac opens on a chat whose banner leads to Settings › Models, where
   Install Splash and each model's Download are one click. "Stop Serving" picks no model (Splash
-  stops, the bridge stays). Lantern talks to it over `admin.sock`.
+  stops, the bridge stays). Lantern talks to it over `admin.sock`. **A helper from an older Lantern
+  is restarted**: launchd keeps a running agent when the app is replaced, so the build stamps
+  `LanternBridgeVersion` (from Bridge/bridge.go) and `MacServer` re-registers the agent once a launch
+  when `/status`'s version differs (then "Lantern's helper needs a restart", with Restart Helper).
+  A Debug build: `LANTERN_DEV_UPSTREAM=none` with `LANTERN_DEV_SPLASH_BIN`/`LANTERN_DEV_BREW_BIN`
+  for `scripts/mac-bundle.sh` points the dev bridge at another Splash or brew.
 - **Two pairing slots** (`MacPairing.Slot`): `.paired`, another Mac (`engine.mac`), and `.own`,
   this Mac's bridge on 127.0.0.1, which pairs itself (`engine.thisMac`; 2.0's 127.0.0.1 pairing in
   the paired slot moves there at launch). Settings (a window of its own, `SettingsWindow`; the Mac
-  build allows a second scene for it): the model, then This Mac (Pair a Device…, Open Login
-  Items…, Stop Serving), Paired Devices, Another Mac, and Away From Home (Sign in with Tailscale).
+  build allows a second scene for it), tabs General, Models and Connections: This Mac (Pair a
+  Device…, Open Login Items…, Stop Serving), Paired Devices, Another Mac, and Away From Home (Sign
+  in with Tailscale).
   Another Mac is reached over the tailnet through the bridge's loopback CONNECT proxy.
 - **Secrets are in the Keychain on the Mac too** (the data protection keychain, which works because
   iCloud gives the app a provisioning profile, Developer ID included). Without one (-34018) they
@@ -152,7 +164,7 @@ DEVELOPER_ID_CERT_PASSWORD and SPARKLE_PRIVATE_KEY.
 - **Never update UI per token.** `Engine.live` (a plain `LiveReply`) collects tokens; the chat
   reads it on a ~15 Hz display link. SwiftData is written when a turn starts and ends and every ~5 s.
 - **One generation at a time, owned by `Engine`.** Views never hold the task. Stop cancels it.
-- **One pick, every chat.** Settings › Model's pick answers every chat on this device; the picker
+- **One pick, every chat.** Settings › Models' pick answers every chat on this device; the picker
   in the chat holds only its row (leading there) and the two switches.
 - **Resolution, never substitution.** The paired Mac with no Mac paired resolves to the default
   Gemma (the first downloaded, else `CatalogModel.recommended`; on a Mac, this Mac). One
@@ -164,9 +176,9 @@ DEVELOPER_ID_CERT_PASSWORD and SPARKLE_PRIVATE_KEY.
   unloads the Gemma.
 - **A Mac's model is what it serves.** A device never asks a Mac for a model it isn't serving
   (409 `model_changed` re-reads the catalog and answers with the new one, once).
-- **The bridge never downloads by serving.** Downloads are explicit (Settings › Model); an
+- **The bridge never downloads by serving.** Downloads are explicit (Settings › Models); an
   installed model starts offline, a model not downloaded leaves Splash idle.
-- **Reply stats are opt-in** (Settings › Show Reply Stats, `Engine.showStatsKey`): tokens,
+- **Reply stats are opt-in** (Settings › General › Show Reply Stats, `Engine.showStatsKey`): tokens,
   tok/s, time and context from `ReplyMetrics`, appended to the footnote when drawn, never stored in it.
 - **Per-model settings live in `CatalogModel`.** E2B/E4B: lazy embeddings, F16 cache. Files of
   retired models are deleted at launch (never in a `-model` or `-e2e` run); nothing else is

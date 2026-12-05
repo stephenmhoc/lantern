@@ -3,20 +3,35 @@ import SwiftUI
 import UIKit
 
 /// Settings on the Mac: a window of its own (⌘, or the app menu), not a sheet over the chat, and
-/// one only: showing it again brings it forward, on the page asked for. (The Mac build allows
-/// more than one scene for it: the post-build script in project.yml.)
+/// one only: showing it again brings it forward, on the page asked for. Its parts, General, Models
+/// and Connections, are tabs in the title bar's toolbar, as a Mac app's settings have them (a
+/// preference-style `NSToolbar` with selectable items); each tab is a navigation stack of its own
+/// for the pages pushed inside it. (The Mac build allows more than one scene for it: the post-build
+/// script in project.yml.)
 @Observable
 final class SettingsWindow {
     static let shared = SettingsWindow()
     static let id = "settings"
-    static let size = CGSize(width: 560, height: 640)
+    static let size = CGSize(width: 600, height: 660)
 
-    var path: [SettingsPage] = []
+    /// The tab showing: one of `SettingsPage.parts`.
+    var tab = SettingsPage.general {
+        didSet {
+            scene?.title = tab.title
+            tabs?.select(tab)
+        }
+    }
+    /// Each tab's pushed pages.
+    var paths: [SettingsPage: [SettingsPage]] = [:]
     /// The window's scene while it's open.
     @ObservationIgnored weak var scene: UIWindowScene?
+    @ObservationIgnored private var tabs: SettingsTabs?
 
     func show(_ page: SettingsPage?, open: OpenWindowAction) {
-        path = page.map { [$0] } ?? []
+        if let page {
+            tab = page.part
+            paths[page.part] = page == page.part ? [] : [page]
+        }
         if let scene, scene.activationState != .unattached {
             UIApplication.shared.activateSceneSession(for: UISceneSessionActivationRequest(session: scene.session))
         } else {
@@ -25,11 +40,65 @@ final class SettingsWindow {
     }
 
     fileprivate func attach(_ scene: UIWindowScene) {
+        guard self.scene !== scene else { return }
         self.scene = scene
-        scene.title = "Settings"
+        scene.title = tab.title
         scene.sizeRestrictions?.minimumSize = Self.size
         scene.sizeRestrictions?.maximumSize = Self.size
         scene.sizeRestrictions?.allowsFullScreen = false
+        let tabs = SettingsTabs { [weak self] in self?.tab = $0 }
+        tabs.select(tab)
+        self.tabs = tabs
+        scene.titlebar?.toolbar = tabs.toolbar
+        scene.titlebar?.toolbarStyle = .preference
+        scene.titlebar?.titleVisibility = .visible
+    }
+}
+
+/// The settings window's toolbar: a selectable item for each of Settings' parts, its symbol
+/// over its name.
+private final class SettingsTabs: NSObject, NSToolbarDelegate {
+    let toolbar = NSToolbar(identifier: "settings.tabs")
+    private let picked: (SettingsPage) -> Void
+
+    init(picked: @escaping (SettingsPage) -> Void) {
+        self.picked = picked
+        super.init()
+        toolbar.delegate = self
+        toolbar.displayMode = .iconAndLabel
+        toolbar.allowsUserCustomization = false
+        toolbar.autosavesConfiguration = false
+    }
+
+    func select(_ tab: SettingsPage) {
+        toolbar.selectedItemIdentifier = Self.identifier(tab)
+    }
+
+    private static func identifier(_ tab: SettingsPage) -> NSToolbarItem.Identifier {
+        NSToolbarItem.Identifier("settings.\(tab.title)")
+    }
+
+    private var identifiers: [NSToolbarItem.Identifier] { SettingsPage.parts.map(Self.identifier) }
+
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { identifiers }
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { identifiers }
+    func toolbarSelectableItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { identifiers }
+
+    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier identifier: NSToolbarItem.Identifier,
+                 willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
+        guard let tab = SettingsPage.parts.first(where: { Self.identifier($0) == identifier }) else { return nil }
+        let item = NSToolbarItem(itemIdentifier: identifier)
+        item.label = tab.title
+        item.toolTip = tab.title
+        item.image = UIImage(systemName: tab.symbol)
+        item.target = self
+        item.action = #selector(pick(_:))
+        return item
+    }
+
+    @objc private func pick(_ item: NSToolbarItem) {
+        guard let tab = SettingsPage.parts.first(where: { Self.identifier($0) == item.itemIdentifier }) else { return }
+        picked(tab)
     }
 }
 
@@ -37,8 +106,14 @@ struct SettingsWindowView: View {
     @State private var window = SettingsWindow.shared
 
     var body: some View {
-        SettingsStack(path: $window.path)
-            .background(SceneReader { window.attach($0) })
+        let tab = window.tab
+        NavigationStack(path: Binding(get: { window.paths[tab] ?? [] }, set: { window.paths[tab] = $0 })) {
+            tab.view
+                .toolbar(.hidden, for: .navigationBar)  // the tab names it, in the window's title
+                .navigationDestination(for: SettingsPage.self) { $0.view }
+        }
+        .id(tab)  // a stack of its own per tab
+        .background(SceneReader { window.attach($0) })
     }
 }
 

@@ -92,7 +92,7 @@ final class MacLink {
         return words.joined(separator: " ")
     }
 
-    // The paired Mac's settings, edited with @AppStorage in ComputersView (Settings › Mac).
+    // The paired Mac's settings, edited with @AppStorage in ComputersView (Settings › Connections).
     /// `modelKey`: the model the Mac served when last checked.
     nonisolated static let lanKey = "mac.lan", tailnetKey = "mac.tailnet", modelKey = "mac.model"
     /// The models the Mac listed last time, so the picker has them before the Mac is checked.
@@ -145,7 +145,9 @@ final class MacLink {
     /// What the bridge says each model can do ("vision", "thinking", "tools").
     @ObservationIgnored fileprivate var capabilityCache: [String: Set<String>] = [:]
     /// Bumped when the computer's addresses change, so a check begun before doesn't land after.
-    @ObservationIgnored fileprivate var configuration = 0
+    /// Observed: `isConfigured` reads it, since the pairing (Keychain) and addresses (defaults) it
+    /// depends on aren't, and a view that read it before pairing must update after.
+    fileprivate var configuration = 0
 
     init(slot: MacPairing.Slot = .paired) {
         self.slot = slot
@@ -650,7 +652,8 @@ extension MacLink {
     var lanHost: String { slot == .paired ? Self.lanHost : defaults.string(forKey: keys.lan) ?? "" }
     var tailnetHost: String { slot == .paired ? Self.tailnetHost : "" }
     var isConfigured: Bool {
-        MacPairing.isPaired(slot) && (Self.normalized(lanHost) != nil || Self.normalized(tailnetHost) != nil)
+        _ = configuration
+        return MacPairing.isPaired(slot) && (Self.normalized(lanHost) != nil || Self.normalized(tailnetHost) != nil)
     }
     var computerName: String {
         if slot == .own { return "This Mac" }
@@ -786,7 +789,7 @@ nonisolated enum MacError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .unreachable: "Can't reach the Mac over the home network or the tailnet. Check that it's on and Lantern is running there."
-        case .noModel: "The Mac isn't running a model. Pick one in Settings › Model."
+        case .noModel: "The Mac isn't running a model. Pick one in Settings › Models."
         case .refused(let message): message
         case .modelChanged(let model): "The Mac switched to \(MacLink.displayName(model)). Try again."
         case .http(404, let model, _):

@@ -38,7 +38,7 @@ enum ChatDefaults {
     /// Settings' old "Search the Web" switch (see `Conversation.repairModes`).
     nonisolated static let oldSearchKey = "webSearch"
 
-    /// What answers new chats is the model picked in Settings › Model.
+    /// What answers new chats is the model picked in Settings › Models.
     static var mode: Mode { ModelSelection.shared.mode }
     nonisolated static var thinking: Thinking { UserDefaults.standard.bool(forKey: thinkingKey) ? .high : .off }
     nonisolated static var webSearch: Bool { UserDefaults.standard.bool(forKey: searchKey) }

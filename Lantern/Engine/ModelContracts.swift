@@ -5,7 +5,7 @@ nonisolated enum ModelPlace: String, Hashable, Sendable {
     case device, pairedMac, thisMac
 }
 
-/// A model as Settings › Model lists it: one of this device's Gemmas, or one in a Mac's catalog.
+/// A model as Settings › Models lists it: one of this device's Gemmas, or one in a Mac's catalog.
 /// Built by `ModelStore.available` and `MacLink.available`.
 struct AvailableModel: Identifiable, Hashable, Sendable {
     enum State: Hashable, Sendable {
@@ -21,6 +21,8 @@ struct AvailableModel: Identifiable, Hashable, Sendable {
         case paused(Double)
         /// "Needs a newer Splash".
         case unavailable(String)
+        /// On this Mac before its bridge has answered: known only from the built-in catalog.
+        case pending
         case failed(String)
     }
 
@@ -43,7 +45,7 @@ struct AvailableModel: Identifiable, Hashable, Sendable {
             return "Running"
         case .installed: return [size, "Downloaded"].compactMap(\.self).joined(separator: " · ")
         case .loading: return "Loading…"
-        case .notDownloaded: return size ?? "Not downloaded"
+        case .notDownloaded, .pending: return size ?? "Not downloaded"
         // On a Mac, a download without progress is queued behind another.
         case .downloading(let p): return p.map { "Downloading \(Int($0 * 100))%" } ?? (place == .device ? "Downloading…" : "Waiting…")
         case .paused(let p): return "Paused at \(Int(p * 100))%"
@@ -64,6 +66,8 @@ struct AvailableModel: Identifiable, Hashable, Sendable {
 /// Why a Mac's models can't answer right now, in the words Settings and the chat's banner use.
 enum MacProblem: Hashable, Sendable {
     case notPaired, unreachable, starting, loginItems
+    /// This Mac's helper is from an older Lantern, still running.
+    case helperOutdated
     case splashMissing(homebrew: Bool), splashOutdated(homebrew: Bool), installingSplash(String)
     /// Splash is installed but serves nothing: no model picked (Stop Serving).
     case noModel
@@ -79,6 +83,7 @@ enum MacProblem: Hashable, Sendable {
         case .unreachable: "Can't reach the Mac"
         case .starting: "Starting…"
         case .loginItems: "Turn Lantern on in Login Items"
+        case .helperOutdated: "Lantern's helper needs a restart"
         case .splashMissing: "Splash isn't installed"
         case .splashOutdated: "Splash needs an update"
         case .installingSplash: "Installing Splash…"

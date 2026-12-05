@@ -1,7 +1,7 @@
 import Foundation
 import Observation
 
-/// The one model that answers every chat on this device, picked in Settings › Model. Per device
+/// The one model that answers every chat on this device, picked in Settings › Models. Per device
 /// and never synced (UserDefaults `model.selection`): one of this device's Gemmas, the paired Mac
 /// (whatever it serves), or on a Mac, this Mac's own Splash.
 ///
@@ -90,7 +90,7 @@ final class ModelSelection {
         ownLink = own
     }
 
-    /// Settings › Model: this answers every chat from now on. A Debug run's pick is stored too.
+    /// Settings › Models: this answers every chat from now on. A Debug run's pick is stored too.
     func select(_ new: Choice) {
         guard new != choice else { return }
         choice = new

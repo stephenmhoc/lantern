@@ -95,6 +95,15 @@ final class MacServer {
 
     private(set) var state = State.off
     private(set) var status: Status?
+    /// The bridge answering isn't the one in this app: one from an older Lantern, still running
+    /// (launchd doesn't restart an agent when the app is replaced). It's restarted once a launch;
+    /// if it still is, Settings says so, with Restart Helper.
+    private(set) var isOutdated = false
+    @ObservationIgnored private var restartedHelper = false
+
+    /// The version of the bridge in this app (Info.plist's `LanternBridgeVersion`, stamped at build
+    /// time from Bridge/bridge.go).
+    static let bundledBridgeVersion = Bundle.main.object(forInfoDictionaryKey: "LanternBridgeVersion") as? String
     /// The iPhones, iPads and Macs paired with this Mac (not Lantern itself).
     var devices: [PairedDevice] { status?.devices.filter { $0.name != Self.ownDeviceName } ?? [] }
 
@@ -179,6 +188,23 @@ final class MacServer {
         guard let own = engine.thisMac else { return }
         link = own
         paired = engine.mac
+        #if DEBUG
+        // `-freshMac`: as on a Mac Lantern has never run on (with its folder and defaults cleared
+        // first): no agent registered, no pairings in the Keychain.
+        if DebugLaunch.arguments.contains("-freshMac") {
+            setvbuf(stdout, nil, _IOLBF, 0)
+            Task {
+                try? await Self.agent.unregister()
+                MacPairing.forget(.own)
+                MacPairing.forget(.paired)
+                own.removeComputer()
+                engine.mac.removeComputer()
+                print("FRESH: agent \(Self.agent.status.rawValue), own paired \(MacPairing.isPaired(.own)), paired \(MacPairing.isPaired(.paired))")
+                start(own)
+            }
+            return
+        }
+        #endif
         if Self.canServe || Tailnet.wantsSignIn {
             start(own)
         } else {
@@ -236,12 +262,30 @@ final class MacServer {
         }
     }
 
+    /// Starts the helper again from this app: its agent unregistered (launchd stops the bridge,
+    /// and Splash with it) and registered again, so launchd runs the bridge in this app with this
+    /// app's agent. A bridge that isn't the agent's (Lantern for Mac 1.x's) is stopped by the new
+    /// one as it takes the port (Bridge/port.go).
+    func restartHelper() async {
+        status = nil
+        isOutdated = false
+        state = .starting
+        try? await Self.agent.unregister()
+        register()
+    }
+
     /// Opens Login Items, where the agent is allowed again.
     func openLoginItems() { SMAppService.openSystemSettingsLoginItems() }
 
     func refresh() async {
         do {
             let fresh = try await AdminSocket.decode(Status.self, "GET", "/status")
+            let outdated = Self.bundledBridgeVersion.map { !$0.isEmpty && fresh.version != $0 } ?? false
+            if outdated, !restartedHelper {
+                restartedHelper = true
+                return await restartHelper()
+            }
+            if isOutdated != outdated { isOutdated = outdated }
             if fresh != status { status = fresh }
             if state != .running { state = .running }
             let hadProxy = Tailnet.shared.session != nil

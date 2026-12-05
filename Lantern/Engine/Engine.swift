@@ -5,7 +5,7 @@ import Observation
 import os
 import SwiftData
 
-/// Runs the one generation that can happen at a time: on the model picked in Settings › Model
+/// Runs the one generation that can happen at a time: on the model picked in Settings › Models
 /// (`ModelSelection`), one of this device's Gemmas or a Mac's model. One model in memory: a Gemma
 /// that no longer answers is let go.
 @Observable
@@ -837,7 +837,7 @@ nonisolated enum EngineError: LocalizedError {
     case notDownloaded(String)
     var errorDescription: String? {
         switch self {
-        case .notDownloaded(let name): "\(name) hasn't been downloaded yet. Download it in Settings › Model."
+        case .notDownloaded(let name): "\(name) hasn't been downloaded yet. Download it in Settings › Models."
         }
     }
 }

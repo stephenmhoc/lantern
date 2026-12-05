@@ -3,7 +3,7 @@ import UIKit
 
 /// The welcome on first launch: what Lantern is, and one control that downloads the model this
 /// device runs best (`CatalogModel.recommended`): get it, its progress with Pause, Resume, Try
-/// Again. Other models, and removing them, are in Settings › Model.
+/// Again. Other models, and removing them, are in Settings › Models.
 struct ModelSetupView: View {
     @Environment(ModelStore.self) private var store
     @Environment(\.dismiss) private var dismiss

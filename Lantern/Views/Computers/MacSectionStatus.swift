@@ -1,9 +1,9 @@
 import SwiftUI
 
-/// The first row of a Mac's section in Settings › Model: nothing when its models can answer, else
-/// what's wrong, with the one thing that fixes it (Install Splash, Update Splash, Get Homebrew,
-/// Open Login Items, Try Again), or the installer's progress. Splash is installed by the Mac it
-/// runs on: another Mac's section says to open Lantern there.
+/// The first row of a Mac's section in Settings › Models: nothing when its models can answer, else
+/// what's wrong, with the one thing that fixes it (Open Login Items, Restart Helper, Try Again).
+/// The model rows have their own Download buttons, and this Mac's Splash its own row (`SplashRow`):
+/// another Mac's section says here that Splash needs installing there.
 struct MacSectionStatus: View {
     let link: MacLink
     @Environment(\.openURL) private var openURL
@@ -12,8 +12,17 @@ struct MacSectionStatus: View {
 
     private var isOwn: Bool { link.slot == .own }
 
+    /// This Mac's Splash has a row of its own (`SplashRow`), with its Install or Update button.
+    private func shown(_ problem: MacProblem) -> Bool {
+        switch problem {
+        case .notPaired: false
+        case .splashMissing, .splashOutdated, .installingSplash: !isOwn
+        default: true
+        }
+    }
+
     var body: some View {
-        if let problem = link.problem, problem != .notPaired {
+        if let problem = link.problem, shown(problem) {
             HStack(alignment: .center, spacing: 12) {
                 icon(problem)
                 VStack(alignment: .leading, spacing: 2) {
@@ -50,6 +59,8 @@ struct MacSectionStatus: View {
             Image(systemName: "arrow.down.circle.fill").font(.title2).foregroundStyle(.tint).frame(width: 28)
         case .noModel:
             Image(systemName: "pause.circle.fill").font(.title2).foregroundStyle(.secondary).frame(width: 28)
+        case .helperOutdated:
+            Image(systemName: "arrow.clockwise.circle.fill").font(.title2).foregroundStyle(.tint).frame(width: 28)
         default:
             Image(systemName: "exclamationmark.triangle.fill").font(.title3).foregroundStyle(.orange).frame(width: 28)
         }
@@ -74,6 +85,7 @@ struct MacSectionStatus: View {
             return "Splash runs the models on this Mac. It installs with Homebrew."
         case .installingSplash(let line): return line.isEmpty ? "This takes a few minutes." : line
         case .loginItems: return "Lantern's helper runs your models while Lantern is closed."
+        case .helperOutdated: return "The one running is from an older Lantern. Restart it to run this version."
         case .unreachable: return "Check that it's on, and on your network or your tailnet."
         case .noModel: return isOwn ? "Pick a model below to run it on this Mac." : "Pick one of its models below."
         case .failed(let message): return message
@@ -106,8 +118,12 @@ struct MacSectionStatus: View {
             #else
             return nil
             #endif
-        case .notDownloaded(let id, _):
-            return Action(title: "Download") { try await link.download(model: id) }
+        case .helperOutdated:
+            #if targetEnvironment(macCatalyst)
+            return Action(title: "Restart Helper") { await MacServer.shared.restartHelper() }
+            #else
+            return nil
+            #endif
         case .unreachable, .failed:
             return Action(title: "Try Again") {
                 #if targetEnvironment(macCatalyst)

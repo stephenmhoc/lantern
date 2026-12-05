@@ -1,10 +1,10 @@
 import SwiftUI
 
 /// The composer's model button opens this: a sheet on iPhone (half height, pulls up to full), a
-/// popover on iPad and the Mac. The model that answers (picked in Settings › Model, for every
+/// popover on iPad and the Mac. The model that answers (picked in Settings › Models, for every
 /// chat: its row leads there), then how this chat answers: Think First and Search the Web.
 struct ModelPicker: View {
-    /// Opens Settings › Model.
+    /// Opens Settings › Models.
     let openModels: () -> Void
     let thinking: Binding<Bool>
     var search: Binding<Bool>?

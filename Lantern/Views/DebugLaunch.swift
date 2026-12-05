@@ -10,13 +10,18 @@ import UIKit
 /// - `-model e2b|e4b`: that Gemma answers for the run (`CatalogModel.launchModel`, not stored); the
 ///   simulator reports the Mac's memory and runs llama.cpp on the CPU, so E2B is the one to use there.
 /// - `-seedChats`: sample chats, once, the newest holding a comparison and a web search.
-/// - `-ui welcome|modelpage|settings|mac|personalization|sidebar|search:<text>|chat|picker|compare|comparepicker`:
+/// - `-ui welcome|settings|general|modelpage|mac|personalization|sidebar|sidebarhidden|sidebarstress|search:<text>|chat|picker|compare|comparepicker`:
 ///   opens that a second after launch (`chat` and the last three open the seeded chat first).
+///   `settings` is the root on iPhone and iPad (the General tab on the Mac), `modelpage` Models,
+///   `mac` Connections; the Mac also takes `othermac` (Connections › Another Mac).
+///   `sidebarhidden` opens with the sidebar hidden; `sidebarstress` hides and shows it 40 times,
+///   resizing the window, printing `STRESS` lines and `STRESS done` (the AppKit toolbar crash).
 /// - `-testflight`: show the build's expiry date in Settings.
 /// - `-e2e [-mac]`: the app's end-to-end check (`scripts/e2e.sh`): a chat through `Engine`; `-mac`
 ///   picks the paired Mac (on a Mac with none, this Mac) for the run.
 /// - `-pairCode <code>`: pairs by a typed code (`DebugPairing`).
-/// - The Mac: `-ui pair` opens Pair a Device; `-snapshot`, below.
+/// - The Mac: `-ui pair` opens Pair a Device; `-freshMac` (Debug) unregisters the helper and forgets
+///   both pairings, as on a first launch; `-snapshot`, below.
 enum DebugLaunch {
     static var arguments: [String] { ProcessInfo.processInfo.arguments }
 
@@ -76,6 +81,7 @@ enum DebugLaunch {
         var settings: (SettingsPage?) -> Void
         var sheet: (RootView.Sheet) -> Void
         var sidebar: () -> Void
+        var toggleSidebar: () -> Void
         var search: (String) -> Void
         var open: (_ title: String) -> Void
     }
@@ -91,10 +97,14 @@ enum DebugLaunch {
             case "welcome": hooks.sheet(.welcome)
             case "pair": hooks.settings(.pairDevice)
             case "settings": hooks.settings(nil)
-            case "mac": hooks.settings(.mac)
-            case "modelpage": hooks.settings(.model)
+            case "general": hooks.settings(.general)
+            case "mac": hooks.settings(.connections)
+            case "othermac": hooks.settings(.otherMac)
+            case "modelpage": hooks.settings(.models)
             case "personalization": hooks.settings(.personalization)
             case "sidebar": hooks.sidebar()
+            case "sidebarhidden": hooks.toggleSidebar()
+            case "sidebarstress": await stressSidebar(hooks)
             case "chat", "picker", "compare", "comparepicker": hooks.open(sampleTitle)
             case let ui where ui.hasPrefix("search:"):
                 hooks.sidebar()
@@ -102,6 +112,27 @@ enum DebugLaunch {
             default: break
             }
         }
+    }
+
+    /// `-ui sidebarstress`: hides and shows the sidebar 40 times, resizing the window between
+    /// (on the Mac), and prints `STRESS` lines: AppKit's toolbar has crashed laying out sidebar items.
+    private static func stressSidebar(_ hooks: Hooks) async {
+        setvbuf(stdout, nil, _IOLBF, 0)
+        let widths: [CGFloat] = [1200, 760, 980, 700, 1400]
+        for i in 0..<40 {
+            hooks.toggleSidebar()
+            #if targetEnvironment(macCatalyst)
+            if i % 3 == 2, let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+                .first(where: { $0 !== SettingsWindow.shared.scene }) {
+                let frame = scene.effectiveGeometry.systemFrame
+                scene.requestGeometryUpdate(.Mac(systemFrame: CGRect(x: frame.minX, y: frame.minY,
+                                                                     width: widths[(i / 3) % widths.count], height: frame.height)))
+            }
+            #endif
+            print("STRESS \(i) \(i % 2 == 0 ? "toggled" : "toggled back")")
+            try? await Task.sleep(for: .milliseconds(i % 4 == 0 ? 120 : 450))
+        }
+        print("STRESS done")
     }
 
     static let sampleTitle = "Keeping bread fresh"
@@ -207,7 +238,7 @@ enum DebugLaunch {
     }
 }
 
-/// `-pairCode <code>`: pairs with the Mac showing that code, as Settings › Mac's Enter Code does
+/// `-pairCode <code>`: pairs with the Mac showing that code, as Settings › Connections' Enter Code does
 /// (Bonjour, then the proof), and prints `PAIR …` lines. Never prints the token.
 @MainActor
 enum DebugPairing {

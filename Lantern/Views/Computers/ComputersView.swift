@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Settings › Mac: the paired Mac, whose models this device can use through Lantern's bridge. What
+/// Settings › Connections on iPhone and iPad (on a Mac, Connections › Another Mac): the paired Mac, whose models this device can use through Lantern's bridge. What
 /// it is, whether it answers and how Lantern reaches it, and the way to unpair. Without one it's the
 /// pairing page (`AddComputerView`). It checks the Mac while open, and only then: nothing here
 /// runs at launch.
@@ -22,7 +22,7 @@ struct ComputersView: View {
         Group {
             if configured { page } else { AddComputerView() }
         }
-        .navigationTitle("Mac")
+        .navigationTitle(Device.isMac ? "Another Mac" : "Connections")
         .navigationBarTitleDisplayMode(.inline)
     }
 
@@ -51,11 +51,11 @@ struct ComputersView: View {
             }
 
             Section {
-                NavigationLink(value: SettingsPage.model) {
+                NavigationLink(value: SettingsPage.models) {
                     LabeledContent("Running", value: mac.modelName.isEmpty ? "No Model" : ModelSelection.shared.title(of: .pairedMac))
                 }
             } footer: {
-                Text("Pick its models in Settings › Model. Chats with it are encrypted from this \(Device.name) to \(name).")
+                Text("Pick its models in Settings › Models. Chats with it are encrypted from this \(Device.name) to \(name).")
             }
 
             Section {

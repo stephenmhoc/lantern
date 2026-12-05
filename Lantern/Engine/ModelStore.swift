@@ -5,7 +5,7 @@ import Observation
 
 /// Keeps this device's Gemmas on disk and downloads them: each model's weights, drafter and
 /// vision projector, as one download with one progress. Several may be here; the one picked in
-/// Settings › Model answers (`model`, from `ModelSelection`). The files live in Documents,
+/// Settings › Models answers (`model`, from `ModelSelection`). The files live in Documents,
 /// excluded from backups. A background session, so a download carries on while Lantern is closed.
 ///
 /// A model counts as downloaded once its weights are here at their exact size with a GGUF header;
@@ -131,7 +131,7 @@ final class ModelStore: NSObject {
         return .missing
     }
 
-    /// The offered Gemmas as Settings › Model lists them.
+    /// The offered Gemmas as Settings › Models lists them.
     var available: [AvailableModel] {
         let current = ModelSelection.shared.resolved
         return offered.map { m in

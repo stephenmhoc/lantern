@@ -3,7 +3,7 @@ import LlamaKit
 
 /// Where a chat's last reply came from: this device's model, or a Mac. Only `mac` is special;
 /// every other value means "this device" (`isOnDevice`). What answers next is the model picked in
-/// Settings › Model (`ModelSelection`), not this.
+/// Settings › Models (`ModelSelection`), not this.
 ///
 /// The raw values are stored in chats and replies, so all five still decode: `fast`, `smart`,
 /// `qwen` and `apple` were separate on-device models before each device had exactly one.
@@ -28,7 +28,7 @@ nonisolated struct ModelFile: Hashable, Sendable {
 }
 
 /// An on-device model Lantern knows how to run, with the settings it needs. A device offers the
-/// ones its memory runs (`offered`); the one picked in Settings › Model answers.
+/// ones its memory runs (`offered`); the one picked in Settings › Models answers.
 nonisolated struct CatalogModel: Identifiable, Hashable, Sendable {
     /// Also names the model's saved states (Caches/kv/<chat>/<id>), so it never changes.
     let id: String
@@ -86,7 +86,7 @@ nonisolated struct CatalogModel: Identifiable, Hashable, Sendable {
 
     /// The Gemmas this device's memory runs, best first: E4B on 8 GB devices, E2B on any. Devices
     /// report a little less than their marketed RAM, so there's 10% slack. Several may be
-    /// downloaded; the one picked in Settings › Model answers (`ModelSelection`).
+    /// downloaded; the one picked in Settings › Models answers (`ModelSelection`).
     static let offered: [CatalogModel] = {
         let gb = Double(MemoryStats.deviceBytes) / 1_073_741_824
         return all.filter { $0 == gemmaE2B || gb >= Double($0.minDeviceGB) * 0.9 }

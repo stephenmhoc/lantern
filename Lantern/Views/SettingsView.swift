@@ -1,47 +1,140 @@
 import SwiftUI
 
-/// Pages pushed inside the Settings sheet.
+/// Settings' three parts and the pages pushed inside them.
 enum SettingsPage: Hashable {
-    case model
-    case mac
+    /// Web Search, Personalization, Show Reply Stats, iCloud.
+    case general
+    /// The model that answers every chat (`ModelsView`).
+    case models
+    /// The paired Mac and pairing, on a Mac also what it serves, and Tailscale (`ConnectionsView`).
+    case connections
     case personalization
-    /// The Mac that serves: a code for a device to pair with (`PairDeviceView`).
+    /// The Mac: another Mac it uses, or pairing with one (`ComputersView`), from Connections.
+    case otherMac
+    /// The Mac: a code for a device to pair with (`PairDeviceView`).
     case pairDevice
+
+    /// The part a page is in: on the Mac, the Settings window's tab.
+    var part: SettingsPage {
+        switch self {
+        case .general, .personalization: .general
+        case .models: .models
+        case .connections, .otherMac, .pairDevice: .connections
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .general: "General"
+        case .models: "Models"
+        case .connections: "Connections"
+        case .personalization: "Personalization"
+        case .otherMac: "Another Mac"
+        case .pairDevice: "Pair a Device"
+        }
+    }
+
+    /// The three parts' symbols: the rows on iPhone and iPad, the tabs on the Mac.
+    var symbol: String {
+        switch self {
+        case .models: "cpu"
+        case .connections: "network"
+        default: "gearshape"
+        }
+    }
+
+    static let parts: [SettingsPage] = [.general, .models, .connections]
+
+    @MainActor @ViewBuilder var view: some View {
+        switch self {
+        case .general: GeneralSettingsView()
+        case .models: ModelsView()
+        case .connections: ConnectionsView()
+        case .personalization: PersonalizationView()
+        case .otherMac: ComputersView()
+        case .pairDevice:
+            #if targetEnvironment(macCatalyst)
+            PairDeviceView()
+            #else
+            EmptyView()
+            #endif
+        }
+    }
 }
 
-/// Settings with its pages: a sheet on iPhone and iPad, a window of its own on the Mac.
+/// Settings on iPhone and iPad: a sheet whose root lists the three parts. (The Mac's is a window
+/// with a tab for each: `SettingsWindow`.)
 struct SettingsStack: View {
     @Binding var path: [SettingsPage]
 
     var body: some View {
         NavigationStack(path: $path) {
             SettingsView()
-                .navigationDestination(for: SettingsPage.self) { page in
-                    switch page {
-                    case .model: ModelsView()
-                    case .mac: ComputersView()
-                    case .personalization: PersonalizationView()
-                    case .pairDevice:
-                        #if targetEnvironment(macCatalyst)
-                        PairDeviceView()
-                        #else
-                        EmptyView()
-                        #endif
-                    }
-                }
+                .navigationDestination(for: SettingsPage.self) { $0.view }
         }
     }
 }
 
-/// Settings: the model that answers every chat, the Mac (on a Mac, what it runs and who it
-/// serves), the web search key, the instructions, and which build this is.
+/// The sheet's root: General, Models and Connections, each with what it's set to, then which
+/// build this is.
 struct SettingsView: View {
     @Environment(Engine.self) private var engine
-    @Environment(ModelStore.self) private var store
     @Environment(\.dismiss) private var dismiss
+    @State private var selection = ModelSelection.shared
+
+    var body: some View {
+        Form {
+            Section {
+                row(.general, value: nil)
+                row(.models, value: selection.title)
+                row(.connections, value: engine.mac.isConfigured ? engine.mac.computerName : "Not Paired")
+            } footer: {
+                SettingsAbout().padding(.top, 24)
+            }
+        }
+        .navigationTitle("Settings")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+        }
+    }
+
+    private func row(_ page: SettingsPage, value: String?) -> some View {
+        NavigationLink(value: page) {
+            LabeledContent {
+                if let value { Text(value) }
+            } label: {
+                Label(page.title, systemImage: page.symbol)
+            }
+        }
+    }
+}
+
+/// Which Lantern this is, and when a TestFlight build stops opening.
+struct SettingsAbout: View {
+    var body: some View {
+        VStack(spacing: 4) {
+            Text("Lantern \(Self.version)")
+            if let expiry = BuildExpiry.date {
+                Text("This build stops opening on \(expiry.formatted(date: .long, time: .omitted)). Update it in TestFlight before then.")
+                    .foregroundStyle(BuildExpiry.isSoon ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
+            }
+        }
+        .multilineTextAlignment(.center)
+        .frame(maxWidth: .infinity)
+    }
+
+    static var version: String {
+        let info = Bundle.main.infoDictionary
+        return "\(info?["CFBundleShortVersionString"] as? String ?? "") (\(info?["CFBundleVersion"] as? String ?? ""))"
+    }
+}
+
+/// Settings › General: the web search key, Personalization, reply stats, and whether the chats
+/// sync. On the Mac, also which build this is (iPhone and iPad have it under the three parts).
+struct GeneralSettingsView: View {
     @AppStorage(Engine.customPromptKey) private var customPrompt = ""
     @AppStorage(Engine.showStatsKey) private var showStats = false
-    @State private var selection = ModelSelection.shared
     /// The stored Tavily key, masked; nil without one.
     @State private var maskedKey = WebSearcher.maskedKey
     /// A key being typed (no key yet, or Change Key…): saved on Save.
@@ -53,33 +146,6 @@ struct SettingsView: View {
 
     var body: some View {
         Form {
-            Section {
-                NavigationLink(value: SettingsPage.model) {
-                    LabeledContent {
-                        Text(modelStatus).monospacedDigit()
-                    } label: {
-                        Label(selection.title, systemImage: symbol)
-                    }
-                }
-                #if !targetEnvironment(macCatalyst)
-                NavigationLink(value: SettingsPage.mac) {
-                    LabeledContent {
-                        Text(engine.mac.isConfigured ? engine.mac.computerName : "Not Paired")
-                    } label: {
-                        Label("Mac", systemImage: "desktopcomputer")
-                    }
-                }
-                #endif
-            } header: {
-                Text("Model")
-            } footer: {
-                Text("The model you pick answers every chat on this \(Device.name).")
-            }
-
-            #if targetEnvironment(macCatalyst)
-            MacSections()
-            #endif
-
             Section {
                 if let maskedKey, !changingKey {
                     LabeledContent {
@@ -153,31 +219,30 @@ struct SettingsView: View {
             }
 
             Section {
-            } footer: {
-                VStack(spacing: 4) {
-                    if iCloud == false {
-                        Text("Chats stay on this \(Device.name). Sign in to iCloud to have them on your other devices too.")
-                            .padding(.bottom, 6)
-                    }
-                    Text("Lantern \(Self.version)")
-                    if let expiry = BuildExpiry.date {
-                        Text("This build stops opening on \(expiry.formatted(date: .long, time: .omitted)). Update it in TestFlight before then.")
-                            .foregroundStyle(BuildExpiry.isSoon ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
-                    }
+                LabeledContent {
+                    if let syncing { Text(syncing ? "On" : "Off") }
+                } label: {
+                    Label("iCloud Sync", systemImage: "icloud")
                 }
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: .infinity)
+            } footer: {
+                VStack(spacing: 0) {
+                    Text(syncing == false
+                         ? "Chats stay on this \(Device.name). Sign in to iCloud to have them on your other devices too."
+                         : "Your chats are on each of your devices signed in to the same iCloud account.")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    #if targetEnvironment(macCatalyst)
+                    SettingsAbout().padding(.top, 28)
+                    #endif
+                }
             }
         }
-        .navigationTitle("Settings")
+        .navigationTitle("General")
         .navigationBarTitleDisplayMode(.inline)
-        #if !targetEnvironment(macCatalyst)  // a window of its own on the Mac
-        .toolbar {
-            ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
-        }
-        #endif
         .task { iCloud = await ChatStore.signedIn() }
     }
+
+    /// Whether the chats sync: iCloud signed in, and a store that uses it. Nil until known.
+    private var syncing: Bool? { iCloud.map { $0 && ChatStore.syncs } }
 
     private func saveKey() {
         let key = newKey.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -188,37 +253,19 @@ struct SettingsView: View {
         changingKey = false
         keyFocused = false
     }
+}
 
-    private var symbol: String {
-        switch selection.place {
-        case .device: CatalogModel.deviceSymbol
-        case .pairedMac: "desktopcomputer"
-        case .thisMac: "laptopcomputer"
-        }
-    }
-
-    /// "Ready", "Downloading 42%", "Loading", or what's wrong.
-    private var modelStatus: String {
-        if let link = selection.link {
-            if link.loadingModel != nil { return "Loading" }
-            if let problem = link.problem {
-                if case .notDownloaded = problem { return "Not Downloaded" }
-                if case .downloading(_, let p) = problem { return p.map { "Downloading \(Int($0 * 100))%" } ?? "Waiting" }
-                return problem == .notPaired || problem == .unreachable ? "Not Reachable" : "Needs Attention"
-            }
-            return link.route.host == nil ? "" : "Ready"
-        }
-        switch store.state {
-        case .ready: return "Ready"
-        case .downloading(let p): return "Downloading \(Int(p * 100))%"
-        case .paused: return "Paused"
-        case .failed: return "Needs Attention"
-        case .missing: return "Not Downloaded"
-        }
-    }
-
-    private static var version: String {
-        let info = Bundle.main.infoDictionary
-        return "\(info?["CFBundleShortVersionString"] as? String ?? "") (\(info?["CFBundleVersion"] as? String ?? ""))"
+/// Settings › Connections. On iPhone and iPad: the paired Mac (or pairing with one) and how Lantern
+/// reaches it, Tailscale included (`ComputersView`). On a Mac: what it serves and to whom, the
+/// other Mac it uses, and Tailscale (`MacSections`).
+struct ConnectionsView: View {
+    var body: some View {
+        #if targetEnvironment(macCatalyst)
+        Form { MacSections() }
+            .navigationTitle("Connections")
+            .navigationBarTitleDisplayMode(.inline)
+        #else
+        ComputersView()
+        #endif
     }
 }

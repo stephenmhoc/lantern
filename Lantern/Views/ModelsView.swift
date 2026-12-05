@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Settings › Model: the one model that answers every chat on this device (`ModelSelection`).
+/// Settings › Models: the one model that answers every chat on this device (`ModelSelection`).
 /// This device's Gemmas, this Mac's own models (on a Mac that can run them), and the paired Mac's.
 /// A downloaded model is picked with a tap; one that isn't has one Download button. A Mac runs one
 /// model at a time: picking another of its models switches it, for every device that uses it.
@@ -30,13 +30,14 @@ struct ModelsView: View {
                     if MacServer.canServe {
                         MacSectionStatus(link: own)
                         ForEach(own.available, id: \.uid) { row($0, link: own) }
+                        SplashRowView(link: own)
                     }
                 } header: {
                     Text("On This Mac")
                 } footer: {
                     if let why = MacServer.whyNot {
                         Text(why)
-                    } else if !own.available.isEmpty {
+                    } else {
                         Text(Self.switchFooter("This Mac"))
                     }
                 }
@@ -44,7 +45,7 @@ struct ModelsView: View {
             #endif
             pairedSection
         }
-        .navigationTitle("Model")
+        .navigationTitle("Models")
         .navigationBarTitleDisplayMode(.inline)
         .task {
             // The Macs' catalogs, while the page is open: downloads and switches move on their own.
@@ -100,7 +101,7 @@ struct ModelsView: View {
             }
         } else {
             Section {
-                NavigationLink(value: SettingsPage.mac) {
+                NavigationLink(value: Device.isMac ? SettingsPage.otherMac : SettingsPage.connections) {
                     Label(Device.isMac ? "Pair Another Mac…" : "Pair Your Mac…", systemImage: "desktopcomputer")
                 }
             } header: {
@@ -143,13 +144,6 @@ struct ModelsView: View {
                     }
                     .font(.footnote)
                     .foregroundStyle(Color(.secondaryLabel))
-                    if let failed = updateFailure(model, link: link) {
-                        Text(failed)
-                            .font(.footnote)
-                            .foregroundStyle(Color(.secondaryLabel))
-                            .lineLimit(3)
-                            .textSelection(.enabled)
-                    }
                 }
                 Spacer(minLength: 8)
                 trailing(model, link: link, selected: selected)
@@ -175,12 +169,6 @@ struct ModelsView: View {
         }
     }
 
-    /// Under a row whose Update Splash failed last time: why.
-    private func updateFailure(_ model: AvailableModel, link: MacLink?) -> String? {
-        guard let link, link.slot == .own, link.needsSplashUpdate(model) else { return nil }
-        return link.splashInstallError
-    }
-
     @ViewBuilder
     private func trailing(_ model: AvailableModel, link: MacLink?, selected: Bool) -> some View {
         switch model.state {
@@ -200,16 +188,11 @@ struct ModelsView: View {
                 }
             }
             .accessibilityLabel(model.place == .device ? "Pause download" : "Stop download")
-        case .unavailable where link?.slot == .own && (link?.needsSplashUpdate(model) ?? false):
-            #if targetEnvironment(macCatalyst)
-            capsule("Update Splash") {
-                Task {
-                    do { try await MacServer.shared.installSplash() } catch { problem = error.localizedDescription }
-                }
-            }
-            #else
-            EmptyView()
-            #endif
+        case .pending:
+            // This Mac's helper hasn't answered yet: what it will offer, not yet usable.
+            capsule("Download") {}
+                .disabled(true)
+                .accessibilityLabel("Download \(model.name)")
         default:
             if selected {
                 Image(systemName: "checkmark")
@@ -270,6 +253,76 @@ struct ModelsView: View {
 
     static func size(_ bytes: Int64) -> String {
         ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+}
+
+/// Splash on this Mac, which runs its models: its version and whether it's installed, with the one
+/// button that fixes it (Install, Update, or Get Homebrew without Homebrew), the installer's last
+/// line while it works, and how the last install failed. Until the helper answers: "Checking…".
+private struct SplashRowView: View {
+    let link: MacLink
+    @Environment(\.openURL) private var openURL
+    @State private var working = false
+    @State private var failure: String?
+
+    var body: some View {
+        let splash = link.splashRow
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Splash").foregroundStyle(Color(.label))
+                HStack(spacing: 6) {
+                    if splash?.working == true { ProgressView().controlSize(.mini) }
+                    Text(splash?.status ?? "Checking…").monospacedDigit()
+                }
+                .font(.footnote)
+                .foregroundStyle(Color(.secondaryLabel))
+                if let detail = failure ?? splash?.detail {
+                    Text(detail)
+                        .font(.footnote)
+                        .foregroundStyle(Color(.secondaryLabel))
+                        .lineLimit(3)
+                        .textSelection(.enabled)
+                }
+            }
+            Spacer(minLength: 8)
+            if let action = splash?.action {
+                Button { run(action) } label: {
+                    Text(title(action))
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 4)
+                        .modifier(ProminentLabel())
+                }
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+                .controlSize(.small)
+                .disabled(working)
+            }
+        }
+        .frame(minHeight: 44)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func title(_ action: MacLink.SplashRow.Action) -> String {
+        switch action {
+        case .install: "Install"
+        case .update: "Update"
+        case .getHomebrew: "Get Homebrew"
+        }
+    }
+
+    private func run(_ action: MacLink.SplashRow.Action) {
+        if action == .getHomebrew {
+            openURL(URL(string: "https://brew.sh")!)
+            return
+        }
+        #if targetEnvironment(macCatalyst)
+        working = true
+        failure = nil
+        Task {
+            do { try await MacServer.shared.installSplash() } catch { failure = error.localizedDescription }
+            working = false
+        }
+        #endif
     }
 }
 

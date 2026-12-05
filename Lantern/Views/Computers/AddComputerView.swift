@@ -3,7 +3,7 @@ import UIKit
 
 /// Pairing with Lantern on a Mac, whose bridge serves its models to paired devices, encrypted.
 /// "Pair a Device" on the Mac shows a QR code for the camera (or a link to paste) and a code to
-/// type here, which is tried with the Macs found on this network. It's Settings › Mac until a Mac
+/// type here, which is tried with the Macs found on this network. It's Settings › Connections until a Mac
 /// is paired.
 struct AddComputerView: View {
     @Environment(MacLink.self) private var mac

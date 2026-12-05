@@ -37,8 +37,6 @@ extension EnvironmentValues {
     /// Opens the page that downloads this device's model.
     @Entry var showModel = OpenSheetAction()
     @Entry var showSettings = OpenSheetAction()
-    /// Settings › Mac: the paired Mac, or pairing with one.
-    @Entry var showMacSettings = OpenSheetAction()
     @Entry var openChat = OpenChatAction()
 }
 

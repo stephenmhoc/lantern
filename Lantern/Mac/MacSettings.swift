@@ -59,7 +59,7 @@ struct MacSections: View {
             }
 
             Section {
-                NavigationLink(value: SettingsPage.mac) {
+                NavigationLink(value: SettingsPage.otherMac) {
                     LabeledContent {
                         Text(engine.mac.isConfigured ? engine.mac.computerName : "Not Paired")
                     } label: {
@@ -136,7 +136,7 @@ struct PairDeviceView: View {
     }
 
     @ViewBuilder private var code: some View {
-        Text("On your iPhone or iPad, point the camera at the code, or type the code below in Lantern under Settings › Mac.")
+        Text("On your iPhone or iPad, point the camera at the code, or type the code below in Lantern under Settings › Connections.")
             .multilineTextAlignment(.center)
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)

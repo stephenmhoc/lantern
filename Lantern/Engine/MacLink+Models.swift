@@ -1,6 +1,6 @@
 import Foundation
 
-/// A Mac's models as Settings › Model lists them, and what can be done with them: switch the Mac
+/// A Mac's models as Settings › Models lists them, and what can be done with them: switch the Mac
 /// to another (`select`), download one (`download`), stop a download. All through the bridge's
 /// device API (`/lantern/v1/models…`, Bridge/README.md), which answers with the catalog again.
 extension MacLink {
@@ -10,6 +10,8 @@ extension MacLink {
     /// its one model, ready.
     var available: [AvailableModel] {
         guard let catalog else {
+            // This Mac's own models are known before its bridge answers: never an empty section.
+            if slot == .own { return Self.builtInCatalog.map { $0.row(place: place) } }
             return models.map {
                 AvailableModel(place: place, id: $0, name: MacLink.displayName($0), state: .ready,
                                isCurrent: true, isDownloaded: true)
@@ -34,6 +36,57 @@ extension MacLink {
                 row.state = .unavailable("Needs \(gb) GB of memory")
             }
             return row
+        }
+    }
+
+    /// The models a Mac can serve, as Bridge/catalog.go lists them (keep the two the same): this
+    /// Mac's rows until its bridge answers with its catalog.
+    struct BuiltInModel {
+        let id: String, name: String, bytes: Int64, minMemoryGB: Int
+
+        func row(place: ModelPlace) -> AvailableModel {
+            let memoryGB = Int(ProcessInfo.processInfo.physicalMemory / (1 << 30))
+            let state: AvailableModel.State = minMemoryGB > 0 && memoryGB < minMemoryGB
+                ? .unavailable("Needs \(minMemoryGB) GB of memory") : .pending
+            return AvailableModel(place: place, id: id, name: name, state: state, bytes: bytes)
+        }
+    }
+
+    static let builtInCatalog = [
+        BuiltInModel(id: "unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M", name: "Inkling 2 Mini", bytes: 18_000_000_000, minMemoryGB: 0),
+        BuiltInModel(id: "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M", name: "Qwen 4 35B-A3B", bytes: 37_000_000_000, minMemoryGB: 24),
+    ]
+
+    /// Splash on this Mac, as its row in Settings › Models shows it.
+    struct SplashRow: Equatable {
+        enum Action: Equatable { case install, update, getHomebrew }
+        /// "1.7.3 · Installed", "Not installed", "Installing…".
+        var status: String
+        /// Under it: how the last install failed, or the installer's last line.
+        var detail: String?
+        var action: Action?
+        var working = false
+    }
+
+    /// Nil until the bridge answers.
+    var splashRow: SplashRow? {
+        guard let splash = catalog?.splash else { return nil }
+        let version = splash.version.flatMap { $0.isEmpty ? nil : $0 }
+        let homebrew = splash.homebrew ?? true
+        let fix: SplashRow.Action? = homebrew ? nil : .getHomebrew
+        let needsNewer = available.contains(where: needsSplashUpdate)
+        switch splash.state {
+        case "missing":
+            return SplashRow(status: "Not installed", detail: splashInstallError, action: fix ?? .install)
+        case "installing":
+            let line = (splash.message ?? "").trimmingCharacters(in: .whitespaces)
+            return SplashRow(status: version == nil ? "Installing…" : "Updating…", detail: line.isEmpty ? nil : line, working: true)
+        case "outdated":
+            return SplashRow(status: [version, "Update needed"].compactMap(\.self).joined(separator: " · "),
+                             detail: splashInstallError, action: fix ?? .update)
+        default:
+            return SplashRow(status: [version, needsNewer ? "Update available" : "Installed"].compactMap(\.self).joined(separator: " · "),
+                             detail: needsNewer ? splashInstallError : nil, action: needsNewer ? fix ?? .update : nil)
         }
     }
 
@@ -75,6 +128,7 @@ extension MacLink {
             case .starting: return .starting
             case .running: break
             }
+            if MacServer.shared.isOutdated { return .helperOutdated }
             if !isConfigured || route.host == nil && route != .unreachable { return .starting }
         }
         #endif

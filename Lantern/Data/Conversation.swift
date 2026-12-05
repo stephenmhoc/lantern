@@ -13,7 +13,7 @@ final class Conversation {
     /// Set to the reference date in chats from before it existed until `repairActivity` fills it.
     var lastActive: Date = Date(timeIntervalSinceReferenceDate: 0)
     /// Where this chat's last reply came from: this device's model or a Mac. What answers next is
-    /// the model picked in Settings › Model (`ModelSelection`), on whichever device the chat is
+    /// the model picked in Settings › Models (`ModelSelection`), on whichever device the chat is
     /// open. Each reply records the model that wrote it (`ReplyMetrics`).
     var mode: Mode = Mode.device
     /// For a Mac, the model its last reply came from (the bridge's id).
@@ -103,7 +103,7 @@ final class Conversation {
         return selection.macModel(of: selection.resolved)
     }
 
-    /// Where the next answer comes from: the model picked in Settings › Model, as it resolves
+    /// Where the next answer comes from: the model picked in Settings › Models, as it resolves
     /// (`ModelSelection.resolved`: an unpaired Mac is never what answers).
     @MainActor var answeringMode: Mode { ModelSelection.shared.mode }
 

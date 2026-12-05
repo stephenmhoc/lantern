@@ -1057,7 +1057,7 @@ struct ChatScreen: View {
 
 /// Above the transcript, when this chat can't answer yet: another chat is answering (with a way to
 /// stop it), the picked Gemma isn't downloaded (one tap downloads it, with its progress), a Mac is
-/// loading its model, or what's wrong with the Mac (leading to Settings › Model).
+/// loading its model, or what's wrong with the Mac (leading to Settings › Models).
 private struct ChatBanner: View {
     let conversation: Conversation
     @Environment(Engine.self) private var engine
