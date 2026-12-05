@@ -8,9 +8,11 @@
 #      it can do, a streamed answer with thinking on and off, a tool call, an image, the drafter's
 #      numbers in the status, and the pair response's tailnet part (no key: devices sign in).
 #   2. With a stand-in Splash and Homebrew (no model, no network): Splash missing, installed,
-#      a model downloaded with progress, served, Splash updated, a newer model downloaded (and a
-#      download cancelled), the Mac switched to it, the old model's id refused as model_changed,
-#      serving stopped; one Splash at a time throughout.
+#      a model downloaded with progress, served, a model this Splash can't serve downloaded in one
+#      request (update_splash: Splash updated first; still too old; cancelled while it updates),
+#      Splash updated, a newer model downloaded (and a download cancelled), the Mac switched to
+#      it, the old model's id refused as model_changed, serving stopped; one Splash at a time
+#      throughout. Then a Mac with 16 GB: Qwen 4 refused for its memory, which no update fixes.
 #
 #   scripts/bridge-e2e.sh            against Splash at BRIDGE_E2E_UPSTREAM (http://127.0.0.1:8000)
 #   scripts/bridge-e2e.sh --fake     only the stand-in run (2)
@@ -255,8 +257,9 @@ make() { # version, families
 case "\$1" in
   update) echo "Already up-to-date." ;;
   install) [ -e "$FAKE/brew-fail" ] && { echo "Error: no bottle available for splash"; exit 1; }; make 1.7.3 'ModelFamily("Inkling-2-Mini", "incoai/Inkling-2-Mini-DFlash2")' ;;
-  upgrade) make 1.7.7 'ModelFamily("Qwen4-35B-A3B", "RadixArk/Qwen4-35B-A3B-Dflash2")
-ModelFamily("Inkling-2-Mini", "incoai/Inkling-2-Mini-DFlash2")' ;;
+  upgrade) if [ -e "$FAKE/upgrade-old" ]; then make 1.7.5 'ModelFamily("Inkling-2-Mini", "incoai/Inkling-2-Mini-DFlash2")'
+    else make "\$(cat "$FAKE/upgrade-to" 2>/dev/null || echo 1.7.7)" 'ModelFamily("Qwen4-35B-A3B", "RadixArk/Qwen4-35B-A3B-Dflash2")
+ModelFamily("Inkling-2-Mini", "incoai/Inkling-2-Mini-DFlash2")'; fi ;;
   *) echo "Error: unexpected brew \$*"; exit 1 ;;
 esac
 EOF
@@ -326,7 +329,7 @@ ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
 EOF
 
 cat >"$WORK/fake_client.py" <<'EOF'
-import hashlib, http.client, json, os, socket, ssl, sys, time, urllib.parse
+import glob, hashlib, http.client, json, os, shutil, socket, ssl, sys, time, urllib.parse
 DIR, PORT, FAKE = sys.argv[1], int(sys.argv[2]), sys.argv[3]
 INK, Q4 = "unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M", "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M"
 failures = []
@@ -390,7 +393,8 @@ check(code == 202 and any(s["splash"]["state"] == "installing" for s in seen) an
 check(os.path.exists(os.path.join(DIR, "install.log")) and "brew update" in open(os.path.join(DIR, "install.log")).read(), "install.log written, brew update first")
 ink, q4 = entry(c, INK), entry(c, Q4)
 check(ink["state"] == "not_installed" and ink["current"] and ink["download_bytes"] == 18 * 10**9, f"Inkling: {ink['state']}, current, {ink['download_bytes']} bytes")
-check(q4["state"] == "unsupported" and "update Splash" in q4["message"] and q4["min_memory_gb"] == 24, f"Qwen 4 on Splash 1.7.3: unsupported ({q4['message']})")
+check(q4["state"] == "unsupported" and "update Splash" in q4["message"] and q4["min_memory_gb"] == 24 and q4.get("update_splash"),
+      f"Qwen 4 on Splash 1.7.3: unsupported ({q4['message']}), update_splash {q4.get('update_splash')}")
 
 for body, want, what in [({"id": Q4}, (409, "unsupported"), "select unsupported"), ({"id": INK}, (409, "not_installed"), "select not downloaded"),
                          ({"id": "nope/nope"}, (404, None), "select unknown"), ({"id": ""}, (400, None), "select empty")]:
@@ -414,6 +418,33 @@ code, m = https("GET", "/v1/models", token=token)
 check(code == 200 and m["data"][0]["id"] == INK, "/v1/models: Inkling")
 code, r = https("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]}, token=token)
 check(code == 200 and r["model"] == INK, "a chat without a model goes to the current one")
+
+# One click for a model this Splash can't serve: a download with update_splash updates Splash and
+# then downloads it, in the bridge. Cancelled while Splash updates, it isn't downloaded after; a
+# Splash that's still too old after the update fails it, saying so.
+open(os.path.join(FAKE, "upgrade-old"), "w").close()
+code, c = https("POST", "/lantern/v1/models/download", {"id": Q4, "update_splash": True}, token=token)
+q4 = entry(c, Q4)
+check(code == 202 and q4["state"] == "downloading" and q4["message"] == "Updating Splash…" and c["splash"]["state"] == "installing",
+      f"download Qwen 4 with update_splash: {code}, {q4['state']} {q4['message']!r}, Splash {c['splash']['state']}")
+c, seen = wait("Splash 1.7.5, still too old", lambda c: c["splash"]["version"] == "1.7.5" and entry(c, Q4)["state"] == "unsupported"
+               and entry(c, INK)["state"] == "serving")
+q4 = entry(c, Q4)
+check("newest Homebrew has" in q4["message"] and q4.get("update_splash"), f"Splash still too old after the update: {q4['message']!r}")
+os.remove(os.path.join(FAKE, "upgrade-old"))
+open(os.path.join(FAKE, "upgrade-to"), "w").write("1.7.6")  # 1.7.7 comes below, its installer not yet asked
+code, c = https("POST", "/lantern/v1/models/download", {"id": Q4, "update_splash": True}, token=token)
+code, c = https("POST", "/lantern/v1/models/cancel-download", {"id": Q4}, token=token)
+check(code == 200 and entry(c, Q4)["state"] == "unsupported" and c["splash"]["state"] == "installing",
+      f"cancelled while Splash updates: {entry(c, Q4)['state']}, Splash {c['splash']['state']}")
+code, c = https("POST", "/lantern/v1/models/download", {"id": Q4, "update_splash": True}, token=token)  # joins the install
+check(code == 202 and entry(c, Q4)["state"] == "downloading", f"asked again during the update: {code} {entry(c, Q4)['state']}")
+c, seen = wait("Qwen 4 downloaded after the update", lambda c: entry(c, Q4)["state"] == "installed" and entry(c, INK)["state"] == "serving")
+progress = [entry(s, Q4).get("progress") for s in seen if entry(s, Q4).get("progress") is not None]
+os.remove(os.path.join(FAKE, "upgrade-to"))
+check(c["splash"]["version"] == "1.7.6" and any(0 < x < 1 for x in progress) and c["current"] == INK,
+      f"update_splash: Splash {c['splash']['version']}, Qwen 4 {' → '.join(states(seen, Q4))}, Inkling still current")
+for d in glob.glob(os.path.join(FAKE, "models", "unsloth_Qwen4*")): shutil.rmtree(d)  # as if never downloaded, for below
 
 # Stop Serving in the moment between Splash coming back from an update and starting the model
 # (its installer asked, slowly, where Inkling is): nothing may start, and the state is idle.
@@ -476,6 +507,36 @@ env LANTERN_BRIDGE_DIR="$WORK/fakebridge" LANTERN_BRIDGE_PORT="$FAKE_PORT" LANTE
 BRIDGE_PID=$!
 PIDS+=($BRIDGE_PID)
 "$PY" -I "$WORK/fake_client.py" "$WORK/fakebridge" "$FAKE_PORT" "$FAKE" || { tail -30 "$WORK/fakebridge/bridge.log"; exit 1; }
+kill "$BRIDGE_PID"; wait "$BRIDGE_PID" 2>/dev/null || true
+
+echo "== the same on a Mac with 16 GB: Qwen 4 can't be downloaded, and no update helps"
+mkdir -p "$WORK/smallbridge"
+env LANTERN_BRIDGE_DIR="$WORK/smallbridge" LANTERN_BRIDGE_PORT="$FAKE_PORT" LANTERN_BRIDGE_BONJOUR=off \
+  LANTERN_SPLASH_PORT="$FAKE_SPLASH_PORT" LANTERN_SPLASH_BIN="$FAKE/bin/splash" LANTERN_BREW_BIN="$FAKE/brew" LANTERN_MEMORY_GB=16 \
+  "$WORK/lantern-bridge" serve >"$WORK/smallbridge/bridge.log" 2>&1 &
+BRIDGE_PID=$!
+PIDS+=($BRIDGE_PID)
+"$PY" -I - "$WORK/smallbridge" <<'EOF2' || { tail -30 "$WORK/smallbridge/bridge.log"; exit 1; }
+import http.client, json, os, socket, sys, time
+DIR, Q4 = sys.argv[1], "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M"
+class Unix(http.client.HTTPConnection):
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX); self.sock.connect(os.path.join(DIR, "admin.sock"))
+def admin(method, path, body=None):
+    c = Unix("bridge", timeout=30)
+    c.request(method, path, body=json.dumps(body) if body is not None else None)
+    r = c.getresponse(); data = r.read()
+    return r.status, (json.loads(data) if data.strip() else None)
+for _ in range(100):
+    try: admin("GET", "/status"); break
+    except OSError: time.sleep(0.1)
+q4 = next(m for m in admin("GET", "/models")[1]["models"] if m["id"] == Q4)
+code, e = admin("POST", "/models/download", {"id": Q4, "update_splash": True})
+ok = (q4["state"] == "unsupported" and "24 GB" in q4["message"] and "16 GB" in q4["message"] and not q4.get("update_splash")
+      and code == 409 and e["error"]["code"] == "unsupported")
+print(("ok    " if ok else "FAIL  ") + f"16 GB: Qwen 4 {q4['state']} ({q4['message']!r}), update_splash {q4.get('update_splash')}, download {code}")
+sys.exit(0 if ok else 1)
+EOF2
 kill "$BRIDGE_PID"; wait "$BRIDGE_PID" 2>/dev/null || true
 
 if [ "${1:-}" = "--spawn" ]; then

@@ -387,6 +387,20 @@ final class AssistantCell: UICollectionViewCell, UITextViewDelegate {
         moreButton.menu = UIMenu(children: [UIDeferredMenuElement.uncached { [weak self] done in
             done(self?.menuItems?() ?? [])
         }])
+        #if targetEnvironment(macCatalyst)
+        // Drawn by UIKit, its menu shown from it, as on the iPad. In the Mac's own style it's an
+        // AppKit pull-down button whose face is its menu's first item: the uncached menu above
+        // replaces that item each time it opens, and the symbol was gone once it closed.
+        moreButton.preferredBehavioralStyle = .pad
+        #endif
+        // Its symbol in its own colour whatever the state: while its menu is up the button is
+        // highlighted, and a plain button fades its symbol for that, to nothing on the Mac.
+        moreButton.configurationUpdateHandler = { button in
+            guard var config = button.configuration else { return }
+            config.image = UIImage(systemName: "ellipsis.circle")
+            config.imageColorTransformer = UIConfigurationColorTransformer { [weak button] color in button?.tintColor ?? color }
+            button.configuration = config
+        }
         var compare = UIButton.Configuration.plain()
         compare.title = "Compare"
         compare.image = UIImage(systemName: "rectangle.split.2x1")

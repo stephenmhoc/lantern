@@ -35,8 +35,8 @@ is no longer read).
 For development: `LANTERN_BRIDGE_PORT` and `LANTERN_SPLASH_PORT` set the ports,
 `LANTERN_BRIDGE_UPSTREAM=http://127.0.0.1:8000` uses a Splash already running instead of starting
 one (adopted: its one model, no switching or downloads), `LANTERN_BRIDGE_BONJOUR=off` doesn't
-advertise, `LANTERN_SPLASH_BIN` and `LANTERN_BREW_BIN` stand in for `splash` and `brew`, and
-`LANTERN_TAILNET_HOST` stands in for the Mac's MagicDNS name.
+advertise, `LANTERN_SPLASH_BIN` and `LANTERN_BREW_BIN` stand in for `splash` and `brew`,
+`LANTERN_MEMORY_GB` for the Mac's memory, and `LANTERN_TAILNET_HOST` for the Mac's MagicDNS name.
 
 ## Splash
 
@@ -90,12 +90,21 @@ stops for it and starts again after. Its output goes to `install.log`; its last 
 `splash.message` while it works, and a failure stays in `splash.install_error` until an install
 works.
 
+**One click for a model this Splash can't serve** (or any model, with no Splash yet): a download
+asked for with `"update_splash": true` starts installing or updating Splash (or joins the install
+already running) and waits for it, as `downloading` with the message "Updating Splash…" ("Installing
+Splash…") and no progress. When the install is done the bridge downloads it itself, so it carries on
+with the app closed: if the new Splash can serve it, it downloads as any other; if not, it fails
+saying so ("Splash 1.7.5 is the newest Homebrew has, and it can't serve Qwen 4 35B-A3B yet."), as
+does a failed install (its `install_error`). Cancelling it while Splash updates takes it off; the
+install goes on. A Mac without the memory a model needs is never offered this: no Splash fixes that.
+
 ### The catalog object
 
 `GET /lantern/v1/models` (and the admin `GET /models`, and `catalog` in the admin status):
 
 ```json
-{"name": "Mac Studio", "bridge": "0.3.0", "can_switch": true,
+{"name": "Mac Studio", "bridge": "0.3.1", "can_switch": true,
  "current": "unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M",
  "tailnet_address": "lantern-mac-studio.tail1234.ts.net:11443",
  "splash": {"state": "ready", "message": "", "version": "1.7.3", "homebrew": true},
@@ -107,7 +116,7 @@ works.
   {"id": "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M", "name": "Qwen 4 35B-A3B",
    "state": "unsupported", "installed": false, "current": false,
    "message": "Needs Splash 1.7.6 or later: update Splash.",
-   "download_bytes": 37000000000, "min_memory_gb": 24}]}
+   "download_bytes": 37000000000, "min_memory_gb": 24, "update_splash": true}]}
 ```
 
 - `splash.state`: `missing | outdated | installing | idle | starting | ready | failed` (`idle`:
@@ -119,7 +128,10 @@ works.
   download is `downloading` without them); capability fields only while serving.
   `download_bytes` is Splash's own figure when it lists the model, else the catalog's;
   `min_memory_gb` is the memory the model needs, when it names one (a Mac with less shows it
-  `unsupported`: "Needs 24 GB of memory.").
+  `unsupported`: "Needs a Mac with 24 GB of memory (this one has 16 GB)."). `update_splash`
+  (0.3.1 on; omitted when false): Splash is missing or too old for the model and Homebrew is
+  here, so a download with `update_splash` installs or updates Splash first (above); a model
+  waiting for that is `downloading` with its message.
 - `current` is the picked model, even while it isn't installed (Splash idle), and `""` after
   Stop Serving. `can_switch` is false for an adopted Splash, whose catalog is just the model it
   lists. `tailnet_address` is omitted when the Mac is on no tailnet.
@@ -136,7 +148,7 @@ Everything but pairing needs `Authorization: Bearer <token>`. Errors are `{"erro
 | `GET /lantern/v1/info` | `{name, version, backends: [{id: "splash", name: "Splash"}], splash: {state, message, version}}` |
 | `GET /lantern/v1/models` | the catalog; never 503 |
 | `POST /lantern/v1/models/select` | `{id}` → 202 + catalog: Splash switches to it, for every device. 400 no id; 404 unknown; 409 `code` `not_installed`, `unsupported` or `cannot_switch` (adopted) |
-| `POST /lantern/v1/models/download` | `{id}` → 202 + catalog; again while it runs changes nothing. 404 unknown; 409 `unsupported`, `cannot_switch`; 503 `splash_missing` |
+| `POST /lantern/v1/models/download` | `{id, update_splash?}` → 202 + catalog; again while it runs changes nothing. With `update_splash: true` a model Splash is missing or too old for installs or updates Splash first, then downloads (above). 404 unknown; 409 `unsupported` (also for memory, whatever `update_splash`), `cannot_switch`, `no_homebrew`; 503 `splash_missing` |
 | `POST /lantern/v1/models/cancel-download` | `{id}` → 200 + catalog |
 | `GET /v1/models` | Splash's model (below); 503 with a message while Splash isn't ready ("Inkling 2 Mini is starting.") |
 | `POST /v1/chat/completions` | passed to Splash, streamed back event by event; 503 while it isn't ready. No `model`: the current one. Another model's id: 409 `{"error": {"message": "Mac Studio is serving Qwen 4 35B-A3B now.", "code": "model_changed", "model": "<current id>"}}` |
@@ -223,7 +235,7 @@ Mac's bridge over the tailnet. The port and token are new each start, and only i
 | `GET /status` | `name, version, port, fingerprint, addresses, splash, models, catalog, devices, tailnet, proxy, pairing_code_expires` |
 | `GET /models` | the catalog |
 | `POST /models/select` | `{id}`, as devices; `{"id": ""}` stops serving (Splash stops, the bridge stays) |
-| `POST /models/download`, `POST /models/cancel-download` | `{id}`, as devices |
+| `POST /models/download`, `POST /models/cancel-download` | `{id}` (`update_splash` too), as devices |
 | `POST /splash/install` | 202: install or update Splash (above); 409 `no_homebrew` |
 | `POST /splash/restart` | try starting Splash again now |
 | `POST /tailnet/login` | start the node if needed; waits up to 15 s for `auth_url` → tailnet status |

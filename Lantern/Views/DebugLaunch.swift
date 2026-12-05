@@ -10,8 +10,10 @@ import UIKit
 /// - `-model e2b|e4b`: that Gemma answers for the run (`CatalogModel.launchModel`, not stored); the
 ///   simulator reports the Mac's memory and runs llama.cpp on the CPU, so E2B is the one to use there.
 /// - `-seedChats`: sample chats, once, the newest holding a comparison and a web search.
-/// - `-ui welcome|settings|general|modelpage|mac|personalization|sidebar|sidebarhidden|sidebarstress|search:<text>|chat|picker|compare|comparepicker`:
-///   opens that a second after launch (`chat` and the last three open the seeded chat first).
+/// - `-ui welcome|settings|general|modelpage|mac|personalization|sidebar|sidebarhidden|sidebarstress|search:<text>|chat|picker|compare|comparepicker|answermenu|composer|composerstop`:
+///   opens that a second after launch (`chat` and the last three open the seeded chat first);
+///   `answermenu` also opens and closes the last answer's ⋯ menu, printing `MENU` lines;
+///   `composer` types in the message box, `composerstop` shows its Stop.
 ///   `settings` is the root on iPhone and iPad (the General tab on the Mac), `modelpage` Models,
 ///   `mac` Connections; the Mac also takes `othermac` (Connections › Another Mac).
 ///   `sidebarhidden` opens with the sidebar hidden; `sidebarstress` hides and shows it 40 times,
@@ -107,6 +109,27 @@ enum DebugLaunch {
             case "sidebarhidden": hooks.toggleSidebar()
             case "sidebarstress": await stressSidebar(hooks)
             case "chat", "picker", "compare", "comparepicker": hooks.open(sampleTitle)
+            case "composer", "composerstop":
+                // The message box with something to send, or showing Stop (as while answering).
+                hooks.open(sampleTitle)
+                try? await Task.sleep(for: .seconds(1.5))
+                let windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
+                var queue: [UIView] = windows
+                while !queue.isEmpty {
+                    let view = queue.removeFirst()
+                    queue += view.subviews
+                    guard let composer = view as? ComposerView else { continue }
+                    if ui == "composer" {
+                        composer.text = "And in summer?"
+                    } else {
+                        // The chat sets it from the engine as it redraws: hold it on.
+                        Task { while true { composer.isRunning = true; try? await Task.sleep(for: .milliseconds(30)) } }
+                    }
+                }
+            case "answermenu":
+                hooks.open(sampleTitle)
+                try? await Task.sleep(for: .seconds(2))
+                await openAnswerMenu()
             case let ui where ui.hasPrefix("search:"):
                 hooks.sidebar()
                 hooks.search(String(ui.dropFirst("search:".count)))
@@ -141,6 +164,44 @@ enum DebugLaunch {
             try? await Task.sleep(for: .milliseconds(i % 4 == 0 ? 120 : 450))
         }
         print("STRESS done")
+    }
+
+    /// `-ui answermenu`: opens the last answer's ⋯ menu as a click does, closes it, and prints
+    /// `MENU` lines saying whether the button still shows its symbol (it vanished on the Mac).
+    private static func openAnswerMenu() async {
+        setvbuf(stdout, nil, _IOLBF, 0)
+        let windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
+        var queue: [UIView] = windows
+        var found: [UIButton] = []
+        while !queue.isEmpty {
+            let view = queue.removeFirst()
+            queue += view.subviews
+            if let button = view as? UIButton, button.accessibilityLabel == "More", button.window != nil, !button.isHidden {
+                found.append(button)
+            }
+        }
+        guard let button = found.max(by: { $0.convert($0.bounds, to: nil).maxY < $1.convert($1.bounds, to: nil).maxY }) else {
+            print("MENU no button")
+            return
+        }
+        func state(_ when: String) {
+            let image = button.imageView
+            print("MENU \(when): highlighted \(button.isHighlighted), image \(image?.image != nil), hidden \(image?.isHidden ?? true), alpha \(image?.alpha ?? 0), frame \(image?.frame ?? .zero), button \(button.bounds.size)")
+        }
+        state("before")
+        guard let interaction = button.contextMenuInteraction else {
+            print("MENU no context menu interaction: an AppKit pull-down button")
+            return
+        }
+        let present = NSSelectorFromString("_presentMenuAtLocation:")
+        guard interaction.responds(to: present) else { print("MENU can't present"); return }
+        typealias Present = @convention(c) (AnyObject, Selector, CGPoint) -> Void
+        unsafeBitCast(interaction.method(for: present), to: Present.self)(interaction, present, CGPoint(x: button.bounds.midX, y: button.bounds.midY))
+        try? await Task.sleep(for: .seconds(1.5))
+        state("open")
+        interaction.dismissMenu()
+        try? await Task.sleep(for: .seconds(1.5))
+        state("closed")
     }
 
     static let sampleTitle = "Keeping bread fresh"

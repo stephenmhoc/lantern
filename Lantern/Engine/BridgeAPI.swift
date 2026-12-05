@@ -80,6 +80,9 @@ nonisolated enum BridgeAPI {
             var downloadBytes: Int64?
             /// The memory a Mac needs to run it, when it needs more than most.
             var minMemoryGb: Int?
+            /// A download of it installs or updates Splash first, asked with `update_splash` (bridge
+            /// 0.3.1 on): Splash is missing or too old for it, and Homebrew is there.
+            var updateSplash: Bool?
             var vision: Bool?
             var tools: Bool?
             var thinking: Bool?

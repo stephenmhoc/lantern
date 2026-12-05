@@ -43,22 +43,27 @@ Apple Intelligence only names chats (`ChatTitler`).
   downloads; `MacLink`/`MacLink+Models`/`BridgeAPI`/`MacPairing`/`Tailnet` the Macs; `WebSearcher`
   Tavily; `ChatTitler` titles.
 - `Lantern/Chat`: the chat screen, in UIKit (`ChatViewController`; `ChatScreen` at its end is the
-  SwiftUI wrapper with the title and `ChatBanner`). `ComposerView`, `MessageCells`, `Markdown`,
+  SwiftUI wrapper with the title and `ChatBanner`). `ComposerView` (Send and Stop one filled
+  circle, 30 pt on the Mac and 34 on iPhone, amber with a black glyph, grey with nothing to send),
+  `MessageCells` (the ⋯ menu is iPad-style on the Mac: an AppKit pull-down lost its symbol), `Markdown`,
   `Attachments`, `ModelPicker` (the model's row, Think First, Search the Web), `EmptyChatView`.
 - `Lantern/Data`: `Conversation` (the one stored model) and `ChatStore` (its container).
 - `Lantern/Compare`: `CompareView`, two answers side by side with Continue With.
 - `Lantern/Views`: `RootView` (one window: sidebar column on iPad, drawer on iPhone; chats with
-  search, Rename and Delete by swipe or menu; New Chat, a plain glass `square.and.pencil`, at the
-  sidebar's top right and, with it hidden, beside its button; the Mac's title bar is below), `ModelsView`
+  search, Rename and Delete by swipe or menu; New Chat, a plain glass `square.and.pencil`, is the
+  chat's top bar's one trailing item, at the far right always, on iPhone, iPad and the Mac; the
+  Mac's title bar is below), `ModelsView`
   (Settings › Models: every model on this device and the Macs, downloads, picking; on a Mac,
-  On This Mac is never blank: built-in rows until the bridge answers, and the Splash row),
+  On This Mac is never blank: built-in rows until the bridge answers; Splash is a section of its
+  own under it, its version and its one fix; a model Splash is missing or too old for has a
+  Download that updates Splash first, in the bridge: `update_splash`),
   `ModelSetupView` (the welcome only), `SettingsView` (`SettingsPage`; three parts: General, the
   masked Tavily key, Personalization, Show Reply Stats, iCloud; Models; Connections, the Mac and
   Tailscale; the sheet's root lists them with their values, then the build and its expiry),
   `PersonalizationView`, `Computers/` (Settings › Connections: the paired Mac, or pairing;
   `MacSectionStatus`, a Mac's problem with its one fix),
   `LanternCommands` (the iPad menu bar, `BuildExpiry`), `DebugLaunch` (launch arguments, the e2e).
-- `Lantern/Mac` (Catalyst only): `MacServer`, `MacSettings`, `SettingsWindow` (a tab per part in a preference-style toolbar), `MacUpdater`. `MacSupport/` is a bundle loaded at launch for AppKit and Sparkle (`MacSupportAPI`).
+- `Lantern/Mac` (Catalyst only): `MacServer`, `MacSettings`, `SettingsWindow` (a tab per part in a preference-style toolbar, the native one: on macOS 26+ AppKit puts each tab in its own glass platter; a band and rule under it; pushed pages get "‹ General" back), `MacUpdater`. `MacSupport/` is a bundle loaded at launch for AppKit and Sparkle (`MacSupportAPI`).
 - `Bridge/` (Go): runs Splash (one model at a time from its catalog, loopback only) and serves it
   to paired devices on :11443: switching models, explicit downloads, installing Splash with
   Homebrew, and a tsnet node for the tailnet. `scripts/mac-bundle.sh` builds it into the Mac app with its LaunchAgent.
@@ -76,7 +81,8 @@ official xcframework has no simulator slice) and runs it on the CPU: use `-model
 
 There are no unit tests. Two end-to-end checks (and `scripts/bridge-e2e.sh [--spawn]` for the
 bridge: pairing both ways, streaming, tools, an image and the catalog against a running Splash,
-plus a run with a fake Splash and Homebrew: install, download, switch):
+plus a run with a fake Splash and Homebrew: install, download, `update_splash`, switch, and a
+16 GB Mac):
 
 ```sh
 # 1. The models, through the app's wrapper (Mac CLI). Greedy; prints PASS/FAIL.
@@ -94,8 +100,9 @@ scripts/e2e.sh --mac    # the paired Mac, if the simulator is paired
 ```
 
 Debug launch arguments (`DebugLaunch.swift`): `-model e2b|e4b`, `-seedChats`,
-`-ui welcome|modelpage|settings|general|mac|othermac|personalization|sidebar|sidebarhidden|sidebarstress|search:<text>|chat|picker|compare|comparepicker`
-(`modelpage` is Models, `mac` Connections; `sidebarstress` hides and shows the sidebar 40 times, resizing and changing chats, and prints `STRESS done`),
+`-ui welcome|modelpage|settings|general|mac|othermac|personalization|sidebar|sidebarhidden|sidebarstress|search:<text>|chat|picker|compare|comparepicker|answermenu|composer|composerstop`
+(`modelpage` is Models, `mac` Connections; `sidebarstress` hides and shows the sidebar 40 times, resizing and changing chats, and prints `STRESS done`;
+`answermenu` opens and closes the last answer's ⋯ menu and prints `MENU` lines; `composer` types in the message box, `composerstop` shows its Stop),
 `-testflight`, `-e2e [-mac]` (`-mac` picks the Mac for the run), `-pairCode <code> [-pairAt host:port@fingerprint]`.
 `-model` picks that Gemma for the run, not stored. The Mac also takes
 `-ui pair`, `-freshMac` (Debug: unregisters the agent and forgets both pairings, as a first launch), `-light`/`-dark` and `-snapshot <path> [-snapshotDelay s]`
@@ -121,9 +128,10 @@ DEVELOPER_ID_CERT_PASSWORD and SPARKLE_PRIVATE_KEY.
   window's, Mac-sized type, hover on the answer's controls. Mac-only code is under
   `#if targetEnvironment(macCatalyst)` (Catalyst is `os(iOS)`).
 - **The title bar** (`RootView.splitView`) is an NSToolbar UIKit builds from the columns' bars.
-  Sidebar shown: our Hide Sidebar right after the window's buttons (the system's is removed), New
-  Chat at the sidebar's trailing edge, both plain glass. Hidden: Show Sidebar, New Chat, then the
-  chat's title, as the chat's leading items. The window's title is set but not drawn (AppKit puts
+  Sidebar shown: our Hide Sidebar right after the window's buttons (the system's is removed).
+  Hidden: Show Sidebar, then the chat's title, as the chat's leading items. New Chat is the
+  chat's one trailing item, at the window's far right whether the sidebar shows or not; both
+  buttons plain glass. The window's title is set but not drawn (AppKit puts
   every item after it); the title is a text item. **No toolbar item may turn disabled or enabled**
   (New Chat isn't disabled on the Mac): AppKit swaps its button for an image view and throws
   laying out a constraint to the old one ("Unable to install constraint on view",

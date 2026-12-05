@@ -34,6 +34,10 @@ struct AvailableModel: Identifiable, Hashable, Sendable {
     var bytes: Int64?
     var isCurrent = false
     var isDownloaded = false
+    /// On a Mac: its Download installs or updates Splash first (the bridge does both).
+    var updatesSplash = false
+    /// On a Mac: what a download is doing before its progress ("Updating Splash…").
+    var note: String?
     var uid: String { "\(place.rawValue):\(id)" }
 
     /// What the row says under the name: "4.2 GB · Downloaded", "Downloading 42%", "Loading…".
@@ -45,9 +49,14 @@ struct AvailableModel: Identifiable, Hashable, Sendable {
             return "Running"
         case .installed: return [size, "Downloaded"].compactMap(\.self).joined(separator: " · ")
         case .loading: return "Loading…"
-        case .notDownloaded, .pending: return size ?? "Not downloaded"
-        // On a Mac, a download without progress is queued behind another.
-        case .downloading(let p): return p.map { "Downloading \(Int($0 * 100))%" } ?? (place == .device ? "Downloading…" : "Waiting…")
+        case .notDownloaded:
+            if updatesSplash { return [size, "Updates Splash first"].compactMap(\.self).joined(separator: " · ") }
+            return size ?? "Not downloaded"
+        case .pending: return [size, "Checking…"].compactMap(\.self).joined(separator: " · ")
+        // On a Mac, a download without progress is queued behind another, or waits for Splash.
+        case .downloading(let p):
+            if let p { return "Downloading \(Int(p * 100))%" }
+            return note ?? (place == .device ? "Downloading…" : "Waiting…")
         case .paused(let p): return "Paused at \(Int(p * 100))%"
         case .unavailable(let why): return why
         case .failed(let why): return why

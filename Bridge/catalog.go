@@ -140,8 +140,12 @@ func (c *knowledgeCache) link(libexec, version string, m catalogModel) string {
 	return path
 }
 
-// memoryGB is this Mac's memory, in GB as Apple counts it (1024³).
+// memoryGB is this Mac's memory, in GB as Apple counts it (1024³). LANTERN_MEMORY_GB stands in
+// for it (the e2e: a Mac too small for a model).
 var memoryGB = sync.OnceValue(func() int {
+	if v, err := strconv.Atoi(os.Getenv("LANTERN_MEMORY_GB")); err == nil && v > 0 {
+		return v
+	}
 	n, err := unix.SysctlUint64("hw.memsize")
 	if err != nil {
 		return 0
@@ -193,6 +197,9 @@ type catalogStatus struct {
 	BytesTotal    int64      `json:"bytes_total,omitempty"`
 	DownloadBytes int64      `json:"download_bytes,omitempty"`
 	MinMemoryGB   int        `json:"min_memory_gb,omitempty"`
+	// A download of it installs or updates Splash first, when asked with update_splash: Splash
+	// is missing or too old for it, and Homebrew is here.
+	UpdateSplash bool `json:"update_splash,omitempty"`
 	// While serving: what it can do, from Splash.
 	Vision        bool `json:"vision,omitempty"`
 	Tools         bool `json:"tools,omitempty"`
@@ -226,11 +233,22 @@ func (b *bridge) catalog() catalog {
 			e.DownloadBytes = n
 		}
 		supported, why := s.supported(m)
+		fits, _ := fitsMemory(m)
 		e.Installed = supported && s.installed(m)
 		job := s.downloads.job(m.ID)
 		switch {
+		case s.waitsForInstall(m.ID):
+			// Downloaded once Splash is installed or updated: install.go.
+			e.State, e.Message = modelDownloading, "Updating Splash…"
+			if bin, _, _ := s.where(); bin == "" {
+				e.Message = "Installing Splash…"
+			}
 		case !supported:
 			e.State, e.Message = modelUnsupported, why
+			e.UpdateSplash = fits && brewPath() != ""
+			if f := s.downloads.failure(m.ID); f != "" && fits {
+				e.Message = f // an update that didn't help, or didn't work
+			}
 		case e.Current && st.State == splashReady:
 			e.State = modelServing
 			for _, sm := range served {
@@ -254,6 +272,9 @@ func (b *bridge) catalog() catalog {
 			e.State, e.Message = modelNotInstalled, s.downloads.failure(m.ID)
 			if e.Message != "" {
 				e.State = modelFailed
+			}
+			if bin, _, _ := s.where(); bin == "" {
+				e.UpdateSplash = brewPath() != "" // no Splash yet: a download installs it first
 			}
 		}
 		c.Models = append(c.Models, e)
@@ -342,11 +363,19 @@ func (b *bridge) selectModel(w http.ResponseWriter, r *http.Request, allowNone b
 	writeCatalog(w, http.StatusAccepted, b.catalog())
 }
 
+// downloadModel queues a download. With "update_splash": true, a model this Splash can't serve
+// (or any, with no Splash yet) waits for Splash to be installed or updated, and downloads after:
+// one request, carried on by the bridge with the app closed.
 func (b *bridge) downloadModel(w http.ResponseWriter, r *http.Request) {
-	id, ok := readModelID(w, r)
-	if !ok {
+	var body struct {
+		ID           *string `json:"id"`
+		UpdateSplash bool    `json:"update_splash"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil || body.ID == nil {
+		apiError(w, http.StatusBadRequest, `Send {"id": "<model id>"}.`)
 		return
 	}
+	id := strings.TrimSpace(*body.ID)
 	m := catalogEntry(id)
 	switch {
 	case id == "":
@@ -359,7 +388,20 @@ func (b *bridge) downloadModel(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusNotFound, "This Mac doesn't serve "+id+".")
 		return
 	}
-	if ok, why := b.splash.supported(*m); !ok {
+	if ok, why := fitsMemory(*m); !ok {
+		apiErrorCode(w, http.StatusConflict, "unsupported", m.Name+": "+why, nil)
+		return
+	}
+	supported, why := b.splash.supported(*m)
+	if bin, _, _ := b.splash.where(); body.UpdateSplash && (!supported || bin == "") {
+		if err := b.splash.downloadAfterInstall(*m); err != nil {
+			apiErrorCode(w, http.StatusConflict, "no_homebrew", err.Error(), nil)
+			return
+		}
+		writeCatalog(w, http.StatusAccepted, b.catalog())
+		return
+	}
+	if !supported {
 		apiErrorCode(w, http.StatusConflict, "unsupported", m.Name+": "+why, nil)
 		return
 	}

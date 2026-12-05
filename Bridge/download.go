@@ -53,6 +53,21 @@ func (d *downloads) failure(id string) string {
 	return d.failures[id]
 }
 
+func (d *downloads) fail(id, why string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.failures == nil {
+		d.failures = map[string]string{}
+	}
+	d.failures[id] = why
+}
+
+func (d *downloads) clearFailure(id string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	delete(d.failures, id)
+}
+
 var errNoInstaller = errors.New("Splash isn't installed.")
 
 // download queues m's download, unless it's queued already or installed.
@@ -78,9 +93,11 @@ func (s *splash) download(m catalogModel) error {
 	return nil
 }
 
-// cancelDownload stops id's download, or takes it off the queue. What it fetched stays in the
-// Hub's cache, so a download started again goes on from there.
+// cancelDownload stops id's download, or takes it off the queue (or off the downloads waiting
+// for an install, which goes on). What it fetched stays in the Hub's cache, so a download
+// started again goes on from there.
 func (s *splash) cancelDownload(id string) {
+	s.dropAfterInstall(id)
 	d := &s.downloads
 	d.mu.Lock()
 	defer d.mu.Unlock()

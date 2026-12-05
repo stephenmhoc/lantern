@@ -30,7 +30,6 @@ struct ModelsView: View {
                     if MacServer.canServe {
                         MacSectionStatus(link: own)
                         ForEach(own.available, id: \.uid) { row($0, link: own) }
-                        SplashRowView(link: own)
                     }
                 } header: {
                     Text("On This Mac")
@@ -39,6 +38,16 @@ struct ModelsView: View {
                         Text(why)
                     } else {
                         Text(Self.switchFooter("This Mac"))
+                    }
+                }
+                if MacServer.canServe {
+                    // What runs those models, on its own: its version and its one fix.
+                    Section {
+                        SplashRowView(link: own)
+                    } header: {
+                        Text("Splash")
+                    } footer: {
+                        Text("Splash runs the models on this Mac. Lantern installs and updates it with Homebrew, and a model that needs a newer Splash updates it when you download it.")
                     }
                 }
             }
@@ -247,7 +256,7 @@ struct ModelsView: View {
         }
         guard let link else { return }
         Task {
-            do { try await link.download(model: model.id) } catch { problem = error.localizedDescription }
+            do { try await link.download(model: model.id, updateSplash: model.updatesSplash) } catch { problem = error.localizedDescription }
         }
     }
 
@@ -269,7 +278,7 @@ private struct SplashRowView: View {
         let splash = link.splashRow
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 3) {
-                Text("Splash").foregroundStyle(Color(.label))
+                Text(splash?.version.map { "Splash \($0)" } ?? "Splash").foregroundStyle(Color(.label))
                 HStack(spacing: 6) {
                     if splash?.working == true { ProgressView().controlSize(.mini) }
                     Text(splash?.status ?? "Checking…").monospacedDigit()

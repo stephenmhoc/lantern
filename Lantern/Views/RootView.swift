@@ -141,10 +141,11 @@ struct RootView: View {
     ///
     /// The Mac's title bar is an NSToolbar that UIKit builds from the two columns' bars: the
     /// sidebar's items in its part of the title bar, the chat's after it. Our sidebar button sits
-    /// right after the window's buttons and New Chat at the sidebar's trailing edge; with the
-    /// sidebar hidden UIKit drops its items, and the chat's bar leads with the same two, then the
-    /// chat's title. The window draws no title of its own (`MacWindow`): AppKit puts every item
-    /// after it, so the title is the chat's last leading item instead.
+    /// right after the window's buttons; with the sidebar hidden UIKit drops its items, and the
+    /// chat's bar leads with it, then the chat's title. New Chat is the chat's one trailing item,
+    /// at the window's far right whether the sidebar shows or not (the iPad's and iPhone's too).
+    /// The window draws no title of its own (`MacWindow`): AppKit puts every item after it, so
+    /// the title is the chat's last leading item instead.
     /// Every item stays enabled: an item that turns disabled or enabled swaps its button for an
     /// image view, and AppKit's toolbar then throws laying out a constraint to the old one
     /// ("Unable to install constraint on view", NSToolbarItemGroupLayoutWrapper).
@@ -155,21 +156,20 @@ struct RootView: View {
                 .toolbar(removing: .sidebarToggle)
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) { sidebarButton("Hide Sidebar") }
-                    ToolbarItem(placement: .topBarTrailing) { newChatButton }
                 }
             #else
             sidebar
             #endif
         } detail: {
             chat
-                // The iPad: the title after the leading items (the sidebar button and New Chat).
+                // The iPad: the title after the leading items (the sidebar button).
                 .toolbarRole(.editor)
                 .toolbar {
-                    // The sidebar has New Chat while it shows. Hidden, the chat's leading items are
-                    // the sidebar button and New Chat, then its title.
+                    // New Chat at the far right, always: one item that never changes.
+                    ToolbarItem(placement: .topBarTrailing) { newChatButton }
+                    // Hidden, the chat's leading items are the sidebar button, then its title.
                     if columns == .detailOnly {
                         ToolbarItem(placement: .topBarLeading) { sidebarButton("Show Sidebar") }
-                        ToolbarItem(placement: .topBarLeading) { newChatButton }
                     }
                     #if targetEnvironment(macCatalyst)
                     if #available(iOS 26, *) {
@@ -199,8 +199,8 @@ struct RootView: View {
             #endif
     }
 
-    /// New Chat in a toolbar: the sidebar's on the Mac, and the chat's with the sidebar hidden (the
-    /// iPad's too). Nothing to do on the new-chat page itself; the Mac's stays enabled (above).
+    /// New Chat, the chat's trailing toolbar item everywhere. Nothing to do on the new-chat page
+    /// itself; the Mac's stays enabled (above).
     private var newChatButton: some View {
         Button("New Chat", systemImage: "square.and.pencil") { newChat() }
             #if !targetEnvironment(macCatalyst)
@@ -227,11 +227,8 @@ struct RootView: View {
                             Button("Chats and Settings", systemImage: "sidebar.left") { setDrawer(true) }
                                 .overlay(alignment: .topTrailing) { if needsAttention { attentionBadge } }
                         }
-                        // Beside the drawer's button, as on the iPad with its sidebar hidden. The
-                        // drawer has its own: one at a time.
-                        if !drawerOpen {
-                            ToolbarItem(placement: .topBarLeading) { newChatButton }
-                        }
+                        // At the far right, as on the iPad and the Mac.
+                        ToolbarItem(placement: .topBarTrailing) { newChatButton }
                     }
                 }
                 .accessibilityHidden(drawerOpen)
@@ -393,21 +390,19 @@ struct RootView: View {
         Button("Delete", systemImage: "trash", role: .destructive) { deleting = c }
     }
 
-    /// "Lantern" with the flame, the iPad's hide-sidebar button, New Chat at the far right, and the
-    /// search field.
+    /// "Lantern" with the flame, the iPad's hide-sidebar button, and the search field. (New Chat is
+    /// the chat's, at its top right.)
     private var sidebarHeader: some View {
         VStack(spacing: 12) {
             HStack(spacing: 8) {
                 Image(systemName: "flame.fill").foregroundStyle(.tint).accessibilityHidden(true)
                 Text("Lantern").font(.title3.weight(.bold)).accessibilityAddTraits(.isHeader)
                 Spacer()
-                // Glass buttons, like Settings at the bottom. ⌘N lives in the menu bar
-                // (LanternCommands), so it works with the sidebar hidden. On the new chat already,
-                // New Chat just puts the drawer away.
+                // A glass button, like Settings at the bottom. ⌘N lives in the menu bar
+                // (LanternCommands), so it works with the sidebar hidden.
                 if isWide {
                     headerButton("Hide Sidebar", systemImage: "sidebar.left") { toggleSidebar() }
                 }
-                headerButton("New Chat", systemImage: "square.and.pencil") { newChat() }
             }
             .frame(minHeight: 44)
             HStack(spacing: 6) {
@@ -703,7 +698,7 @@ enum MacWindow {
         for case let scene as UIWindowScene in UIApplication.shared.connectedScenes where scene !== SettingsWindow.shared.scene {
             scene.sizeRestrictions?.minimumSize = CGSize(width: 700, height: 480)
             scene.title = title ?? ""
-            // The chat's toolbar shows the title after the sidebar button and New Chat
+            // The chat's toolbar shows the title after the sidebar button
             // (`RootView.splitView`); the window's own would come first. Still set, for the
             // Window menu and Mission Control.
             if #available(iOS 26, *) { scene.titlebar?.titleVisibility = .hidden }

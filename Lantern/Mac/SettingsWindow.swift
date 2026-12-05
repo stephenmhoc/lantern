@@ -52,6 +52,7 @@ final class SettingsWindow {
         scene.titlebar?.toolbar = tabs.toolbar
         scene.titlebar?.toolbarStyle = .preference
         scene.titlebar?.titleVisibility = .visible
+        scene.titlebar?.separatorStyle = .line  // and `HeaderBand` behind it
     }
 }
 
@@ -107,13 +108,48 @@ struct SettingsWindowView: View {
 
     var body: some View {
         let tab = window.tab
-        NavigationStack(path: Binding(get: { window.paths[tab] ?? [] }, set: { window.paths[tab] = $0 })) {
+        let path = Binding(get: { window.paths[tab] ?? [] }, set: { window.paths[tab] = $0 })
+        NavigationStack(path: path) {
             tab.view
                 .toolbar(.hidden, for: .navigationBar)  // the tab names it, in the window's title
-                .navigationDestination(for: SettingsPage.self) { $0.view }
+                .navigationDestination(for: SettingsPage.self) { page in
+                    // A pushed page: its title, and a back button that says where it goes.
+                    page.view
+                        .navigationBarBackButtonHidden()
+                        .toolbar {
+                            ToolbarItem(placement: .topBarLeading) {
+                                Button { if !path.wrappedValue.isEmpty { path.wrappedValue.removeLast() } } label: {
+                                    // One text with the chevron in it: a toolbar shows a Label's or a
+                                    // stack's icon alone.
+                                    Text("\(Image(systemName: "chevron.left")) \(tab.title)")
+                                }
+                                .help("Back to \(tab.title)")
+                                .accessibilityLabel("Back to \(tab.title)")
+                                .keyboardShortcut("[", modifiers: .command)
+                            }
+                        }
+                }
         }
         .id(tab)  // a stack of its own per tab
+        .overlay(alignment: .top) { HeaderBand() }
         .background(SceneReader { window.attach($0) })
+    }
+}
+
+/// The title bar's band behind the title and tabs: the window's own background, ruled off from
+/// the page, as a native preference window has it. (The page is drawn up under the title bar, so
+/// without it the grouped grey ran on up behind the tabs and they floated over the page.)
+private struct HeaderBand: View {
+    var body: some View {
+        GeometryReader { geo in
+            VStack(spacing: 0) {
+                Color(.systemBackground).frame(height: geo.safeAreaInsets.top)
+                Divider()
+            }
+            .ignoresSafeArea(edges: .top)
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 }
 

@@ -18,23 +18,32 @@ extension MacLink {
             }
         }
         let outdated = ["missing", "outdated"].contains(catalog.splash?.state ?? "")
+        let homebrew = catalog.splash?.homebrew ?? true
         return catalog.models.map { m in
+            // A row a newer (or any) Splash fixes has a Download that updates Splash first.
+            let updates = m.updateSplash == true
             let state: AvailableModel.State = switch m.state {
             case "serving": .ready
             case "loading": .loading
             case "installed": .installed
             case "downloading": .downloading(m.progress)
+            case "unsupported" where updates:
+                // "Needs Splash 1.7.6 or later" is what Download fixes; anything else is how the
+                // last try went ("Splash 1.7.5 is the newest Homebrew has…").
+                Self.unsupportedText(m).hasPrefix("Needs") ? .notDownloaded : .failed(Self.unsupportedText(m))
             case "unsupported": .unavailable(Self.unsupportedText(m))
             case "failed": m.installed == true ? .installed : .failed(m.message ?? "The download failed.")
-            default: outdated ? .unavailable("Needs Splash") : .notDownloaded
+            default:
+                if updates || !outdated { .notDownloaded }
+                else if !homebrew { .unavailable("Needs Splash, which needs Homebrew") }
+                else { .unavailable(slot == .own ? "Needs Splash: install it below" : "Needs Splash on that Mac") }
             }
             var row = AvailableModel(
                 place: place, id: m.id, name: m.name.isEmpty ? MacLink.displayName(m.id) : m.name, state: state,
                 bytes: m.downloadBytes, isCurrent: m.current ?? (m.id == catalog.current),
                 isDownloaded: m.installed ?? ["serving", "loading", "installed"].contains(m.state))
-            if let gb = m.minMemoryGb, gb > 0, !row.isDownloaded, case .notDownloaded = state {
-                row.state = .unavailable("Needs \(gb) GB of memory")
-            }
+            row.updatesSplash = updates
+            if m.state == "downloading", let message = m.message, !message.isEmpty { row.note = message }
             return row
         }
     }
@@ -47,7 +56,7 @@ extension MacLink {
         func row(place: ModelPlace) -> AvailableModel {
             let memoryGB = Int(ProcessInfo.processInfo.physicalMemory / (1 << 30))
             let state: AvailableModel.State = minMemoryGB > 0 && memoryGB < minMemoryGB
-                ? .unavailable("Needs \(minMemoryGB) GB of memory") : .pending
+                ? .unavailable("Needs a Mac with \(minMemoryGB) GB of memory (this one has \(memoryGB) GB)") : .pending
             return AvailableModel(place: place, id: id, name: name, state: state, bytes: bytes)
         }
     }
@@ -60,8 +69,10 @@ extension MacLink {
     /// Splash on this Mac, as its row in Settings › Models shows it.
     struct SplashRow: Equatable {
         enum Action: Equatable { case install, update, getHomebrew }
-        /// "1.7.3 · Installed", "Not installed", "Installing…".
+        /// "Installed", "Update available", "Not installed", "Installing…".
         var status: String
+        /// "1.7.3", once installed.
+        var version: String? = nil
         /// Under it: how the last install failed, or the installer's last line.
         var detail: String?
         var action: Action?
@@ -80,12 +91,12 @@ extension MacLink {
             return SplashRow(status: "Not installed", detail: splashInstallError, action: fix ?? .install)
         case "installing":
             let line = (splash.message ?? "").trimmingCharacters(in: .whitespaces)
-            return SplashRow(status: version == nil ? "Installing…" : "Updating…", detail: line.isEmpty ? nil : line, working: true)
+            return SplashRow(status: version == nil ? "Installing…" : "Updating…", version: version,
+                             detail: line.isEmpty ? nil : line, working: true)
         case "outdated":
-            return SplashRow(status: [version, "Update needed"].compactMap(\.self).joined(separator: " · "),
-                             detail: splashInstallError, action: fix ?? .update)
+            return SplashRow(status: "Update needed", version: version, detail: splashInstallError, action: fix ?? .update)
         default:
-            return SplashRow(status: [version, needsNewer ? "Update available" : "Installed"].compactMap(\.self).joined(separator: " · "),
+            return SplashRow(status: needsNewer ? "Update available" : "Installed", version: version,
                              detail: needsNewer ? splashInstallError : nil, action: needsNewer ? fix ?? .update : nil)
         }
     }
@@ -98,7 +109,7 @@ extension MacLink {
             message = String(message.dropLast(tail.count))
         }
         if message.hasSuffix(".") { message.removeLast() }
-        if !message.isEmpty, message.count <= 60 { return message }
+        if !message.isEmpty, message.count <= 120 { return message }
         if let gb = m.minMemoryGb, gb > 0, m.message?.localizedCaseInsensitiveContains("memory") == true {
             return "Needs \(gb) GB of memory"
         }
@@ -112,6 +123,7 @@ extension MacLink {
 
     /// Whether a model row's problem is fixed by updating Splash.
     func needsSplashUpdate(_ model: AvailableModel) -> Bool {
+        if model.updatesSplash { return true }
         guard case .unavailable(let why) = model.state else { return false }
         return why.localizedCaseInsensitiveContains("splash")
     }
@@ -188,22 +200,29 @@ extension MacLink {
     }
 
     /// Starts downloading a model on the Mac (Splash's installer); progress comes with the catalog.
-    func download(model id: String) async throws {
-        try await post("/lantern/v1/models/download", id: id)
+    /// `updateSplash`: the bridge installs or updates Splash first, then downloads it, on its own.
+    func download(model id: String, updateSplash: Bool = false) async throws {
+        try await post("/lantern/v1/models/download", id: id, updateSplash: updateSplash)
     }
 
     func cancelDownload(model id: String) async {
         try? await post("/lantern/v1/models/cancel-download", id: id)
     }
 
-    private func post(_ path: String, id: String) async throws {
+    private struct ModelRequest: Encodable {
+        let id: String
+        var updateSplash: Bool?
+        enum CodingKeys: String, CodingKey { case id, updateSplash = "update_splash" }
+    }
+
+    private func post(_ path: String, id: String, updateSplash: Bool = false) async throws {
         if route.host == nil { await resolve() }
         guard let host = route.host, var request = MacPairing.request(host, path, timeout: 15, slot: slot) else {
             throw MacError.unreachable
         }
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONEncoder().encode(["id": id])
+        request.httpBody = try JSONEncoder().encode(ModelRequest(id: id, updateSplash: updateSplash ? true : nil))
         let (data, response) = try await session.data(for: request)
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard code < 300 else {

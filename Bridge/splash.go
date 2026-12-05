@@ -90,7 +90,10 @@ type splash struct {
 	unsupported map[string]string  // "<version> <model id>" → why that Splash can't serve it
 	installing  bool
 	installErr  string // how the last install failed, until one works
-	client      *http.Client
+	// Models to download once the install running now is done (a download asked for with
+	// update_splash: install.go), in the order asked.
+	afterInstall []string
+	client       *http.Client
 }
 
 func newSplash(dir string, port int, upstream, model string, save func(string) error) *splash {
@@ -233,10 +236,19 @@ func (s *splash) where() (bin, libexec, version string) {
 	return s.bin, s.libexec, s.status.Version
 }
 
-// supported says whether this Splash can serve m on this Mac, and if not, why.
-func (s *splash) supported(m catalogModel) (bool, string) {
+// fitsMemory says whether this Mac has the memory m needs, and if not, says so: no Splash fixes it.
+func fitsMemory(m catalogModel) (bool, string) {
 	if m.MinMemory > 0 && memoryGB() > 0 && memoryGB() < m.MinMemory {
-		return false, fmt.Sprintf("Needs %d GB of memory.", m.MinMemory)
+		return false, fmt.Sprintf("Needs a Mac with %d GB of memory (this one has %d GB).", m.MinMemory, memoryGB())
+	}
+	return true, ""
+}
+
+// supported says whether this Splash can serve m on this Mac, and if not, why. Unless it's the
+// memory (fitsMemory), a newer Splash fixes it.
+func (s *splash) supported(m catalogModel) (bool, string) {
+	if ok, why := fitsMemory(m); !ok {
+		return false, why
 	}
 	bin, libexec, v := s.where()
 	if bin == "" || v == "" {

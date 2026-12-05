@@ -12,7 +12,12 @@ final class ComposerView: UIView, UITextViewDelegate {
     let modeButton = HitButton(configuration: .gray())
     /// The collapsed row's model button: the symbol alone, opening the same picker (`syncModeIcon`).
     let modeIconButton = HitButton(configuration: .plain())
-    let sendButton = HitButton(configuration: .plain())
+    /// Send, and Stop while this chat answers: a filled circle of one size, amber with a black
+    /// glyph when it can act (amber takes black), quiet grey when there's nothing to send.
+    let sendButton = HitButton(configuration: .filled())
+    private var sendSize: NSLayoutConstraint!
+    /// The circle's diameter: Messages' and ChatGPT's size on each platform, growing with the text.
+    private static var sendDiameter: CGFloat { Device.isMac ? 30 : 34 }
     /// Files and photos; its menu is set by the chat, which knows what the mode can read.
     let attachButton = HitButton(configuration: .plain())
     private let placeholder = UILabel()
@@ -119,8 +124,18 @@ final class ComposerView: UIView, UITextViewDelegate {
         modeButton.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         sendButton.configuration?.contentInsets = .zero
+        sendButton.configuration?.cornerStyle = .capsule
+        sendButton.configuration?.background.cornerRadius = Self.sendDiameter / 2
         sendButton.isPointerInteractionEnabled = true
+        sendButton.pointerStyleProvider = { button, _, _ in
+            UIPointerStyle(effect: .highlight(UITargetedPreview(view: button)), shape: .roundedRect(button.bounds, radius: button.bounds.height / 2))
+        }
+        sendButton.configurationUpdateHandler = { [weak self] button in self?.styleSend(button) }
+        #if targetEnvironment(macCatalyst)
+        sendButton.preferredBehavioralStyle = .pad  // drawn by UIKit: a circle, not an AppKit bezel
+        #endif
         sendButton.setContentHuggingPriority(.required, for: .horizontal)
+        sendButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         sendButton.addAction(UIAction { [weak self] _ in
             guard let self else { return }
             // A light tap to confirm the button did something; the keyboard's Return needs none.
@@ -253,8 +268,11 @@ final class ComposerView: UIView, UITextViewDelegate {
         }
 
         heightConstraint = textView.heightAnchor.constraint(equalToConstant: 38)
+        sendSize = sendButton.widthAnchor.constraint(equalToConstant: Self.sendDiameter)
         NSLayoutConstraint.activate([
             heightConstraint,
+            sendSize,
+            sendButton.heightAnchor.constraint(equalTo: sendButton.widthAnchor),
             modeButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 32),
             modeIconButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 44),
             modeIconButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
@@ -305,9 +323,34 @@ final class ComposerView: UIView, UITextViewDelegate {
 
     private func updateForTextSize() {
         updateModeTitle()
-        // The send glyph grows with the text, up to a point.
-        let size = min(56, UIFontMetrics(forTextStyle: .body).scaledValue(for: 30, compatibleWith: traitCollection))
-        sendButton.configuration?.preferredSymbolConfigurationForImage = .init(pointSize: size)
+        // The circle grows with the text, up to a point, its glyph with it.
+        let base = Self.sendDiameter
+        let size = min(base * 1.6, UIFontMetrics(forTextStyle: .body).scaledValue(for: base, compatibleWith: traitCollection))
+        sendSize.constant = size
+        sendButton.configuration?.background.cornerRadius = size / 2
+        sendButton.setNeedsUpdateConfiguration()
+    }
+
+    /// The send circle's look for its state: amber with a black glyph when it can send or stop,
+    /// a grey circle with a faint glyph when there's nothing to send, a little darker pressed.
+    private func styleSend(_ button: UIButton) {
+        guard var config = button.configuration else { return }
+        let diameter = sendSize?.constant ?? Self.sendDiameter
+        let glyph: CGFloat = isRunning ? diameter * 0.34 : diameter * 0.5
+        config.image = UIImage(systemName: isRunning ? "stop.fill" : "arrow.up")
+        config.preferredSymbolConfigurationForImage = .init(pointSize: glyph, weight: isRunning ? .regular : .semibold)
+        if button.isEnabled {
+            let amber = GlowView.amber
+            config.baseBackgroundColor = button.isHighlighted
+                ? amber.resolvedColor(with: button.traitCollection).withBrightness(0.85) : amber
+            config.baseForegroundColor = .black
+        } else {
+            config.baseBackgroundColor = .tertiarySystemFill
+            config.baseForegroundColor = .tertiaryLabel
+        }
+        config.background.backgroundColorTransformer = nil
+        config.imageColorTransformer = nil
+        button.configuration = config
     }
 
     func textViewDidChange(_ textView: UITextView) { textDidChange(notify: true) }
@@ -397,13 +440,13 @@ final class ComposerView: UIView, UITextViewDelegate {
     private var hasText: Bool { !textView.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     private func updateButton() {
-        let name = isRunning ? "stop.circle.fill" : "arrow.up.circle.fill"
-        sendButton.configuration?.image = UIImage(systemName: name)
+        let name = isRunning ? "stop.fill" : "arrow.up"
         sendButton.accessibilityLabel = isRunning ? "Stop" : "Send"
         sendButton.accessibilityUserInputLabels = isRunning ? ["Stop", "Stop answer"] : ["Send"]
         sendButton.largeContentTitle = sendButton.accessibilityLabel
         sendButton.largeContentImage = UIImage(systemName: name)
         sendButton.isEnabled = isRunning || (canSend && (hasText || !attachments.isEmpty))
+        sendButton.setNeedsUpdateConfiguration()
     }
 
     private func renderChips() {
@@ -447,6 +490,15 @@ final class ComposerView: UIView, UITextViewDelegate {
 
 /// The message field. Tells the composer when its width changes, which only it knows for sure:
 /// the composer's own layout runs before the stack view inside it has resized the field.
+private extension UIColor {
+    /// The same color, its brightness scaled (pressed states).
+    func withBrightness(_ factor: CGFloat) -> UIColor {
+        var h: CGFloat = 0, sat: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        guard getHue(&h, saturation: &sat, brightness: &b, alpha: &a) else { return self }
+        return UIColor(hue: h, saturation: sat, brightness: b * factor, alpha: a)
+    }
+}
+
 final class ComposerTextView: UITextView {
     var onWidthChange: (() -> Void)?
     /// Paste with an image or a PDF (and no text) on the pasteboard attaches it instead.
