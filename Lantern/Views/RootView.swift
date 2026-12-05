@@ -17,6 +17,9 @@ struct RootView: View {
     @State private var sheet: Sheet?
     @State private var settingsPath: [SettingsPage] = []
     @State private var columns = NavigationSplitViewVisibility.all
+    /// iPad and Mac: the sidebar column has left the window, at the end of its hide animation, when
+    /// UIKit drops its bar's items: only then does the chat show its own sidebar button (`splitView`).
+    @State private var sidebarGone = false
     /// iPhone: whether the side panel is out, and how far a drag has moved it. The drag is plain
     /// state, not `@GestureState`: that snaps back to 0 the instant the finger lifts, so the panel
     /// jumped shut for a frame before animating open. It's put back to 0 in the same animation that
@@ -142,7 +145,9 @@ struct RootView: View {
     /// The Mac's title bar is an NSToolbar that UIKit builds from the two columns' bars: the
     /// sidebar's items in its part of the title bar, the chat's after it. Our sidebar button sits
     /// right after the window's buttons; with the sidebar hidden UIKit drops its items, and the
-    /// chat's bar leads with it, then the chat's title. New Chat is the chat's one trailing item,
+    /// chat's bar leads with it, then the chat's title. It joins only once the sidebar column has
+    /// gone (`sidebarGone`), in the same update in which UIKit drops the sidebar's button: added
+    /// with `columns`, both showed while the sidebar slid away. New Chat is the chat's one trailing item,
     /// at the window's far right whether the sidebar shows or not (the iPad's and iPhone's too).
     /// The window draws no title of its own (`MacWindow`): AppKit puts every item after it, so
     /// the title is the chat's last leading item instead.
@@ -157,8 +162,10 @@ struct RootView: View {
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) { sidebarButton("Hide Sidebar") }
                 }
+                .background(InWindow { sidebarGone = !$0 })
             #else
             sidebar
+                .background(InWindow { sidebarGone = !$0 })
             #endif
         } detail: {
             chat
@@ -168,7 +175,9 @@ struct RootView: View {
                     // New Chat at the far right, always: one item that never changes.
                     ToolbarItem(placement: .topBarTrailing) { newChatButton }
                     // Hidden, the chat's leading items are the sidebar button, then its title.
-                    if columns == .detailOnly {
+                    // Only once the sidebar has gone, with its own button: while it slides away
+                    // both would show. Shown again, this one goes at once.
+                    if columns == .detailOnly && sidebarGone {
                         ToolbarItem(placement: .topBarLeading) { sidebarButton("Show Sidebar") }
                     }
                     #if targetEnvironment(macCatalyst)
@@ -783,5 +792,28 @@ struct ProminentLabel: ViewModifier {
 
     func body(content: Content) -> some View {
         content.foregroundStyle(isEnabled ? AnyShapeStyle(Color.black) : AnyShapeStyle(.secondary))
+    }
+}
+
+/// Reports whether its view is in a window, as soon as UIKit adds or removes it: a split view's
+/// column leaves the window in the same update as its bar's items (`RootView.sidebarGone`), where
+/// `onDisappear` can come a frame later.
+private struct InWindow: UIViewRepresentable {
+    let changed: (Bool) -> Void
+
+    func makeUIView(context: Context) -> Watcher {
+        let view = Watcher()
+        view.isUserInteractionEnabled = false
+        return view
+    }
+
+    func updateUIView(_ view: Watcher, context: Context) { view.changed = changed }
+
+    final class Watcher: UIView {
+        var changed: ((Bool) -> Void)?
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            changed?(window != nil)
+        }
     }
 }

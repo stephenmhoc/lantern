@@ -44,7 +44,7 @@ Apple Intelligence only names chats (`ChatTitler`).
   Tavily; `ChatTitler` titles.
 - `Lantern/Chat`: the chat screen, in UIKit (`ChatViewController`; `ChatScreen` at its end is the
   SwiftUI wrapper with the title and `ChatBanner`). `ComposerView` (Send and Stop one filled
-  circle, 30 pt on the Mac and 34 on iPhone, amber with a black glyph, grey with nothing to send),
+  circle, 26 pt on the Mac and 30 on iPhone, pale amber with a deep amber glyph, grey with nothing to send),
   `MessageCells` (the ⋯ menu is iPad-style on the Mac: an AppKit pull-down lost its symbol), `Markdown`,
   `Attachments`, `ModelPicker` (the model's row, Think First, Search the Web), `EmptyChatView`.
 - `Lantern/Data`: `Conversation` (the one stored model) and `ChatStore` (its container).
@@ -100,8 +100,9 @@ scripts/e2e.sh --mac    # the paired Mac, if the simulator is paired
 ```
 
 Debug launch arguments (`DebugLaunch.swift`): `-model e2b|e4b`, `-seedChats`,
-`-ui welcome|modelpage|settings|general|mac|othermac|personalization|sidebar|sidebarhidden|sidebarstress|search:<text>|chat|picker|compare|comparepicker|answermenu|composer|composerstop`
+`-ui welcome|modelpage|settings|general|mac|othermac|personalization|sidebar|sidebarhidden|sidebarstress|sidebarframes|search:<text>|chat|picker|compare|comparepicker|answermenu|composer|composerstop`
 (`modelpage` is Models, `mac` Connections; `sidebarstress` hides and shows the sidebar 40 times, resizing and changing chats, and prints `STRESS done`;
+`sidebarframes` hides and shows it once, printing the sidebar buttons every 5 ms as `FRAME` lines;
 `answermenu` opens and closes the last answer's ⋯ menu and prints `MENU` lines; `composer` types in the message box, `composerstop` shows its Stop),
 `-testflight`, `-e2e [-mac]` (`-mac` picks the Mac for the run), `-pairCode <code> [-pairAt host:port@fingerprint]`.
 `-model` picks that Gemma for the run, not stored. The Mac also takes
@@ -129,7 +130,9 @@ DEVELOPER_ID_CERT_PASSWORD and SPARKLE_PRIVATE_KEY.
   `#if targetEnvironment(macCatalyst)` (Catalyst is `os(iOS)`).
 - **The title bar** (`RootView.splitView`) is an NSToolbar UIKit builds from the columns' bars.
   Sidebar shown: our Hide Sidebar right after the window's buttons (the system's is removed).
-  Hidden: Show Sidebar, then the chat's title, as the chat's leading items. New Chat is the
+  Hidden: Show Sidebar, then the chat's title, as the chat's leading items; Show Sidebar only once
+  the sidebar column has left the window (`sidebarGone`, `InWindow`), when UIKit drops Hide Sidebar, so
+  the two never show together mid-animation (`-ui sidebarframes`). New Chat is the
   chat's one trailing item, at the window's far right whether the sidebar shows or not; both
   buttons plain glass. The window's title is set but not drawn (AppKit puts
   every item after it); the title is a text item. **No toolbar item may turn disabled or enabled**

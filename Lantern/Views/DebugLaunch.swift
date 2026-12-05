@@ -10,14 +10,15 @@ import UIKit
 /// - `-model e2b|e4b`: that Gemma answers for the run (`CatalogModel.launchModel`, not stored); the
 ///   simulator reports the Mac's memory and runs llama.cpp on the CPU, so E2B is the one to use there.
 /// - `-seedChats`: sample chats, once, the newest holding a comparison and a web search.
-/// - `-ui welcome|settings|general|modelpage|mac|personalization|sidebar|sidebarhidden|sidebarstress|search:<text>|chat|picker|compare|comparepicker|answermenu|composer|composerstop`:
+/// - `-ui welcome|settings|general|modelpage|mac|personalization|sidebar|sidebarhidden|sidebarstress|sidebarframes|search:<text>|chat|picker|compare|comparepicker|answermenu|composer|composerstop`:
 ///   opens that a second after launch (`chat` and the last three open the seeded chat first);
 ///   `answermenu` also opens and closes the last answer's ⋯ menu, printing `MENU` lines;
 ///   `composer` types in the message box, `composerstop` shows its Stop.
 ///   `settings` is the root on iPhone and iPad (the General tab on the Mac), `modelpage` Models,
 ///   `mac` Connections; the Mac also takes `othermac` (Connections › Another Mac).
 ///   `sidebarhidden` opens with the sidebar hidden; `sidebarstress` hides and shows it 40 times,
-///   resizing the window and changing chats, printing `STRESS` lines and `STRESS done` (the AppKit toolbar crash).
+///   resizing the window and changing chats, printing `STRESS` lines and `STRESS done` (the AppKit toolbar crash);
+///   `sidebarframes` hides and shows it once, printing the sidebar buttons every 5 ms (`FRAME` lines).
 /// - `-testflight`: show the build's expiry date in Settings.
 /// - `-e2e [-mac]`: the app's end-to-end check (`scripts/e2e.sh`): a chat through `Engine`; `-mac`
 ///   picks the paired Mac (on a Mac with none, this Mac) for the run.
@@ -108,6 +109,7 @@ enum DebugLaunch {
             case "sidebar": hooks.sidebar()
             case "sidebarhidden": hooks.toggleSidebar()
             case "sidebarstress": await stressSidebar(hooks)
+            case "sidebarframes": await sidebarFrames(hooks)
             case "chat", "picker", "compare", "comparepicker": hooks.open(sampleTitle)
             case "composer", "composerstop":
                 // The message box with something to send, or showing Stop (as while answering).
@@ -164,6 +166,59 @@ enum DebugLaunch {
             try? await Task.sleep(for: .milliseconds(i % 4 == 0 ? 120 : 450))
         }
         print("STRESS done")
+    }
+
+    /// `-ui sidebarframes`: hides the sidebar, then shows it, printing the title bar's items every
+    /// 5 ms through each animation (`FRAME` lines): there should be one sidebar button throughout.
+    private static func sidebarFrames(_ hooks: Hooks) async {
+        setvbuf(stdout, nil, _IOLBF, 0)
+        #if targetEnvironment(macCatalyst)
+        // UIKit keeps the NSToolbar to itself (`titlebar.toolbar` is nil): AppKit's, by name.
+        func items() -> String {
+            guard let app = (NSClassFromString("NSApplication") as? NSObject.Type)?.value(forKey: "sharedApplication") as? NSObject,
+                  let windows = app.value(forKey: "windows") as? [NSObject],
+                  let toolbar = windows.compactMap({ $0.value(forKey: "toolbar") as? NSObject }).first,
+                  let items = toolbar.value(forKey: "items") as? [NSObject] else { return "no toolbar" }
+            return items.compactMap { item in
+                if item.value(forKey: "hidden") as? Bool == true { return nil }
+                var name = item.value(forKey: "label") as? String ?? ""
+                if name.isEmpty, item.responds(to: NSSelectorFromString("subitems")), let subitems = item.value(forKey: "subitems") as? [NSObject], !subitems.isEmpty {
+                    name = "[" + subitems.map { $0.value(forKey: "label") as? String ?? "?" }.joined(separator: "+") + "]"
+                }
+                if name.isEmpty { name = (item.value(forKey: "itemIdentifier") as? String ?? "?").components(separatedBy: ".").last ?? "?" }
+                if let view = item.value(forKey: "view") as? NSObject {
+                    let frame = (view.value(forKey: "frame") as? CGRect) ?? .zero
+                    let alpha = view.value(forKey: "alphaValue") as? CGFloat ?? 1
+                    let hidden = view.value(forKey: "hiddenOrHasHiddenAncestor") as? Bool ?? false
+                    name += " (x \(Int(frame.minX)), a \(String(format: "%.2f", alpha))\(hidden ? ", hidden" : ""))"
+                }
+                return name
+            }.joined(separator: " | ")
+        }
+        #else
+        func items() -> String {
+            let windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
+            var queue: [UIView] = windows, found: [String] = []
+            while !queue.isEmpty {
+                let view = queue.removeFirst()
+                queue += view.subviews
+                if view.accessibilityLabel?.hasSuffix("Sidebar") == true, view.window != nil, !view.isHidden, view.alpha > 0.01 {
+                    let frame = view.convert(view.bounds, to: nil)
+                    found.append("\(view.accessibilityLabel!) x=\(Int(frame.minX)) alpha=\(view.alpha)")
+                }
+            }
+            return found.joined(separator: " | ")
+        }
+        #endif
+        for step in ["hide", "show"] {
+            let start = Date.now
+            hooks.toggleSidebar()
+            while Date.now.timeIntervalSince(start) < 1 {
+                print("FRAME \(step) \(Int(Date.now.timeIntervalSince(start) * 1000))ms: \(items())")
+                try? await Task.sleep(for: .milliseconds(5))
+            }
+        }
+        print("FRAME done")
     }
 
     /// `-ui answermenu`: opens the last answer's ⋯ menu as a click does, closes it, and prints

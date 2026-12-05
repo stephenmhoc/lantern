@@ -12,12 +12,12 @@ final class ComposerView: UIView, UITextViewDelegate {
     let modeButton = HitButton(configuration: .gray())
     /// The collapsed row's model button: the symbol alone, opening the same picker (`syncModeIcon`).
     let modeIconButton = HitButton(configuration: .plain())
-    /// Send, and Stop while this chat answers: a filled circle of one size, amber with a black
-    /// glyph when it can act (amber takes black), quiet grey when there's nothing to send.
+    /// Send, and Stop while this chat answers: a filled circle of one size, pale amber with a deep
+    /// amber glyph when it can act, quiet grey when there's nothing to send.
     let sendButton = HitButton(configuration: .filled())
     private var sendSize: NSLayoutConstraint!
-    /// The circle's diameter: Messages' and ChatGPT's size on each platform, growing with the text.
-    private static var sendDiameter: CGFloat { Device.isMac ? 30 : 34 }
+    /// The circle's diameter, a little under Messages' on each platform, growing with the text.
+    private static var sendDiameter: CGFloat { Device.isMac ? 26 : 30 }
     /// Files and photos; its menu is set by the chat, which knows what the mode can read.
     let attachButton = HitButton(configuration: .plain())
     private let placeholder = UILabel()
@@ -331,7 +331,7 @@ final class ComposerView: UIView, UITextViewDelegate {
         sendButton.setNeedsUpdateConfiguration()
     }
 
-    /// The send circle's look for its state: amber with a black glyph when it can send or stop,
+    /// The send circle's look for its state: pale amber with a deep amber glyph when it can act,
     /// a grey circle with a faint glyph when there's nothing to send, a little darker pressed.
     private func styleSend(_ button: UIButton) {
         guard var config = button.configuration else { return }
@@ -340,10 +340,17 @@ final class ComposerView: UIView, UITextViewDelegate {
         config.image = UIImage(systemName: isRunning ? "stop.fill" : "arrow.up")
         config.preferredSymbolConfigurationForImage = .init(pointSize: glyph, weight: isRunning ? .regular : .semibold)
         if button.isEnabled {
-            let amber = GlowView.amber
-            config.baseBackgroundColor = button.isHighlighted
-                ? amber.resolvedColor(with: button.traitCollection).withBrightness(0.85) : amber
-            config.baseForegroundColor = .black
+            // A pale amber, as the question bubbles are, with a deep amber glyph (bright amber in
+            // the dark): the accent without a loud disc. Never white on amber (2.3:1).
+            let pressed = button.isHighlighted
+            config.baseBackgroundColor = UIColor { traits in
+                GlowView.amber.resolvedColor(with: traits)
+                    .withAlphaComponent(pressed ? 0.36 : traits.userInterfaceStyle == .dark ? 0.24 : 0.2)
+            }
+            config.baseForegroundColor = UIColor { traits in
+                let amber = GlowView.amber.resolvedColor(with: traits)
+                return traits.userInterfaceStyle == .dark ? amber : amber.withBrightness(0.55)
+            }
         } else {
             config.baseBackgroundColor = .tertiarySystemFill
             config.baseForegroundColor = .tertiaryLabel
