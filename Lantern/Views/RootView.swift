@@ -138,13 +138,25 @@ struct RootView: View {
     }
 
     /// iPad and Mac: the side panel as a column, which can be hidden.
+    ///
+    /// The Mac's title bar is an NSToolbar that UIKit builds from the two columns' bars: the
+    /// sidebar's items in its part of the title bar, the chat's after it. Our sidebar button sits
+    /// right after the window's buttons and New Chat at the sidebar's trailing edge; with the
+    /// sidebar hidden UIKit drops its items, and the chat's bar leads with the same two, then the
+    /// chat's title. The window draws no title of its own (`MacWindow`): AppKit puts every item
+    /// after it, so the title is the chat's last leading item instead.
+    /// Every item stays enabled: an item that turns disabled or enabled swaps its button for an
+    /// image view, and AppKit's toolbar then throws laying out a constraint to the old one
+    /// ("Unable to install constraint on view", NSToolbarItemGroupLayoutWrapper).
     private var splitView: some View {
         NavigationSplitView(columnVisibility: $columns) {
             #if targetEnvironment(macCatalyst)
-            // The sidebar's part of the title bar has only the system's sidebar button: any item of
-            // ours there crashes AppKit's toolbar layout on macOS 26 as the sidebar hides or shows
-            // (a constraint outside its item group).
             macSidebar
+                .toolbar(removing: .sidebarToggle)
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) { sidebarButton("Hide Sidebar") }
+                    ToolbarItem(placement: .topBarTrailing) { newChatButton }
+                }
             #else
             sidebar
             #endif
@@ -153,20 +165,20 @@ struct RootView: View {
                 // The iPad: the title after the leading items (the sidebar button and New Chat).
                 .toolbarRole(.editor)
                 .toolbar {
-                    #if targetEnvironment(macCatalyst)
-                    // New Chat at the chat's trailing edge, always there: added and removed with the
-                    // sidebar, it trips the same AppKit crash. (Only the system's sidebar button
-                    // can come before the window's title: AppKit puts every other item after it,
-                    // whatever SwiftUI's placement.)
-                    ToolbarItem(placement: .topBarTrailing) { newChatButton }
-                    #else
                     // The sidebar has New Chat while it shows. Hidden, the chat's leading items are
                     // the sidebar button and New Chat, then its title.
                     if columns == .detailOnly {
-                        ToolbarItem(placement: .topBarLeading) {
-                            Button("Show Sidebar", systemImage: "sidebar.left") { toggleSidebar() }
-                        }
+                        ToolbarItem(placement: .topBarLeading) { sidebarButton("Show Sidebar") }
                         ToolbarItem(placement: .topBarLeading) { newChatButton }
+                    }
+                    #if targetEnvironment(macCatalyst)
+                    if #available(iOS 26, *) {
+                        // The chat's title, as the window would draw it (a text, not a button: a
+                        // button's label is reduced to plain text there).
+                        ToolbarItem(placement: .topBarLeading) {
+                            Text(selection?.title ?? "").font(.headline).lineLimit(1)
+                        }
+                        .sharedBackgroundVisibility(.hidden)
                     }
                     #endif
                 }
@@ -180,11 +192,20 @@ struct RootView: View {
         }
     }
 
-    /// New Chat in a toolbar: the chat's on the Mac, and on the iPad with the sidebar hidden. Nothing
-    /// to do on the new-chat page itself.
+    private func sidebarButton(_ title: String) -> some View {
+        Button(title, systemImage: "sidebar.left") { toggleSidebar() }
+            #if targetEnvironment(macCatalyst)
+            .help("\(title) (⌃⌘S)")
+            #endif
+    }
+
+    /// New Chat in a toolbar: the sidebar's on the Mac, and the chat's with the sidebar hidden (the
+    /// iPad's too). Nothing to do on the new-chat page itself; the Mac's stays enabled (above).
     private var newChatButton: some View {
         Button("New Chat", systemImage: "square.and.pencil") { newChat() }
+            #if !targetEnvironment(macCatalyst)
             .disabled(selection?.messages.isEmpty ?? false)
+            #endif
             .help("New Chat (⌘N)")
     }
 
@@ -328,8 +349,8 @@ struct RootView: View {
 
     #if targetEnvironment(macCatalyst)
     /// The Mac's sidebar is the system's: a sidebar list with its own selection, the search field
-    /// and the sidebar button where a Mac app has them. Settings is in the app menu, New Chat at the
-    /// chat's leading edge in the title bar.
+    /// where a Mac app has it. Settings is in the app menu; the sidebar button and New Chat are in
+    /// the title bar (`splitView`).
     private var macSidebar: some View {
         let byID = Dictionary(conversations.map { ($0.persistentModelID, $0) }, uniquingKeysWith: { a, _ in a })
         let picked = Binding<Conversation?>(
@@ -668,19 +689,24 @@ struct RootView: View {
             sidebar: { if isWide { columns = .all } else { setDrawer(true) } },
             toggleSidebar: { toggleSidebar() },
             search: { query = $0 },
-            open: { title in if let c = conversations.first(where: { $0.title == title }) { selection = c } })
+            open: { title in if let c = conversations.first(where: { $0.title == title }) { selection = c } },
+            newChat: { newChat() })
     }
     #endif
 }
 
 #if targetEnvironment(macCatalyst)
 /// The Mac's window: a size it can't be shrunk past, and the open chat's title (the Window menu
-/// lists it by that).
+/// lists it by that), which the title bar shows as a toolbar item instead.
 enum MacWindow {
     static func configure(title: String?) {
         for case let scene as UIWindowScene in UIApplication.shared.connectedScenes where scene !== SettingsWindow.shared.scene {
             scene.sizeRestrictions?.minimumSize = CGSize(width: 700, height: 480)
             scene.title = title ?? ""
+            // The chat's toolbar shows the title after the sidebar button and New Chat
+            // (`RootView.splitView`); the window's own would come first. Still set, for the
+            // Window menu and Mission Control.
+            if #available(iOS 26, *) { scene.titlebar?.titleVisibility = .hidden }
         }
     }
 }

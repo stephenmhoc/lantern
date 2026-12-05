@@ -15,7 +15,7 @@ import UIKit
 ///   `settings` is the root on iPhone and iPad (the General tab on the Mac), `modelpage` Models,
 ///   `mac` Connections; the Mac also takes `othermac` (Connections › Another Mac).
 ///   `sidebarhidden` opens with the sidebar hidden; `sidebarstress` hides and shows it 40 times,
-///   resizing the window, printing `STRESS` lines and `STRESS done` (the AppKit toolbar crash).
+///   resizing the window and changing chats, printing `STRESS` lines and `STRESS done` (the AppKit toolbar crash).
 /// - `-testflight`: show the build's expiry date in Settings.
 /// - `-e2e [-mac]`: the app's end-to-end check (`scripts/e2e.sh`): a chat through `Engine`; `-mac`
 ///   picks the paired Mac (on a Mac with none, this Mac) for the run.
@@ -84,6 +84,7 @@ enum DebugLaunch {
         var toggleSidebar: () -> Void
         var search: (String) -> Void
         var open: (_ title: String) -> Void
+        var newChat: () -> Void
     }
 
     static func open(in hooks: Hooks) {
@@ -114,8 +115,9 @@ enum DebugLaunch {
         }
     }
 
-    /// `-ui sidebarstress`: hides and shows the sidebar 40 times, resizing the window between
-    /// (on the Mac), and prints `STRESS` lines: AppKit's toolbar has crashed laying out sidebar items.
+    /// `-ui sidebarstress`: hides and shows the sidebar 40 times, resizing the window and moving
+    /// between chats and the new chat (the title bar's title and New Chat change) between, and
+    /// prints `STRESS` lines: AppKit's toolbar has crashed laying out its items.
     private static func stressSidebar(_ hooks: Hooks) async {
         setvbuf(stdout, nil, _IOLBF, 0)
         let widths: [CGFloat] = [1200, 760, 980, 700, 1400]
@@ -129,6 +131,12 @@ enum DebugLaunch {
                                                                      width: widths[(i / 3) % widths.count], height: frame.height)))
             }
             #endif
+            switch i % 5 {
+            case 1: hooks.open(sampleTitle)
+            case 3: hooks.newChat()
+            case 4: hooks.open("How a heat pump works")
+            default: break
+            }
             print("STRESS \(i) \(i % 2 == 0 ? "toggled" : "toggled back")")
             try? await Task.sleep(for: .milliseconds(i % 4 == 0 ? 120 : 450))
         }

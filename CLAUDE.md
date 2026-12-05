@@ -49,8 +49,7 @@ Apple Intelligence only names chats (`ChatTitler`).
 - `Lantern/Compare`: `CompareView`, two answers side by side with Continue With.
 - `Lantern/Views`: `RootView` (one window: sidebar column on iPad, drawer on iPhone; chats with
   search, Rename and Delete by swipe or menu; New Chat, a plain glass `square.and.pencil`, at the
-  sidebar's top right and, with it hidden, beside its button; on the Mac at the chat's trailing edge,
-  since AppKit crashes on our items in the sidebar's part and puts them after the title), `ModelsView`
+  sidebar's top right and, with it hidden, beside its button; the Mac's title bar is below), `ModelsView`
   (Settings › Models: every model on this device and the Macs, downloads, picking; on a Mac,
   On This Mac is never blank: built-in rows until the bridge answers, and the Splash row),
   `ModelSetupView` (the welcome only), `SettingsView` (`SettingsPage`; three parts: General, the
@@ -96,7 +95,7 @@ scripts/e2e.sh --mac    # the paired Mac, if the simulator is paired
 
 Debug launch arguments (`DebugLaunch.swift`): `-model e2b|e4b`, `-seedChats`,
 `-ui welcome|modelpage|settings|general|mac|othermac|personalization|sidebar|sidebarhidden|sidebarstress|search:<text>|chat|picker|compare|comparepicker`
-(`modelpage` is Models, `mac` Connections; `sidebarstress` hides and shows the sidebar 40 times, resizing, and prints `STRESS done`),
+(`modelpage` is Models, `mac` Connections; `sidebarstress` hides and shows the sidebar 40 times, resizing and changing chats, and prints `STRESS done`),
 `-testflight`, `-e2e [-mac]` (`-mac` picks the Mac for the run), `-pairCode <code> [-pairAt host:port@fingerprint]`.
 `-model` picks that Gemma for the run, not stored. The Mac also takes
 `-ui pair`, `-freshMac` (Debug: unregisters the agent and forgets both pairings, as a first launch), `-light`/`-dark` and `-snapshot <path> [-snapshotDelay s]`
@@ -121,6 +120,14 @@ DEVELOPER_ID_CERT_PASSWORD and SPARKLE_PRIVATE_KEY.
   `.searchable`, toolbar in the titlebar, Settings in the app menu (⌘,), the chat's title as the
   window's, Mac-sized type, hover on the answer's controls. Mac-only code is under
   `#if targetEnvironment(macCatalyst)` (Catalyst is `os(iOS)`).
+- **The title bar** (`RootView.splitView`) is an NSToolbar UIKit builds from the columns' bars.
+  Sidebar shown: our Hide Sidebar right after the window's buttons (the system's is removed), New
+  Chat at the sidebar's trailing edge, both plain glass. Hidden: Show Sidebar, New Chat, then the
+  chat's title, as the chat's leading items. The window's title is set but not drawn (AppKit puts
+  every item after it); the title is a text item. **No toolbar item may turn disabled or enabled**
+  (New Chat isn't disabled on the Mac): AppKit swaps its button for an image view and throws
+  laying out a constraint to the old one ("Unable to install constraint on view",
+  `NSToolbarItemGroupLayoutWrapper`), the 2.1 crash. Check with `-ui sidebarstress`.
 - **No model inside the app.** The Mac never runs a Gemma (`ModelStore` does nothing there); every
   chat answers through `Mode.mac`: this Mac's own Splash or another Mac's. Old on-device replies
   stay as history.
