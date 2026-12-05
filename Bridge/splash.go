@@ -19,27 +19,13 @@ import (
 	"time"
 )
 
-// Splash serves the model: one `splash serve` the bridge starts with it, keeps running and stops
-// with it. Everything the bridge asks of it is here.
+// Splash serves the model: one `splash serve` the bridge starts, keeps running, switches to
+// another model when asked, and stops with it. Everything the bridge asks of it is here; the
+// models it can serve are in catalog.go, downloads in download.go, installing it in install.go.
 const (
-	splashModel       = "unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M"
-	splashDraft       = "incoai/Inkling-2-Mini-DFlash2"
 	splashMinVersion  = "1.7.3"
 	defaultSplashPort = 11480
 )
-
-// splashArgs are the one place Splash's launch arguments live. The model stays resident (no idle
-// release), only this Mac can reach it, and there's no chat page: devices come through the bridge.
-func splashArgs(port int) []string {
-	return []string{"serve",
-		"--model", splashModel,
-		"--draft-model", splashDraft,
-		"--host", "127.0.0.1",
-		"--port", strconv.Itoa(port),
-		"--idle-release", "off",
-		"--no-webui",
-	}
-}
 
 // Splash's exit status when it gives up (a model it can't fetch, not enough memory): retrying at
 // once won't help, so the bridge waits longest before trying again.
@@ -48,9 +34,13 @@ const splashGaveUp = 69
 type splashState string
 
 const (
-	splashStarting splashState = "starting"
-	splashReady    splashState = "ready"
-	splashFailed   splashState = "failed"
+	splashMissing    splashState = "missing"    // not installed
+	splashOutdated   splashState = "outdated"   // older than splashMinVersion
+	splashInstalling splashState = "installing" // Homebrew at work (install.go)
+	splashIdle       splashState = "idle"       // installed, nothing to serve
+	splashStarting   splashState = "starting"
+	splashReady      splashState = "ready"
+	splashFailed     splashState = "failed"
 )
 
 // What the admin API says about Splash.
@@ -59,7 +49,7 @@ type splashStatus struct {
 	Message  string        `json:"message,omitempty"` // why it failed, or what it's doing
 	Version  string        `json:"version,omitempty"`
 	URL      string        `json:"url"`
-	Model    string        `json:"model"`
+	Model    string        `json:"model"`   // the current model's id; "" when it serves none
 	Adopted  bool          `json:"adopted"` // a server the bridge didn't start (LANTERN_BRIDGE_UPSTREAM)
 	Restarts int           `json:"restarts"`
 	Since    time.Time     `json:"since"`
@@ -82,19 +72,35 @@ type splash struct {
 	url     string // http://127.0.0.1:<port>
 	port    int
 	adopted bool
-	dir     string // the bridge's folder: splash.pid and splash.log
+	dir     string             // the bridge's folder: splash.pid, splash.log, install.log
+	save    func(string) error // keeps the current model in settings.json
+	wake    chan struct{}      // the run loop looks again: a switch, a download, an install
 
-	mu     sync.Mutex
-	status splashStatus
-	client *http.Client
+	knowledge knowledgeCache
+	downloads downloads
+
+	mu          sync.Mutex
+	status      splashStatus
+	life        context.Context    // the run loop's: downloads and installs end with it
+	bin         string             // `splash`, once found
+	libexec     string             // its installer's folder; "" when it isn't where it should be
+	cancelServe context.CancelFunc // stops the Splash serving now, to switch or install
+	serving     string             // the model that Splash is (being) started with, while cancelServe is set
+	served      []model            // what the Splash serving now lists, once ready
+	unsupported map[string]string  // "<version> <model id>" → why that Splash can't serve it
+	installing  bool
+	installErr  string // how the last install failed, until one works
+	client      *http.Client
 }
 
-func newSplash(dir string, port int, upstream string) *splash {
-	s := &splash{dir: dir, port: port, url: fmt.Sprintf("http://127.0.0.1:%d", port), client: &http.Client{Timeout: 3 * time.Second}}
+func newSplash(dir string, port int, upstream, model string, save func(string) error) *splash {
+	s := &splash{dir: dir, port: port, url: fmt.Sprintf("http://127.0.0.1:%d", port), save: save,
+		wake: make(chan struct{}, 1), unsupported: map[string]string{}, life: context.Background(),
+		client: &http.Client{Timeout: 3 * time.Second}}
 	if upstream != "" {
-		s.url, s.adopted = strings.TrimRight(upstream, "/"), true
+		s.url, s.adopted, model = strings.TrimRight(upstream, "/"), true, ""
 	}
-	s.status = splashStatus{State: splashStarting, URL: s.url, Model: splashModel, Adopted: s.adopted, Since: time.Now()}
+	s.status = splashStatus{State: splashStarting, URL: s.url, Model: model, Adopted: s.adopted, Since: time.Now()}
 	return s
 }
 
@@ -106,52 +112,250 @@ func (s *splash) snapshot() splashStatus {
 		d := *st.Drafter
 		st.Drafter = &d
 	}
+	if st.Message == "" && s.installErr != "" {
+		st.Message = s.installErr // left until an install works
+	}
 	return st
+}
+
+// installError is how the last install failed, until one works.
+func (s *splash) installError() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.installErr
 }
 
 func (s *splash) set(state splashState, message string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.setLocked(state, message)
+}
+
+func (s *splash) setLocked(state splashState, message string) {
+	if s.installing && state != splashInstalling {
+		return // install.go says what's happening until it's done
+	}
 	if s.status.State != state || s.status.Message != message {
 		log.Printf("splash: %s %s", state, message)
 		s.status.Since = time.Now()
 	}
 	s.status.State, s.status.Message = state, message
+	if state != splashReady {
+		s.served = nil
+	}
 }
 
+// poke wakes the run loop.
+func (s *splash) poke() {
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (s *splash) servedModels() []model {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.served
+}
+
+// ready says whether chats can go to Splash now, and if not, why, for people.
 func (s *splash) ready() (bool, string) {
 	st := s.snapshot()
 	switch st.State {
 	case splashReady:
 		return true, ""
-	case splashFailed:
-		return false, st.Message
+	case splashStarting:
+		if st.Model == "" {
+			return false, "Splash is starting."
+		}
+		return false, displayName(st.Model) + " is starting."
+	case splashInstalling:
+		return false, "Splash is being installed."
 	default:
-		return false, "The model is starting."
+		return false, st.Message
 	}
 }
 
-// run keeps Splash serving until ctx ends, then stops it. An adopted server is only watched.
-func (s *splash) run(ctx context.Context, restartNow <-chan struct{}) {
+// switchTo makes id the current model ("" for none), kept in settings.json, and stops the Splash
+// serving another. The run loop then starts it straight away. The caller checked that id can be
+// served.
+func (s *splash) switchTo(id string) error {
+	s.mu.Lock()
+	defer s.poke()
+	defer s.mu.Unlock()
+	if s.cancelServe != nil && s.serving != id {
+		s.cancelServe() // whatever was stored, the Splash running serves another
+	}
+	if s.status.Model == id {
+		return nil // the run loop looks again: one that failed tries now
+	}
+	if err := s.save(id); err != nil {
+		return err
+	}
+	log.Printf("splash: switching to %q", id)
+	s.status.Model = id
+	if id == "" {
+		s.setLocked(splashIdle, "")
+	} else if s.status.State == splashReady || s.status.State == splashStarting || s.status.State == splashFailed || s.status.State == splashIdle {
+		s.setLocked(splashStarting, "")
+	}
+	return nil
+}
+
+// locate finds `splash` (LANTERN_SPLASH_BIN, else the PATH and where Homebrew puts it), its
+// version, and its installer: <the binary's real folder>/../libexec.
+func (s *splash) locate() error {
+	bin, v, err := findSplash()
+	libexec := ""
+	if bin != "" {
+		if real, err := filepath.EvalSymlinks(bin); err == nil {
+			dir := filepath.Join(filepath.Dir(real), "..", "libexec")
+			if isFile(filepath.Join(dir, "install", "models.py")) && isFile(filepath.Join(dir, "python", "bin", "python3")) {
+				libexec = filepath.Clean(dir)
+			}
+		}
+	}
+	s.mu.Lock()
+	s.bin, s.libexec, s.status.Version = bin, libexec, v
+	s.mu.Unlock()
+	return err
+}
+
+func isFile(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
+}
+
+func (s *splash) where() (bin, libexec, version string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.bin, s.libexec, s.status.Version
+}
+
+// supported says whether this Splash can serve m on this Mac, and if not, why.
+func (s *splash) supported(m catalogModel) (bool, string) {
+	if m.MinMemory > 0 && memoryGB() > 0 && memoryGB() < m.MinMemory {
+		return false, fmt.Sprintf("Needs %d GB of memory.", m.MinMemory)
+	}
+	bin, libexec, v := s.where()
+	if bin == "" || v == "" {
+		return true, "" // no Splash to ask yet
+	}
+	if m.MinSplash != "" && !versionAtLeast(v, m.MinSplash) {
+		return false, "Needs Splash " + m.MinSplash + " or later: update Splash."
+	}
+	if libexec != "" && !strings.Contains(s.knowledge.get(libexec, v).families, m.Marker) {
+		return false, "Needs a newer Splash: update Splash."
+	}
+	s.mu.Lock()
+	why, no := s.unsupported[v+" "+m.ID]
+	s.mu.Unlock()
+	return !no, why
+}
+
+// installed says whether m is downloaded: its installation's model.json, where Splash's installer
+// says it is. Without the installer, Splash downloads what it needs as it starts, as before
+// 2.1, so every model counts as installed.
+func (s *splash) installed(m catalogModel) bool {
+	bin, libexec, v := s.where()
+	if bin == "" {
+		return false
+	}
+	if libexec == "" {
+		return true
+	}
+	path := s.knowledge.link(libexec, v, m)
+	return path != "" && isFile(filepath.Join(path, "model.json"))
+}
+
+func (s *splash) downloadSize(m catalogModel) int64 {
+	_, libexec, v := s.where()
+	if libexec == "" {
+		return 0
+	}
+	return s.knowledge.get(libexec, v).sizes[m.ID]
+}
+
+// noteUnsupported remembers a model this Splash turned down for its family, so the catalog says
+// so until Splash is updated.
+func (s *splash) noteUnsupported(id, message string) {
+	if !strings.Contains(message, "no DFlash2 draft is known") {
+		return
+	}
+	_, _, v := s.where()
+	s.mu.Lock()
+	s.unsupported[v+" "+id] = "Needs a newer Splash: update Splash."
+	s.mu.Unlock()
+}
+
+// run keeps the current model served until ctx ends, then stops Splash. An adopted server is
+// only watched.
+func (s *splash) run(ctx context.Context) {
+	s.mu.Lock()
+	s.life = ctx
+	s.mu.Unlock()
 	if s.adopted {
 		s.watchAdopted(ctx)
 		return
 	}
 	backoff := 2 * time.Second
 	for ctx.Err() == nil {
-		bin, version, err := findSplash()
+		var wait time.Duration // 0: until something changes
 		s.mu.Lock()
-		s.status.Version = version
+		installing := s.installing
 		s.mu.Unlock()
-		if err != nil {
-			s.set(splashFailed, err.Error())
-			backoff = time.Minute // installing or updating it takes a while
-		} else {
+		err := s.locate()
+		bin, _, _ := s.where()
+		current := catalogEntry(s.snapshot().Model)
+		switch {
+		case installing:
+			// install.go says what it's doing, and wakes the loop when done.
+		case bin == "" && err != nil:
+			s.set(splashMissing, "Splash isn't installed.")
+			wait = 30 * time.Second // someone may install it by hand
+		case err != nil:
+			s.set(splashOutdated, err.Error())
+			wait = time.Minute
+		case current == nil:
+			s.set(splashIdle, "")
+		default:
+			if ok, why := s.supported(*current); !ok {
+				s.set(splashIdle, current.Name+": "+why)
+				break
+			}
+			if !s.installed(*current) {
+				s.set(splashIdle, current.Name+" isn't downloaded.")
+				break
+			}
+			serveCtx, cancel := context.WithCancel(ctx)
+			s.mu.Lock()
+			// A switch, Stop Serving or an install since current was read had no Splash to
+			// cancel: look again rather than start the old model.
+			stale := s.installing || s.status.Model != current.ID
+			if !stale {
+				s.cancelServe, s.serving = cancel, current.ID
+			}
+			s.mu.Unlock()
+			if stale {
+				cancel()
+				continue
+			}
 			started := time.Now()
-			code, message := s.serveOnce(ctx, bin)
+			code, message := s.serveOnce(serveCtx, bin, *current)
+			stopped := serveCtx.Err() != nil
+			cancel()
+			s.mu.Lock()
+			s.cancelServe, s.serving = nil, ""
+			s.mu.Unlock()
 			if ctx.Err() != nil {
 				return
 			}
+			if stopped {
+				backoff = 2 * time.Second
+				continue // switched, or stopped for an install: straight on
+			}
+			s.noteUnsupported(current.ID, message)
 			if time.Since(started) > 5*time.Minute {
 				backoff = 2 * time.Second // it ran fine for a while: this is a new problem
 			}
@@ -162,29 +366,40 @@ func (s *splash) run(ctx context.Context, restartNow <-chan struct{}) {
 			s.mu.Lock()
 			s.status.Restarts++
 			s.mu.Unlock()
+			wait = backoff
+			backoff = min(backoff*2, 5*time.Minute)
+		}
+		var timer <-chan time.Time
+		if wait > 0 {
+			timer = time.After(wait)
 		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-restartNow:
+		case <-s.wake:
 			backoff = 2 * time.Second
-		case <-time.After(backoff):
-			backoff = min(backoff*2, 5*time.Minute)
+		case <-timer:
 		}
 	}
 }
 
-// serveOnce runs one `splash serve` until it exits or ctx ends, and says why it stopped.
-func (s *splash) serveOnce(ctx context.Context, bin string) (int, string) {
+// serveOnce runs one `splash serve` of m until it exits or ctx ends, and says why it stopped.
+func (s *splash) serveOnce(ctx context.Context, bin string, m catalogModel) (int, string) {
 	s.killLeftover()
-	s.set(splashStarting, "")
+	s.mu.Lock()
+	offline := s.libexec != "" // the installer says it's installed: never ask the Hub
+	if s.status.Model == m.ID {
+		s.setLocked(splashStarting, "")
+	}
+	s.mu.Unlock()
 	logFile, err := os.OpenFile(filepath.Join(s.dir, "splash.log"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return 1, err.Error()
 	}
 	defer logFile.Close()
 	tail := &lastLines{max: 30}
-	cmd := exec.Command(bin, splashArgs(s.port)...)
+	args := splashArgs(s.port, m, offline)
+	cmd := exec.Command(bin, args...)
 	cmd.Stdout = io.MultiWriter(logFile, tail)
 	cmd.Stderr = cmd.Stdout
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} // its workers stop with it
@@ -194,7 +409,7 @@ func (s *splash) serveOnce(ctx context.Context, bin string) (int, string) {
 	pidPath := filepath.Join(s.dir, "splash.pid")
 	_ = writePrivate(pidPath, []byte(strconv.Itoa(cmd.Process.Pid)))
 	defer os.Remove(pidPath)
-	log.Printf("splash: started %s %s (pid %d)", bin, strings.Join(splashArgs(s.port), " "), cmd.Process.Pid)
+	log.Printf("splash: started %s %s (pid %d)", bin, strings.Join(args, " "), cmd.Process.Pid)
 
 	exited := make(chan error, 1)
 	go func() { exited <- cmd.Wait() }()
@@ -213,8 +428,8 @@ func (s *splash) serveOnce(ctx context.Context, bin string) (int, string) {
 			}
 			return code, message
 		case <-ready.C:
-			if st := s.snapshot(); st.State != splashReady && s.probe(ctx) {
-				s.set(splashReady, "")
+			if st := s.snapshot(); st.State != splashReady && ctx.Err() == nil && s.probe(ctx) {
+				s.becameReady(ctx, m.ID)
 			}
 		case <-ctx.Done():
 			// As Ctrl+C would; then for good if it hasn't stopped in time.
@@ -225,9 +440,24 @@ func (s *splash) serveOnce(ctx context.Context, bin string) (int, string) {
 				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 				<-exited
 			}
-			s.set(splashStarting, "stopped")
+			log.Printf("splash: stopped %s", m.ID)
 			return 0, ""
 		}
+	}
+}
+
+// becameReady notes that Splash serves id (unless the current model changed meanwhile) and
+// what it lists, which the catalog shows without asking Splash each time.
+func (s *splash) becameReady(ctx context.Context, id string) {
+	models, err := s.listModels(ctx)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if (id != "" && s.status.Model != id) || ctx.Err() != nil {
+		return
+	}
+	s.setLocked(splashReady, "")
+	if err == nil {
+		s.served = models
 	}
 }
 
@@ -260,16 +490,10 @@ func (s *splash) killLeftover() {
 }
 
 func (s *splash) watchAdopted(ctx context.Context) {
-	if out, err := exec.Command("/bin/sh", "-c", "command -v splash").Output(); err == nil {
-		if _, v, err := findSplashAt(strings.TrimSpace(string(out))); err == nil {
-			s.mu.Lock()
-			s.status.Version = v
-			s.mu.Unlock()
-		}
-	}
+	_ = s.locate() // only for its version
 	for ctx.Err() == nil {
 		if s.probe(ctx) {
-			s.set(splashReady, "")
+			s.becameReady(ctx, "")
 		} else {
 			s.set(splashFailed, "Splash isn't answering at "+s.url+".")
 		}
@@ -290,6 +514,45 @@ func (s *splash) probe(ctx context.Context) bool {
 	var body struct{ Status string }
 	_ = json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&body)
 	return resp.StatusCode == http.StatusOK && body.Status == "ready"
+}
+
+// listModels asks Splash for its models, as devices see them.
+func (s *splash) listModels(ctx context.Context) ([]model, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, s.url+"/v1/models", nil)
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	var listing struct {
+		Data []struct {
+			ID        string `json:"id"`
+			Context   int    `json:"context_length"`
+			Vision    bool   `json:"vision"`
+			Reasoning *struct {
+				Thinks  bool     `json:"thinks"`
+				Efforts []string `json:"efforts"`
+				Default string   `json:"default"`
+			} `json:"reasoning"`
+		} `json:"data"`
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, errors.New(resp.Status)
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&listing); err != nil {
+		return nil, err
+	}
+	out := []model{}
+	for _, m := range listing.Data {
+		info := modelInfo{Backend: "splash", BackendName: "Splash", Name: m.ID, Vision: m.Vision, Tools: true, Context: m.Context}
+		if r := m.Reasoning; r != nil {
+			info.Thinking, info.Efforts, info.DefaultEffort = r.Thinks, r.Efforts, r.Default
+		}
+		out = append(out, model{ID: m.ID, Object: "model", OwnedBy: "splash", Lantern: info})
+	}
+	return out, nil
 }
 
 // noteTimings keeps the drafter's numbers from a reply's final chunk.
@@ -337,40 +600,47 @@ func (s *splash) noteTimings(chunk []byte) {
 	s.status.Drafter = d
 }
 
-// findSplash finds `splash` on the PATH or where Homebrew puts it, new enough.
+// findSplash finds `splash`: LANTERN_SPLASH_BIN alone when set (the e2e's stand-in), else on the
+// PATH or where Homebrew puts it. Found but too old, it says so with the version.
 func findSplash() (string, string, error) {
 	dirs := append(filepath.SplitList(os.Getenv("PATH")), "/opt/homebrew/bin", "/usr/local/bin")
-	var tooOld error
-	var oldVersion string
+	paths := []string{}
 	for _, dir := range dirs {
-		path := filepath.Join(dir, "splash")
-		if info, err := os.Stat(path); err != nil || info.IsDir() {
+		paths = append(paths, filepath.Join(dir, "splash"))
+	}
+	if p := os.Getenv("LANTERN_SPLASH_BIN"); p != "" {
+		paths = []string{p}
+	}
+	var tooOld error
+	var oldBin, oldVersion string
+	for _, path := range paths {
+		if !isFile(path) {
 			continue
 		}
-		bin, v, err := findSplashAt(path)
+		v, err := splashVersion(path)
 		if err == nil {
-			return bin, v, nil
+			return path, v, nil
 		}
-		tooOld, oldVersion = err, v
+		tooOld, oldBin, oldVersion = err, path, v
 	}
 	if tooOld != nil {
-		return "", oldVersion, tooOld
+		return oldBin, oldVersion, tooOld
 	}
-	return "", "", errors.New("Splash isn't installed: brew install incoai/tap/splash")
+	return "", "", errors.New("Splash isn't installed.")
 }
 
-func findSplashAt(path string) (string, string, error) {
+func splashVersion(path string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, path, "--version").CombinedOutput()
 	if err != nil {
-		return "", "", fmt.Errorf("Splash at %s didn't run: %v", path, err)
+		return "", fmt.Errorf("Splash at %s didn't run: %v", path, err)
 	}
 	v := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(out)), "Splash"))
 	if !versionAtLeast(v, splashMinVersion) {
-		return "", v, fmt.Errorf("Splash %s is too old (%s or later needed). Update Splash: brew upgrade splash", v, splashMinVersion)
+		return v, fmt.Errorf("Splash %s is too old (%s or later needed): update Splash.", v, splashMinVersion)
 	}
-	return path, v, nil
+	return v, nil
 }
 
 func versionAtLeast(v, want string) bool {
@@ -394,6 +664,7 @@ type lastLines struct {
 	max     int
 	lines   []string
 	partial string
+	onLine  func(string) // each line as it comes, if set
 }
 
 func (l *lastLines) Write(p []byte) (int, error) {
@@ -414,6 +685,9 @@ func (l *lastLines) Write(p []byte) (int, error) {
 	for _, line := range got {
 		if line = strings.TrimSpace(line); line != "" {
 			l.lines = append(l.lines, line)
+			if l.onLine != nil {
+				l.onLine(line)
+			}
 		}
 	}
 	if len(l.lines) > l.max {
@@ -437,6 +711,18 @@ func (l *lastLines) reason() string {
 	}
 	if len(lines) > 0 {
 		return "Splash: " + lines[len(lines)-1]
+	}
+	return ""
+}
+
+// last is the last line starting with prefix, or "".
+func (l *lastLines) last(prefix string) string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for i := len(l.lines) - 1; i >= 0; i-- {
+		if strings.HasPrefix(l.lines[i], prefix) {
+			return l.lines[i]
+		}
 	}
 	return ""
 }

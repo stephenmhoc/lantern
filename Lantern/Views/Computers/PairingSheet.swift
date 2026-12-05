@@ -1,12 +1,13 @@
 import SwiftUI
 
 /// Pairing with a Mac, from its QR code's link (`lantern://pair`) or a code typed here: connects,
-/// gets this device's token, joins the Mac's tailnet if it handed over a key, saves the Mac, and
-/// says so, including whether it answers away from home.
+/// gets this device's token, saves the Mac, and says so, including whether it answers away from
+/// home (with Sign in with Tailscale when the Mac is on a tailnet and this device isn't).
 struct PairingSheet: View {
     let request: Request
     @Environment(MacLink.self) private var mac
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
     @State private var phase: Phase = .pairing
 
     init(offer: PairOffer) { request = .link(offer) }
@@ -25,7 +26,7 @@ struct PairingSheet: View {
 
     enum Phase {
         case pairing
-        case paired(name: String, away: String)
+        case paired(name: String, onTailnet: Bool)
         case failed(String)
     }
 
@@ -44,11 +45,14 @@ struct PairingSheet: View {
                     Text("Pairing with \(name)…").font(.title3.weight(.semibold))
                     Text("Lantern checks it's the Mac that showed the code, then sets up an encrypted connection to it.")
                         .multilineTextAlignment(.center).foregroundStyle(.secondary)
-                case .paired(let name, let away):
+                case .paired(let name, let onTailnet):
                     Image(systemName: "checkmark.circle.fill").font(.system(size: 56)).foregroundStyle(.green)
                         .symbolEffect(.bounce, value: name)
                     Text("Paired with \(name)").font(.title2.weight(.semibold))
-                    Text(away).multilineTextAlignment(.center).foregroundStyle(.secondary)
+                    Text(away(onTailnet: onTailnet)).multilineTextAlignment(.center).foregroundStyle(.secondary)
+                    if onTailnet, Tailnet.shared.state != .connected, Tailnet.shared.state != .unavailable {
+                        tailnetButton
+                    }
                 case .failed(let message):
                     Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 50)).foregroundStyle(.orange)
                     Text("Couldn't Pair").font(.title2.weight(.semibold))
@@ -67,6 +71,9 @@ struct PairingSheet: View {
         .presentationDetents([.medium])
         .interactiveDismissDisabled({ if case .pairing = phase { true } else { false } }())
         .task { await pair() }
+        .onChange(of: Tailnet.shared.state) { _, state in
+            if case .needsLogin(let url) = state { openURL(url) }
+        }
     }
 
     private func pair() async {
@@ -76,31 +83,46 @@ struct PairingSheet: View {
             case .code(let code, let bridges): try await MacPairing.pair(code: code, device: Device.pairingName, bridges: bridges)
             }
             mac.configure(name: paired.name, lan: paired.lan, tailnet: paired.tailnet)
-            let away = await joinTailnet(paired)
             await mac.resolve()
             UINotificationFeedbackGenerator().notificationOccurred(.success)
-            phase = .paired(name: paired.name, away: away)
+            phase = .paired(name: paired.name, onTailnet: !paired.tailnet.isEmpty)
         } catch {
             phase = .failed(error.localizedDescription)
         }
     }
 
-    /// Joins the Mac's tailnet with the key it handed over (this device's own node), and says how
-    /// the Mac answers away from home.
-    private func joinTailnet(_ paired: MacPairing.Pairing) async -> String {
-        switch paired.join {
-        case .key(let key):
-            if mac.tailnet.canJoin {
-                await mac.tailnet.join(authKey: key)
-                if mac.tailnet.state == .connected { return "It answers at home and, through your tailnet, away from home too." }
-                return "It answers at home. Joining its tailnet didn't work (\(mac.tailnet.state.label)), so away from home it won't."
+    /// How the Mac answers away from home.
+    private func away(onTailnet: Bool) -> String {
+        guard onTailnet else {
+            return "It answers on your home network. To reach it away from home, sign in to Tailscale in Lantern on that Mac and here."
+        }
+        switch Tailnet.shared.state {
+        case .connected: return "It answers at home and, through your tailnet, away from home too."
+        case .unavailable: return "It answers at home, and away from home through the Tailscale app on this \(Device.name)."
+        default: return "It answers at home. Sign in to Tailscale to reach it away from home too."
+        }
+    }
+
+    @ViewBuilder private var tailnetButton: some View {
+        let tailnet = Tailnet.shared
+        if case .needsLogin(let url) = tailnet.state {
+            Button("Open Tailscale Sign-In…") { openURL(url) }
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+        } else {
+            Button {
+                Task { await tailnet.signIn() }
+            } label: {
+                Label("Sign in with Tailscale", systemImage: "point.3.filled.connected.trianglepath.dotted")
+                    .fontWeight(.semibold)
+                    .padding(.horizontal, 6)
+                    .modifier(ProminentLabel())
             }
-            // A Mac can't join by itself: the Tailscale app does it.
-            return "It answers at home, and away from home if the Tailscale app on this Mac is signed in to the same tailnet."
-        case .notConfigured:
-            return "It answers on your home network. To reach it away from home, set up Tailscale in Lantern's Settings on that Mac, then pair again."
-        case .failed(let message):
-            return "It answers on your home network. Away from home it won't: \(message)"
+            .buttonStyle(.borderedProminent)
+            .buttonBorderShape(.capsule)
+            .controlSize(.large)
+            .disabled(tailnet.state == .starting)
+            .padding(.top, 4)
         }
     }
 }

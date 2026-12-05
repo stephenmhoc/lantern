@@ -3,8 +3,8 @@ import UIKit
 
 /// What this device is, where Lantern differs by it.
 nonisolated enum Device {
-    /// A Mac has no model of its own: it serves its model to the others, or uses another Mac's
-    /// (`MacRole`). Every chat on it is answered through `MacLink`.
+    /// A Mac runs no model inside Lantern: its bridge runs its models (Splash), or it uses another
+    /// Mac's. Every chat on it is answered through `MacLink`.
     static var isMac: Bool {
         #if targetEnvironment(macCatalyst)
         true

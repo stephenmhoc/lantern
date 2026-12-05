@@ -1,23 +1,28 @@
 #!/bin/bash
-# The bridge's end-to-end check, on the Mac: a bridge of its own (temporary folder, its own port,
-# no Bonjour) in front of a Splash already running, then everything a device does through it:
+# The bridge's end-to-end check, on the Mac: bridges of its own (temporary folders, their own
+# ports, no Bonjour), then everything a device and the Mac app do through them:
 #
-#   pair by QR code and by typed code (pinning the certificate, checking the bridge's proof),
-#   a wrong code refused, an unpaired request refused, Splash's model listed with what it can do,
-#   a streamed answer with thinking on and off, a tool call, an image, the drafter's numbers in
-#   the status, and a Tailscale join key minted through a stand-in for Tailscale's API.
+#   1. In front of a Splash already running (adopted): pair by QR code and by typed code (pinning
+#      the certificate, checking the bridge's proof), a wrong code refused, an unpaired request
+#      refused, the catalog (just the served model, no switching), Splash's model listed with what
+#      it can do, a streamed answer with thinking on and off, a tool call, an image, the drafter's
+#      numbers in the status, and the pair response's tailnet part (no key: devices sign in).
+#   2. With a stand-in Splash and Homebrew (no model, no network): Splash missing, installed,
+#      a model downloaded with progress, served, Splash updated, a newer model downloaded (and a
+#      download cancelled), the Mac switched to it, the old model's id refused as model_changed,
+#      serving stopped; one Splash at a time throughout.
 #
 #   scripts/bridge-e2e.sh            against Splash at BRIDGE_E2E_UPSTREAM (http://127.0.0.1:8000)
-#   scripts/bridge-e2e.sh --spawn    also let a bridge start its own Splash on a spare port, wait
-#                                    for it to be ready, answer once, and stop it (needs ~20 GB)
+#   scripts/bridge-e2e.sh --fake     only the stand-in run (2)
+#   scripts/bridge-e2e.sh --spawn    also let a bridge start its own Splash (the installed Inkling,
+#                                    offline) on a spare port, answer once, and stop it (~20 GB)
 #
 # It never touches the bridge Lantern for Mac runs (port 11443 and its folder) and prints no
-# tokens, keys or codes.
+# tokens or codes.
 set -euo pipefail
 cd "$(dirname "$0")/../Bridge"
 UPSTREAM=${BRIDGE_E2E_UPSTREAM:-http://127.0.0.1:8000}
 PORT=${BRIDGE_E2E_PORT:-11453}
-TS_PORT=$((PORT + 1))
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/bridge-e2e.XXXXXX")
 PIDS=()
 cleanup() {
@@ -37,57 +42,20 @@ done
 sips -s format jpeg -Z 256 /System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/AlertStopIcon.icns \
   --out "$WORK/image.jpg" >/dev/null
 
-# A stand-in for Tailscale's API: OAuth client credentials, then a key, checked as Tailscale would.
-cat >"$WORK/fake_tailscale.py" <<'EOF'
-import json, sys, urllib.parse
-from http.server import BaseHTTPRequestHandler, HTTPServer
-class H(BaseHTTPRequestHandler):
-    def log_message(self, *a): pass
-    def reply(self, code, body):
-        data = json.dumps(body).encode()
-        self.send_response(code); self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
-    def do_POST(self):
-        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
-        if self.path == "/api/v2/oauth/token":
-            f = urllib.parse.parse_qs(body.decode())
-            if f.get("grant_type") == ["client_credentials"] and f.get("client_id") == ["e2e-client"] and f.get("client_secret") == ["e2e-secret"]:
-                return self.reply(200, {"access_token": "e2e-access", "token_type": "Bearer", "expires_in": 3600})
-            return self.reply(401, {"message": "invalid client"})
-        if self.path == "/api/v2/tailnet/-/keys":
-            if self.headers.get("Authorization") != "Bearer e2e-access":
-                return self.reply(401, {"message": "bad token"})
-            req = json.loads(body)
-            c = req["capabilities"]["devices"]["create"]
-            ok = (c["reusable"] is False and c["ephemeral"] is False and c["preauthorized"] is True
-                  and c["tags"] == ["tag:lantern"] and 0 < req["expirySeconds"] <= 3600)
-            open(sys.argv[2], "w").write(json.dumps(req))
-            if not ok:
-                return self.reply(400, {"message": "unexpected key request"})
-            return self.reply(200, {"id": "k1", "key": "tskey-auth-e2e-fake", "expires": "2030-01-01T00:00:00Z",
-                                    "capabilities": req["capabilities"]})
-        self.reply(404, {"message": "not found"})
-HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
-EOF
-"$PY" -I "$WORK/fake_tailscale.py" "$TS_PORT" "$WORK/key-request.json" &
-PIDS+=($!)
-
 start_bridge() { # dir port [upstream] → the bridge's pid in BRIDGE_PID
   mkdir -p "$1"
   env LANTERN_BRIDGE_DIR="$1" LANTERN_BRIDGE_PORT="$2" LANTERN_BRIDGE_BONJOUR=off \
-    LANTERN_BRIDGE_UPSTREAM="${3:-}" LANTERN_TAILSCALE_API="http://127.0.0.1:$TS_PORT" \
-    LANTERN_TAILNET_HOST=e2e-mac.tail0000.ts.net \
+    LANTERN_BRIDGE_UPSTREAM="${3:-}" LANTERN_TAILNET_HOST=e2e-mac.tail0000.ts.net \
     "$WORK/lantern-bridge" serve >"$1/bridge.log" 2>&1 &
   BRIDGE_PID=$!
   PIDS+=($BRIDGE_PID)
 }
 
-start_bridge "$WORK/bridge" "$PORT" "$UPSTREAM"
 cat >"$WORK/client.py" <<'EOF'
 import base64, hashlib, hmac, http.client, json, os, secrets, socket, ssl, sys, time, urllib.parse
 
-DIR, PORT, IMAGE, KEYREQ = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
-ONLY_ONE_ANSWER = len(sys.argv) > 5
+DIR, PORT, IMAGE = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+ONLY_ONE_ANSWER = len(sys.argv) > 4
 failures = []
 def check(ok, what):
     print(("ok    " if ok else "FAIL  ") + what)
@@ -129,25 +97,23 @@ status, s = admin("GET", "/status")
 check(s["splash"]["state"] == "ready", f"Splash {s['splash'].get('version')} ready at {s['splash']['url']} (adopted={s['splash']['adopted']})")
 fp = s["fingerprint"]
 
-# Pair by QR code (no Tailscale client yet: home network only).
+# Pair by QR code. The tailnet part names where the Mac is on it (LANTERN_TAILNET_HOST stands in
+# for its name), and carries no key: devices sign in to Tailscale themselves.
 _, offer = admin("POST", "/pairing")
 q = urllib.parse.parse_qs(urllib.parse.urlparse(offer["link"]).query)
 check(q["fp"] == [fp] and q["v"] == ["1"] and q.get("addr"), "QR link carries v, fp and addresses")
 code, p = https("POST", "/lantern/v1/pair", {"code": q["code"][0], "device": "E2E QR"}, pin=q["fp"][0])
-check(code == 200 and p["token"] and p["tailnet"]["status"] == "not_configured", f"paired by QR code: tailnet {p['tailnet']['status']}")
+t = p["tailnet"] if code == 200 else {}
+check(code == 200 and p["token"] and t.get("status") == "ok" and t.get("address", "").endswith(f":{PORT}") and "auth_key" not in t,
+      f"paired by QR code: tailnet {t.get('status')} at {t.get('address')}, no key")
 qr_token = p["token"]
 code, _ = https("POST", "/lantern/v1/pair", {"code": q["code"][0], "device": "again"}, pin=fp)
 check(code == 403, "a QR code works once")
 
 code, _ = https("GET", "/v1/models")
 check(code == 401, "an unpaired request is refused")
-
-# Tailscale: a wrong secret is refused, the right one kept.
-code, _ = admin("PUT", "/tailscale", {"client_id": "e2e-client", "client_secret": "wrong"})
-check(code == 400, "a Tailscale OAuth client Tailscale refuses isn't kept")
-code, ts = admin("PUT", "/tailscale", {"client_id": "e2e-client", "client_secret": "e2e-secret"})
-check(code == 200 and ts["configured"] and "client_secret" not in ts, "Tailscale OAuth client kept (secret never shown)")
-check(oct(os.stat(os.path.join(DIR, "tailscale.json")).st_mode & 0o777) == "0o600", "tailscale.json is 0600")
+code, _ = https("GET", "/lantern/v1/models")
+check(code == 401, "an unpaired catalog request is refused")
 
 # Pair by typed code, as the device does it (README: "Pairing with a typed code").
 _, shown = admin("POST", "/pairing/code")
@@ -168,12 +134,7 @@ key = key_for(typed.lower(), fp)  # typed in lower case: the same code
 nonce = secrets.token_hex(32)
 code, p = https("POST", "/lantern/v1/pair-code", {"nonce": nonce, "proof": mac(key, "lantern device " + nonce), "device": "E2E typed"}, pin=fp)
 check(code == 200 and hmac.compare_digest(p["proof"], mac(key, "lantern bridge " + nonce + " " + p["token"])), "paired by typed code; the bridge's proof checks out")
-t = p["tailnet"]
-check(t["status"] == "ok" and t["auth_key"].startswith("tskey-auth-") and t["host"] and t["address"].endswith(f":{PORT}"), f"a Tailscale join key came with it (tags {t.get('tags')}, address on the tailnet given)")
-req = json.load(open(KEYREQ))
-c = req["capabilities"]["devices"]["create"]
-check(c == {"reusable": False, "ephemeral": False, "preauthorized": True, "tags": ["tag:lantern"]} and req["expirySeconds"] == 900,
-      f"key asked for: one-time, pre-authorized, not ephemeral, tag:lantern, {req['expirySeconds']} s")
+check("auth_key" not in p["tailnet"] and p["tailnet"]["status"] == "ok", "the typed code's pair response has the tailnet's address, no key")
 code, _ = admin("GET", "/pairing/code")
 check(code == 404, "the typed code is used up")
 _, shown = admin("POST", "/pairing/code")
@@ -182,6 +143,22 @@ for i in range(5):
     code, _ = https("POST", "/lantern/v1/pair-code", {"nonce": n, "proof": "00" * 32, "device": "guess"}, pin=fp)
 check(code == 429 and admin("GET", "/pairing/code")[0] == 404, "five wrong tries use the code up")
 token = p["token"]
+
+# The catalog: what the Mac serves. Adopted, it's just the model Splash lists, and can't switch.
+code, cat = https("GET", "/lantern/v1/models", token=token)
+served = [m for m in cat.get("models", []) if m.get("state") == "serving"] if code == 200 else []
+adopted = s["splash"]["adopted"]
+check(code == 200 and len(served) == 1 and cat["current"] == served[0]["id"] and served[0]["vision"] and served[0]["thinking"],
+      f"catalog: {cat.get('current')} serving (bridge {cat.get('bridge')}, can_switch {cat.get('can_switch')}, splash {cat.get('splash')})")
+if adopted:
+    check(cat["can_switch"] is False and len(cat["models"]) == 1, "adopted Splash: only its model, no switching")
+    code, e = https("POST", "/lantern/v1/models/select", {"id": "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M"}, token=token)
+    check(code == 409 and e["error"].get("code") == "cannot_switch", "adopted Splash: select is 409 cannot_switch")
+else:
+    q4 = next((m for m in cat["models"] if m["id"].startswith("unsloth/Qwen4")), {})
+    check(cat["can_switch"] and q4, f"own Splash: switchable; Qwen 4 {q4.get('state')} ({q4.get('message')})")
+code, e = https("POST", "/lantern/v1/models/select", {"id": ""}, token=token)
+check(code == 400, "select with no id is 400")
 
 # The model, as the app reads it.
 code, models = https("GET", "/v1/models", token=token)
@@ -242,8 +219,263 @@ print("bridge e2e:", "ok" if not failures else f"{len(failures)} failed")
 sys.exit(1 if failures else 0)
 EOF
 
-echo "== bridge on :$PORT in front of $UPSTREAM"
-"$PY" -I "$WORK/client.py" "$WORK/bridge" "$PORT" "$WORK/image.jpg" "$WORK/key-request.json" || { tail -20 "$WORK/bridge/bridge.log"; exit 1; }
+if [ "${1:-}" != "--fake" ]; then
+  echo "== bridge on :$PORT in front of $UPSTREAM"
+  start_bridge "$WORK/bridge" "$PORT" "$UPSTREAM"
+  "$PY" -I "$WORK/client.py" "$WORK/bridge" "$PORT" "$WORK/image.jpg" || { tail -20 "$WORK/bridge/bridge.log"; exit 1; }
+  kill "$BRIDGE_PID"; wait "$BRIDGE_PID" 2>/dev/null || true
+fi
+
+# 2. A stand-in Splash and Homebrew. `brew install` puts Splash 1.7.3 in a Cellar of its own
+# (bin/splash and libexec/install/{families.py,suggested-models.tsv,models.py}, as the real one
+# lays them out), `brew upgrade` 1.7.7, whose families.py knows Qwen 4. Its `splash serve` is a
+# Python server that's ready after a moment; its installer "downloads" in a couple of seconds.
+FAKE="$WORK/fake"
+FAKE_PORT=$((PORT + 4))
+FAKE_SPLASH_PORT=$((PORT + 5))
+mkdir -p "$FAKE/bin" "$FAKE/procs" "$FAKE/models"
+PYBIN=$(command -v "$PY")
+cat >"$FAKE/brew" <<EOF
+#!/bin/bash
+# brew update | brew install incoai/tap/splash | brew upgrade incoai/tap/splash
+set -e
+make() { # version, families
+  local v=\$1 dir="$FAKE/Cellar/splash/\$1"
+  mkdir -p "\$dir/bin" "\$dir/libexec/install" "\$dir/libexec/python/bin"
+  ln -sf "$PYBIN" "\$dir/libexec/python/bin/python3"
+  cp "$WORK/fake_models.py" "\$dir/libexec/install/models.py"
+  printf '%s\n' "\$2" >"\$dir/libexec/install/families.py"
+  printf '# MODEL\tNAME\tMEMORY\tSIZE\tABOUT\nunsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M\tInkling-2-Mini\t36\t18\tx\n' >"\$dir/libexec/install/suggested-models.tsv"
+  printf '#!/bin/bash\n[ "\$1" = --version ] && { echo "Splash %s"; exit 0; }\nexec "%s" -I "%s" "\$@"\n' "\$v" "$PYBIN" "$WORK/fake_splash.py" >"\$dir/bin/splash"
+  chmod +x "\$dir/bin/splash"
+  echo "==> Pouring splash \$v"; sleep 1
+  ln -sfn "../Cellar/splash/\$v/bin/splash" "$FAKE/bin/splash"
+  echo "==> splash \$v installed"
+}
+case "\$1" in
+  update) echo "Already up-to-date." ;;
+  install) [ -e "$FAKE/brew-fail" ] && { echo "Error: no bottle available for splash"; exit 1; }; make 1.7.3 'ModelFamily("Inkling-2-Mini", "incoai/Inkling-2-Mini-DFlash2")' ;;
+  upgrade) make 1.7.7 'ModelFamily("Qwen4-35B-A3B", "RadixArk/Qwen4-35B-A3B-Dflash2")
+ModelFamily("Inkling-2-Mini", "incoai/Inkling-2-Mini-DFlash2")' ;;
+  *) echo "Error: unexpected brew \$*"; exit 1 ;;
+esac
+EOF
+chmod +x "$FAKE/brew"
+
+cat >"$WORK/fake_models.py" <<EOF
+# install/models.py --model <id> [--draft-model <d>] link | prepare --json-progress
+import json, os, signal, sys, time
+signal.signal(signal.SIGINT, lambda *a: os._exit(130))
+args = sys.argv[1:]
+model = args[args.index("--model") + 1]
+draft = args[args.index("--draft-model") + 1] if "--draft-model" in args else None
+link = os.path.join("$FAKE/models", model.replace("/", "_").replace(":", "_") + ("+" + draft.replace("/", "_") if draft else ""))
+if "link" in args:
+    if os.path.exists("$FAKE/slow-link"): time.sleep(2)  # widens the run loop's window before Splash starts
+    print(link); sys.exit(0)
+families = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "families.py")).read()
+family = "Qwen4-35B-A3B" if "Qwen4" in model else "Inkling-2-Mini"
+if family not in families:
+    print(json.dumps({"event": "error", "kind": None, "message": f"no DFlash2 draft is known for the {family} family"}), flush=True)
+    print(f"error: no DFlash2 draft is known for the {family} family", file=sys.stderr); sys.exit(1)
+print("Selected the model.", flush=True)  # the installer's own words: not JSON
+for repo, total in [(model.split(":")[0], 8000), (draft or "draft", 2000)]:
+    for i in range(11):
+        print(json.dumps({"event": "download", "repo": repo, "done": total * i // 10, "total": total}), flush=True)
+        time.sleep(0.15)
+os.makedirs(link, exist_ok=True)
+open(os.path.join(link, "model.json"), "w").write("{}")
+print(json.dumps({"event": "prepared", "outcome": "updated"}), flush=True)
+EOF
+
+cat >"$WORK/fake_splash.py" <<EOF
+# splash serve --model <id> ... --port <p>: ready after a moment; one at a time, or it says so.
+import json, os, signal, sys, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+args = sys.argv[1:]
+model, port = args[args.index("--model") + 1], int(args[args.index("--port") + 1])
+procs = "$FAKE/procs"
+for other in os.listdir(procs):
+    try: os.kill(int(other), 0); open("$FAKE/overlap", "a").write(f"{os.getpid()} started while {other} ran\n")
+    except (OSError, ValueError): pass
+mine = os.path.join(procs, str(os.getpid())); open(mine, "w").write(model)
+open("$FAKE/serves.log", "a").write(" ".join(args) + "\n")
+def bye(*a):
+    try: os.remove(mine)
+    except OSError: pass
+    os._exit(0)
+signal.signal(signal.SIGINT, bye); signal.signal(signal.SIGTERM, bye)
+started = time.time()
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def reply(self, code, body):
+        data = json.dumps(body).encode()
+        self.send_response(code); self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
+    def do_GET(self):
+        if self.path == "/ready":
+            return self.reply(200, {"status": "ready" if time.time() - started > 1.5 else "loading"})
+        if self.path == "/v1/models":
+            return self.reply(200, {"object": "list", "data": [{"id": model, "context_length": 4096, "vision": True,
+                "reasoning": {"thinks": True, "efforts": ["minimal", "high"], "default": "high"}}]})
+        self.reply(404, {})
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+        self.reply(200, {"model": body.get("model"), "choices": [{"message": {"role": "assistant", "content": "ok"}}]})
+ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+EOF
+
+cat >"$WORK/fake_client.py" <<'EOF'
+import hashlib, http.client, json, os, socket, ssl, sys, time, urllib.parse
+DIR, PORT, FAKE = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+INK, Q4 = "unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M", "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M"
+failures = []
+def check(ok, what):
+    print(("ok    " if ok else "FAIL  ") + what)
+    if not ok: failures.append(what)
+class Unix(http.client.HTTPConnection):
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX); self.sock.connect(os.path.join(DIR, "admin.sock"))
+def admin(method, path, body=None):
+    c = Unix("bridge", timeout=60)
+    c.request(method, path, body=json.dumps(body) if body is not None else None)
+    r = c.getresponse(); data = r.read()
+    return r.status, (json.loads(data) if data.strip() else None)
+def https(method, path, body=None, token=None):
+    ctx = ssl.create_default_context(); ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
+    c = http.client.HTTPSConnection("127.0.0.1", PORT, context=ctx, timeout=60)
+    headers = {"Content-Type": "application/json"}
+    if token: headers["Authorization"] = "Bearer " + token
+    c.request(method, path, body=json.dumps(body) if body is not None else None, headers=headers)
+    r = c.getresponse(); data = r.read()
+    return r.status, (json.loads(data) if data.strip() else None)
+def catalog(): return admin("GET", "/models")[1]
+def entry(c, id): return next(m for m in c["models"] if m["id"] == id)
+def wait(what, cond, seconds=30):
+    seen = []
+    for _ in range(seconds * 10):
+        c = catalog()
+        seen.append(c)
+        if cond(c): return c, seen
+        time.sleep(0.1)
+    check(False, f"{what} (last: splash {c['splash']}, models {[(m['name'], m['state'], m['message']) for m in c['models']]})")
+    return c, seen
+def states(seen, id): return [s for i, s in enumerate(entry(c, id)["state"] for c in seen) if i == 0 or s != entry(seen[i - 1], id)["state"]]
+
+for _ in range(100):
+    try: admin("GET", "/status"); break
+    except OSError: time.sleep(0.1)
+_, offer = admin("POST", "/pairing")
+q = urllib.parse.parse_qs(urllib.parse.urlparse(offer["link"]).query)
+_, p = https("POST", "/lantern/v1/pair", {"code": q["code"][0], "device": "E2E fake"})
+token = p["token"]
+
+c, _ = wait("Splash missing", lambda c: c["splash"]["state"] == "missing")
+check(c["splash"]["state"] == "missing" and c["splash"]["homebrew"] and c["can_switch"] and c["current"] == INK,
+      f"no Splash: {c['splash']}, current {c['current']}")
+code, e = https("POST", "/lantern/v1/models/download", {"id": INK}, token=token)
+check(code == 503, f"download while Splash is missing: {code} {e['error']['message']!r}")
+
+open(os.path.join(FAKE, "brew-fail"), "w").close()
+code, _ = admin("POST", "/splash/install")
+c, _ = wait("a failed install shown", lambda c: "install_error" in c["splash"] and c["splash"]["state"] == "missing")
+check("no bottle" in c["splash"].get("install_error", ""), f"Install Splash failed: install_error {c['splash'].get('install_error')!r}")
+os.remove(os.path.join(FAKE, "brew-fail"))
+
+code, _ = admin("POST", "/splash/install")
+c, seen = wait("Splash installed: idle", lambda c: c["splash"]["state"] == "idle")
+check("install_error" not in c["splash"], "an install that works clears install_error")
+check(code == 202 and any(s["splash"]["state"] == "installing" for s in seen) and c["splash"]["version"] == "1.7.3",
+      f"Install Splash: installing ({next((s['splash']['message'] for s in seen if s['splash']['state'] == 'installing'), '')!r}) → idle, Splash {c['splash']['version']}")
+check(os.path.exists(os.path.join(DIR, "install.log")) and "brew update" in open(os.path.join(DIR, "install.log")).read(), "install.log written, brew update first")
+ink, q4 = entry(c, INK), entry(c, Q4)
+check(ink["state"] == "not_installed" and ink["current"] and ink["download_bytes"] == 18 * 10**9, f"Inkling: {ink['state']}, current, {ink['download_bytes']} bytes")
+check(q4["state"] == "unsupported" and "update Splash" in q4["message"] and q4["min_memory_gb"] == 24, f"Qwen 4 on Splash 1.7.3: unsupported ({q4['message']})")
+
+for body, want, what in [({"id": Q4}, (409, "unsupported"), "select unsupported"), ({"id": INK}, (409, "not_installed"), "select not downloaded"),
+                         ({"id": "nope/nope"}, (404, None), "select unknown"), ({"id": ""}, (400, None), "select empty")]:
+    code, e = https("POST", "/lantern/v1/models/select", body, token=token)
+    check((code, (e or {}).get("error", {}).get("code")) == want, f"{what}: {code} {(e or {}).get('error', {}).get('code')}")
+code, e = https("POST", "/lantern/v1/models/download", {"id": Q4}, token=token)
+check(code == 409 and e["error"]["code"] == "unsupported", "download unsupported: 409")
+code, e = https("GET", "/v1/models", token=token)
+check(code == 503, f"/v1/models while idle: 503 {e['error']['message']!r}")
+
+code, c = https("POST", "/lantern/v1/models/download", {"id": INK}, token=token)
+check(code == 202 and entry(c, INK)["state"] == "downloading", "download Inkling: 202, downloading")
+c, seen = wait("Inkling downloaded and serving", lambda c: entry(c, INK)["state"] == "serving")
+progress = [entry(s, INK).get("progress") for s in seen if entry(s, INK).get("progress") is not None]
+check(any(0 < x < 1 for x in progress) and states(seen, INK)[-2:] == ["loading", "serving"],
+      f"Inkling: {' → '.join(states(seen, INK))}, progress seen {min(progress):.2f}…{max(progress):.2f}")
+ink = entry(c, INK)
+check(ink["vision"] and ink["thinking"] and ink["context_length"] == 4096 and c["splash"]["state"] == "ready", "serving: capabilities from Splash")
+check("--offline" in open(os.path.join(FAKE, "serves.log")).read().splitlines()[-1], "served with --offline")
+code, m = https("GET", "/v1/models", token=token)
+check(code == 200 and m["data"][0]["id"] == INK, "/v1/models: Inkling")
+code, r = https("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]}, token=token)
+check(code == 200 and r["model"] == INK, "a chat without a model goes to the current one")
+
+# Stop Serving in the moment between Splash coming back from an update and starting the model
+# (its installer asked, slowly, where Inkling is): nothing may start, and the state is idle.
+open(os.path.join(FAKE, "slow-link"), "w").close()
+started = len(open(os.path.join(FAKE, "serves.log")).read().splitlines())
+code, _ = admin("POST", "/splash/install")
+check(code == 202 and catalog()["splash"]["state"] == "installing", "Update Splash: installing")
+for _ in range(300):
+    if "splash 1.7.7 installed" in open(os.path.join(DIR, "install.log")).read(): break
+    time.sleep(0.05)
+time.sleep(0.8)
+code, c = admin("POST", "/models/select", {"id": ""})
+time.sleep(3)
+c = catalog()
+check(code == 202 and c["current"] == "" and c["splash"]["state"] == "idle" and not os.listdir(os.path.join(FAKE, "procs"))
+      and len(open(os.path.join(FAKE, "serves.log")).read().splitlines()) == started,
+      f"Stop Serving before Splash starts: idle, no Splash started ({c['splash']['state']}, current {c['current']!r})")
+os.remove(os.path.join(FAKE, "slow-link"))
+code, c = admin("POST", "/models/select", {"id": INK})
+c, seen = wait("Splash updated, serving again", lambda c: c["splash"]["version"] == "1.7.7" and entry(c, INK)["state"] == "serving")
+check(code == 202, f"Update Splash, Inkling picked again: serving on {c['splash']['version']}")
+check(entry(c, Q4)["state"] == "not_installed", f"Qwen 4 on Splash 1.7.7: {entry(c, Q4)['state']}")
+
+code, _ = https("POST", "/lantern/v1/models/download", {"id": Q4}, token=token)
+time.sleep(0.3)
+code, c = https("POST", "/lantern/v1/models/cancel-download", {"id": Q4}, token=token)
+check(code == 200 and entry(c, Q4)["state"] == "not_installed", "a download cancelled")
+https("POST", "/lantern/v1/models/download", {"id": Q4}, token=token)
+https("POST", "/lantern/v1/models/download", {"id": Q4}, token=token)  # idempotent
+c, seen = wait("Qwen 4 downloaded", lambda c: entry(c, Q4)["state"] == "installed")
+check(entry(c, INK)["state"] == "serving", "Qwen 4 downloaded beside the serving Inkling")
+
+code, c = https("POST", "/lantern/v1/models/select", {"id": Q4}, token=token)
+check(code == 202 and c["current"] == Q4 and entry(c, Q4)["state"] == "loading", f"select Qwen 4: 202, {entry(c, Q4)['state']}")
+code, e = https("GET", "/v1/models", token=token)
+check(code == 503 and e["error"]["message"] == "Qwen 4 35B-A3B is starting.", f"while switching: {code} {e['error']['message']!r}")
+c, seen = wait("Qwen 4 serving", lambda c: entry(c, Q4)["state"] == "serving")
+check(entry(c, INK)["state"] == "installed", "Inkling: installed, not serving")
+code, e = https("POST", "/v1/chat/completions", {"model": INK, "messages": [{"role": "user", "content": "hi"}]}, token=token)
+err = (e or {}).get("error", {})
+check(code == 409 and err.get("code") == "model_changed" and err.get("model") == Q4, f"the old model's id: {code} {err.get('code')} {err.get('message')!r}")
+
+code, c = admin("POST", "/models/select", {"id": ""})
+check(code == 202 and c["current"] == "" and c["splash"]["state"] == "idle", "Stop Serving: nothing current, idle")
+code, e = https("GET", "/v1/models", token=token)
+check(code == 503, f"nothing served: 503 {e['error']['message']!r}")
+check(json.load(open(os.path.join(DIR, "settings.json"))).get("model") == "", "settings.json keeps it")
+time.sleep(1)
+check(not os.listdir(os.path.join(FAKE, "procs")), "Splash stopped")
+check(not os.path.exists(os.path.join(FAKE, "overlap")), f"one Splash at a time ({len(open(os.path.join(FAKE, 'serves.log')).read().splitlines())} started)")
+print("bridge e2e (stand-in Splash):", "ok" if not failures else f"{len(failures)} failed")
+sys.exit(1 if failures else 0)
+EOF
+
+echo "== bridge on :$FAKE_PORT with a stand-in Splash and Homebrew"
+mkdir -p "$WORK/fakebridge"
+env LANTERN_BRIDGE_DIR="$WORK/fakebridge" LANTERN_BRIDGE_PORT="$FAKE_PORT" LANTERN_BRIDGE_BONJOUR=off \
+  LANTERN_SPLASH_PORT="$FAKE_SPLASH_PORT" LANTERN_SPLASH_BIN="$FAKE/bin/splash" LANTERN_BREW_BIN="$FAKE/brew" \
+  "$WORK/lantern-bridge" serve >"$WORK/fakebridge/bridge.log" 2>&1 &
+BRIDGE_PID=$!
+PIDS+=($BRIDGE_PID)
+"$PY" -I "$WORK/fake_client.py" "$WORK/fakebridge" "$FAKE_PORT" "$FAKE" || { tail -30 "$WORK/fakebridge/bridge.log"; exit 1; }
 kill "$BRIDGE_PID"; wait "$BRIDGE_PID" 2>/dev/null || true
 
 if [ "${1:-}" = "--spawn" ]; then
@@ -253,7 +485,7 @@ if [ "${1:-}" = "--spawn" ]; then
   echo "{\"splashPort\": $SPLASH_PORT}" >"$WORK/spawn/settings.json"
   echo "== bridge on :$SPAWN_PORT starting its own Splash on :$SPLASH_PORT"
   start_bridge "$WORK/spawn" "$SPAWN_PORT"
-  "$PY" -I "$WORK/client.py" "$WORK/spawn" "$SPAWN_PORT" "$WORK/image.jpg" "$WORK/key-request.json" once \
+  "$PY" -I "$WORK/client.py" "$WORK/spawn" "$SPAWN_PORT" "$WORK/image.jpg" once \
     || { tail -20 "$WORK/spawn/bridge.log" "$WORK/spawn/splash.log"; exit 1; }
   kill "$BRIDGE_PID"; wait "$BRIDGE_PID" 2>/dev/null || true
   if lsof -nP -iTCP:"$SPLASH_PORT" -sTCP:LISTEN >/dev/null 2>&1; then

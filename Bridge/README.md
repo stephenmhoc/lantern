@@ -1,63 +1,145 @@
 # lantern-bridge
 
-Connects Lantern on an iPhone or iPad to the model on the serving Mac. The bridge starts Splash
-(`splash serve`, Inkling 2 Mini with its DFlash2 drafter, on 127.0.0.1 only), keeps it running and
-stops it with itself, and serves it to paired devices as the OpenAI API on port 11443: TLS 1.3 with
-its own self-signed certificate, which devices pin by SHA-256, and a token per device.
+Connects Lantern on an iPhone, iPad or another Mac to the model on the serving Mac. The bridge
+starts Splash (`splash serve`, on 127.0.0.1 only) with the model picked from its catalog, keeps it
+running, switches it when a device picks another, and stops it with itself. It serves it to paired
+devices as the OpenAI API on port 11443: TLS 1.3 with its own self-signed certificate, which
+devices pin by SHA-256, and a token per device. It also downloads models, installs or updates
+Splash with Homebrew, and joins the Mac's tailnet as a Tailscale node of its own.
 
 ```sh
 go build -o lantern-bridge .
-lantern-bridge serve              # Splash starts with it (needs Splash 1.7.3+: brew upgrade splash)
-lantern-bridge pair               # QR code in the terminal
-lantern-bridge pair --code        # a code to type on the device instead
-lantern-bridge status             # Splash, the drafter, the tailnet, devices
-lantern-bridge tailscale set <id> # a Tailscale OAuth client (secret on stdin)
-../scripts/bridge-e2e.sh [--spawn] # end to end against a running Splash
+lantern-bridge serve               # Splash starts with it
+lantern-bridge pair                # QR code in the terminal
+lantern-bridge pair --code         # a code to type on the device instead
+lantern-bridge status              # Splash, the drafter, the tailnet, devices
+lantern-bridge models              # the catalog
+lantern-bridge serve-model <id>    # switch Splash to a model (`none` stops serving)
+lantern-bridge tailscale login     # sign in to Tailscale: prints the URL to open
+lantern-bridge tailscale logout
+../scripts/bridge-e2e.sh [--fake | --spawn]  # end to end (see the script's header)
 ```
 
 Its folder is `~/Library/Application Support/Lantern/Bridge` (`LANTERN_BRIDGE_DIR`): `cert.pem`,
-`key.pem`, `devices.json` (token hashes), `settings.json` (`name`, `port`, `splashPort`),
-`tailscale.json` (the OAuth client, 0600), `admin.sock`, `splash.log`, `splash.pid`.
+`key.pem`, `devices.json` (token hashes), `settings.json` (`name`, `port`, `splashPort`, `model`),
+`tailnet/` (the Tailscale node's state, 0700), `admin.sock`, `splash.log`, `splash.pid`,
+`download.log`, `install.log`, `tailnet.log`.
 
 `serve` takes its port before anything else. Another `lantern-bridge` on it (Lantern for Mac 1.x
 ran one as the app's child, which outlives the app; an update leaves the old binary running) is
 stopped with SIGTERM and the port tried again for 8 s; anything else on it is an error naming it.
 1.x's folder is the same and its `cert.pem`, `key.pem` and `devices.json` read as they are, so
-devices paired with it carry on (its `settings.json` keys are ignored).
+devices paired with it carry on (its `settings.json` keys are ignored, and its `tailscale.json`
+is no longer read).
 
-For development: `LANTERN_BRIDGE_PORT` sets the port, `LANTERN_BRIDGE_UPSTREAM=http://127.0.0.1:8000`
-uses a Splash already running instead of starting one, `LANTERN_BRIDGE_BONJOUR=off` doesn't
-advertise, `LANTERN_TAILSCALE_API` points at a stand-in for Tailscale's API, and
+For development: `LANTERN_BRIDGE_PORT` and `LANTERN_SPLASH_PORT` set the ports,
+`LANTERN_BRIDGE_UPSTREAM=http://127.0.0.1:8000` uses a Splash already running instead of starting
+one (adopted: its one model, no switching or downloads), `LANTERN_BRIDGE_BONJOUR=off` doesn't
+advertise, `LANTERN_SPLASH_BIN` and `LANTERN_BREW_BIN` stand in for `splash` and `brew`, and
 `LANTERN_TAILNET_HOST` stands in for the Mac's MagicDNS name.
 
 ## Splash
 
-The launch arguments live in one place, `splashArgs` in `splash.go`:
+`splash` (`brew install incoai/tap/splash`, 1.7.3 or later) is looked for on the PATH, then in
+`/opt/homebrew/bin` and `/usr/local/bin`. Its installer is beside it: the binary's real folder
+`/../libexec` (`install/models.py`, `install/families.py`, `install/suggested-models.tsv`, and the
+Python in `python/bin/python3`).
+
+### The catalog
+
+The models a Mac can serve are in `catalog.go`, one at a time:
+
+| | id | drafter | needs |
+|---|---|---|---|
+| Inkling 2 Mini | `unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M` | `incoai/Inkling-2-Mini-DFlash2` | Splash 1.7.3 |
+| Qwen 4 35B-A3B | `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M` | `RadixArk/Qwen4-35B-A3B-Dflash2` | Splash 1.7.6, 24 GB |
+
+The current model is `settings.json`'s `model`: absent means the first (a Mac that served before
+carries on), `""` none. A model is **supported** when the Mac has the memory, Splash is at least
+its version, and Splash's installer names its family (`families.py` or `suggested-models.tsv`);
+a start or download that fails with "no DFlash2 draft is known" marks it unsupported for that
+Splash version. It's **installed** when the folder `models.py --model <id> --draft-model <d> link`
+prints holds `model.json`. Without the installer (a Splash laid out differently), every model
+counts as installed and Splash downloads what it needs as it starts, as before.
+
+Splash serves only what's installed, and never downloads by serving:
 
 ```
-splash serve --model unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M --draft-model incoai/Inkling-2-Mini-DFlash2
+splash serve --model <id> --draft-model <drafter> --offline
              --host 127.0.0.1 --port 11480 --idle-release off --no-webui
 ```
 
-`splash` (`brew install incoai/tap/splash`) is looked for on the PATH, then in `/opt/homebrew/bin`
-and `/usr/local/bin`; older than 1.7.3 it isn't started and the status says "Update Splash: brew
-upgrade splash". The bridge waits for `/ready`, and restarts Splash when it exits: after 2 s, doubling to 5 minutes; when Splash
-gives up (exit 69) straight to 5 minutes, with its `error:` line as the status message.
-`POST /splash/restart` (admin) tries again now. A Splash left running by a bridge that crashed
-(`splash.pid`) is stopped before a new one starts. Splash refuses to start while another Splash
-serves the same port, so the bridge has its own (11480).
+(`splashArgs`). A current model that isn't installed leaves Splash idle. Picking another model
+stops the Splash serving (SIGINT, then SIGKILL after 15 s) and starts the new one at once; until
+it's ready, chats get 503 "Qwen 4 35B-A3B is starting." The bridge waits for `/ready`, and
+restarts Splash when it exits: after 2 s, doubling to 5 minutes; when Splash gives up (exit 69)
+straight to 5 minutes, with its `error:` line as the status message. A Splash left running by a
+bridge that crashed (`splash.pid`) is stopped before a new one starts. Splash refuses to start
+while another Splash serves the same port, so the bridge has its own (11480).
 
-## Device API (HTTPS, port 11443)
+**Downloads** are explicit, one at a time in the order asked, beside the serving Splash:
+`models.py --model <id> --draft-model <d> prepare --json-progress`, whose `download` events
+(`repo`, `done`, `total`) are summed into the model's progress; `prepared` ends it, `error` keeps
+its message on the model. Cancelling sends SIGINT; what was fetched stays in the Hub's cache.
+A finished download never switches the Mac, but a current model that wasn't installed starts.
 
-Everything but pairing needs `Authorization: Bearer <token>`.
+**Installing Splash**: `brew update`, then `brew install incoai/tap/splash` (missing) or `brew
+upgrade incoai/tap/splash` (installed: the newest, for models an older Splash can't serve), from
+`/opt/homebrew/bin/brew` or `/usr/local/bin/brew`, with `NONINTERACTIVE=1`. The Splash serving
+stops for it and starts again after. Its output goes to `install.log`; its last line is
+`splash.message` while it works, and a failure stays in `splash.install_error` until an install
+works.
+
+### The catalog object
+
+`GET /lantern/v1/models` (and the admin `GET /models`, and `catalog` in the admin status):
+
+```json
+{"name": "Mac Studio", "bridge": "0.3.0", "can_switch": true,
+ "current": "unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M",
+ "tailnet_address": "lantern-mac-studio.tail1234.ts.net:11443",
+ "splash": {"state": "ready", "message": "", "version": "1.7.3", "homebrew": true},
+ "models": [
+  {"id": "unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M", "name": "Inkling 2 Mini",
+   "state": "serving", "installed": true, "current": true, "message": "",
+   "download_bytes": 18000000000,
+   "vision": true, "tools": true, "thinking": true, "context_length": 1010000},
+  {"id": "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M", "name": "Qwen 4 35B-A3B",
+   "state": "unsupported", "installed": false, "current": false,
+   "message": "Needs Splash 1.7.6 or later: update Splash.",
+   "download_bytes": 37000000000, "min_memory_gb": 24}]}
+```
+
+- `splash.state`: `missing | outdated | installing | idle | starting | ready | failed` (`idle`:
+  installed, nothing to serve). `message`: why, or the installer's last line. `install_error`
+  (omitted when none): how the last Install or Update Splash failed, until one works.
+  `homebrew`: whether Install Splash can work (else: get Homebrew from brew.sh).
+- `models[].state`: `serving | loading | installed | not_installed | downloading | unsupported |
+  failed`. `progress` (0–1), `bytes_done` and `bytes_total` only while downloading (a queued
+  download is `downloading` without them); capability fields only while serving.
+  `download_bytes` is Splash's own figure when it lists the model, else the catalog's;
+  `min_memory_gb` is the memory the model needs, when it names one (a Mac with less shows it
+  `unsupported`: "Needs 24 GB of memory.").
+- `current` is the picked model, even while it isn't installed (Splash idle), and `""` after
+  Stop Serving. `can_switch` is false for an adopted Splash, whose catalog is just the model it
+  lists. `tailnet_address` is omitted when the Mac is on no tailnet.
+
+## Device API (HTTPS, port 11443, and the same on the tailnet)
+
+Everything but pairing needs `Authorization: Bearer <token>`. Errors are `{"error": {"message",
+"code"}}`, `code` only where the app acts on it.
 
 | | |
 |---|---|
 | `POST /lantern/v1/pair` | `{code, device}`: the QR code's one-time code → pair response |
 | `POST /lantern/v1/pair-code` | `{nonce, proof, device}`: a typed code, proved → pair response |
 | `GET /lantern/v1/info` | `{name, version, backends: [{id: "splash", name: "Splash"}], splash: {state, message, version}}` |
-| `GET /v1/models` | Splash's model (below); 503 with a message while Splash isn't ready |
-| `POST /v1/chat/completions` | passed to Splash, streamed back event by event; 503 while it isn't ready |
+| `GET /lantern/v1/models` | the catalog; never 503 |
+| `POST /lantern/v1/models/select` | `{id}` → 202 + catalog: Splash switches to it, for every device. 400 no id; 404 unknown; 409 `code` `not_installed`, `unsupported` or `cannot_switch` (adopted) |
+| `POST /lantern/v1/models/download` | `{id}` → 202 + catalog; again while it runs changes nothing. 404 unknown; 409 `unsupported`, `cannot_switch`; 503 `splash_missing` |
+| `POST /lantern/v1/models/cancel-download` | `{id}` → 200 + catalog |
+| `GET /v1/models` | Splash's model (below); 503 with a message while Splash isn't ready ("Inkling 2 Mini is starting.") |
+| `POST /v1/chat/completions` | passed to Splash, streamed back event by event; 503 while it isn't ready. No `model`: the current one. Another model's id: 409 `{"error": {"message": "Mac Studio is serving Qwen 4 35B-A3B now.", "code": "model_changed", "model": "<current id>"}}` |
 
 `/v1/models` lists each model as
 
@@ -69,8 +151,8 @@ Everything but pairing needs `Authorization: Bearer <token>`.
              "default_reasoning_effort": "high"}}
 ```
 
-Chat completions go to Splash as sent, except `"reasoning_effort": "none"`, which becomes
-`minimal`: Splash takes `none`, but Inkling thinks anyway, and longer than at `minimal`. Splash
+Chat completions go to Splash as sent, except that for Inkling `"reasoning_effort": "none"`
+becomes `minimal`: Splash takes `none`, but Inkling thinks anyway, and longer than at `minimal`. Splash
 streams `delta.reasoning_content`, standard `delta.tool_calls`, `timings` (with `draft_n` and
 `draft_n_accepted`) on the last choice chunk and `usage` plus `metrics` on the one after.
 Images go as `image_url` data URLs.
@@ -82,15 +164,15 @@ Both ways of pairing answer 200 with
 ```json
 {"device_id": "…", "token": "…", "name": "Mac Studio",
  "proof": "…hex…",                          // typed code only
- "addresses": ["mac-studio.local:11443", "mac-studio.tail1234.ts.net:11443", "192.168.1.20:11443"],
- "tailnet": {"status": "ok",                // or "not_configured" or "failed", with "message"
-             "auth_key": "tskey-auth-…", "expires": "2026-11-26T10:00:00Z", "tags": ["tag:lantern"],
-             "host": "mac-studio.tail1234.ts.net", "ips": ["100.64.0.1"],
-             "address": "mac-studio.tail1234.ts.net:11443"}}
+ "addresses": ["mac-studio.local:11443", "lantern-mac-studio.tail1234.ts.net:11443", "192.168.1.20:11443"],
+ "tailnet": {"status": "ok",                // or "not_configured", with "message"
+             "host": "lantern-mac-studio.tail1234.ts.net", "ips": ["100.64.0.1"],
+             "address": "lantern-mac-studio.tail1234.ts.net:11443"}}
 ```
 
-A QR code's wrong or used code is 403. A tailnet failure never fails the pairing: the status
-says why and the device works on the home network only.
+The tailnet part is the bridge's own node when it's signed in, else the Mac's Tailscale app's
+(if it's running). There's no key: a device signs in to the same tailnet itself, then reaches the
+bridge at `tailnet.address` with the same pin and token. A QR code's wrong or used code is 403.
 
 ### Pairing with a typed code
 
@@ -120,33 +202,42 @@ Bonjour advert with another certificate gets a proof for its own fingerprint, wh
 refuses and which can't be turned into the code in 10 minutes (100 000 PBKDF2 rounds per guess,
 30⁸ codes); and only something that knows the code can produce the bridge's proof.
 
-### Joining the tailnet
+## The tailnet
 
-With `tailnet.status == "ok"` the device joins the Mac's tailnet itself (TailscaleKit) with
-`auth_key` before `expires` (15 minutes; one use, pre-authorized, not ephemeral, tagged
-`tag:lantern`), then reaches the bridge at `tailnet.address` with the same pin and token. The key is
-minted from the Mac's OAuth client: client credentials at `POST /api/v2/oauth/token`, then
-`POST /api/v2/tailnet/-/keys` with
-`{"capabilities": {"devices": {"create": {"reusable": false, "ephemeral": false, "preauthorized": true, "tags": ["tag:lantern"]}}}, "expirySeconds": 900, "description": "Lantern <device>"}`.
-The client needs the `auth_keys` scope and `tag:lantern` among its tags (the tailnet's policy must
-define `tag:lantern` and let it reach the Mac on port 11443).
+The bridge is a Tailscale node of its own (`tailscale.com/tsnet`, pure Go), named
+`lantern-<this Mac>` (`lantern-mac-studio`), its state in `tailnet/`. It starts at launch when
+it has signed in before, else on `POST /tailnet/login`, which answers with the URL to sign in at
+(the Mac app opens it: "Sign in with Tailscale"). Once connected, it serves the device API on the
+same port of its tailnet address, with the same certificate and tokens. Logging out signs the node
+out and deletes `tailnet/`. Its own logs go to `tailnet.log` (and, as every Tailscale client's, to
+Tailscale's log service).
+
+While connected, a CONNECT proxy on `127.0.0.1:<port>` dials anything on the tailnet for whoever
+sends `Proxy-Authorization: Basic base64("lantern:<token>")`: the Mac app's way to reach another
+Mac's bridge over the tailnet. The port and token are new each start, and only in the admin status.
 
 ## Admin API (`admin.sock`, this user only)
 
 | | |
 |---|---|
-| `GET /status` | `name, version, port, fingerprint, addresses, splash, models, devices, tailscale, pairing_code_expires` |
+| `GET /status` | `name, version, port, fingerprint, addresses, splash, models, catalog, devices, tailnet, proxy, pairing_code_expires` |
+| `GET /models` | the catalog |
+| `POST /models/select` | `{id}`, as devices; `{"id": ""}` stops serving (Splash stops, the bridge stays) |
+| `POST /models/download`, `POST /models/cancel-download` | `{id}`, as devices |
+| `POST /splash/install` | 202: install or update Splash (above); 409 `no_homebrew` |
+| `POST /splash/restart` | try starting Splash again now |
+| `POST /tailnet/login` | start the node if needed; waits up to 15 s for `auth_url` → tailnet status |
+| `POST /tailnet/logout` | 204 |
 | `POST /pairing` | a QR code's link → `{link, expires}` |
 | `POST /pairing/code` | a new code to type, replacing any → `{code: "ABCD-EFGH", expires}` |
 | `GET /pairing/code` | the code showing now → `{code, expires}`, or 404 |
 | `DELETE /pairing/code` | stop showing it |
-| `GET /tailscale` | `{configured, client_id, tag, last_error, last_minted, host, ips}` (never the secret) |
-| `PUT /tailscale` | `{client_id, client_secret}`: checked by getting a token, then kept; 400 with the reason |
-| `DELETE /tailscale` | forget the client |
-| `POST /splash/restart` | try starting Splash again now |
 | `DELETE /devices/{id}`, `POST /devices/{id}/name`, `PUT /name` | as before |
 
-`status.splash` is `{state: "starting"|"ready"|"failed", message, version, url, model, adopted,
-restarts, since, drafter}`, and `drafter` (after a reply) is `{draft_n, draft_n_accepted,
-accept_rate, cycles, tokens_per_step, tokens_per_second, at}`: tokens per step is
-(accepted + cycles) / cycles from `metrics.speculation`.
+`status.tailnet` is `{state: "signed_out"|"starting"|"needs_login"|"connected"|"failed", auth_url,
+message, host, ips, account, address}`, and `status.proxy` `{port, token}` while connected.
+
+`status.splash` is `{state, message, version, url, model, adopted, restarts, since, drafter}`
+(`state` as the catalog's `splash.state`, `model` the current model's id), and `drafter` (after a
+reply) is `{draft_n, draft_n_accepted, accept_rate, cycles, tokens_per_step, tokens_per_second,
+at}`: tokens per step is (accepted + cycles) / cycles from `metrics.speculation`.

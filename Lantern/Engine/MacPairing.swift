@@ -15,9 +15,16 @@ import Security
 /// trades its one-time code for a token of its own (`pair(_:device:)`); or from the code it shows
 /// to type, proved to a Mac found by Bonjour without sending it (`pair(code:device:bridges:)`,
 /// Bridge/README.md). The access key below is that token, the pin the certificate's SHA-256.
-/// Unpaired, the bridge turns every request down. Either way the Mac may hand over a one-time key
-/// to join its tailnet (`Pairing.tailnet`).
+/// Unpaired, the bridge turns every request down. The pair response names the Mac's address on
+/// its tailnet, if it has one; a device signs in to the tailnet itself (`Tailnet`).
+///
+/// Two slots (`Slot`): `.paired`, the Mac this device uses (an iPhone's only one), and `.own`, on
+/// a Mac, its own bridge on 127.0.0.1, which Lantern pairs with itself (`MacServer`).
 nonisolated enum MacPairing {
+    enum Slot: String, Sendable, Hashable {
+        case paired, own
+    }
+
     /// The certificate's SHA-256 (hex, from the pairing link). Not secret: in UserDefaults.
     static let pinKey = "mac.pin"
     /// The bridge's port, when a host has none.
@@ -28,43 +35,53 @@ nonisolated enum MacPairing {
         let key: String
     }
 
-    /// The pairing, if there is one: read once, then kept until it changes.
-    static var current: Paired? {
+    static func pinKey(_ slot: Slot) -> String { slot == .paired ? pinKey : "mac.own.pin" }
+    private static func account(_ slot: Slot) -> String { slot == .paired ? "access-key" : "own-access-key" }
+
+    /// The pairing in a slot, if there is one: read once, then kept until it changes.
+    static func current(_ slot: Slot = .paired) -> Paired? {
         cache.withLock { cached in
-            if let cached { return cached.value }
-            let value = load()
-            cached = .some(.init(value: value))
+            if let hit = cached[slot] { return hit.value }
+            let value = load(slot)
+            cached[slot] = Cached(value: value)
             return value
         }
     }
 
-    static var isPaired: Bool { current != nil }
+    /// The paired Mac (`.paired`).
+    static var isPaired: Bool { current(.paired) != nil }
+    static func isPaired(_ slot: Slot) -> Bool { current(slot) != nil }
 
     private struct Cached: Sendable { let value: Paired? }
-    private static let cache = OSAllocatedUnfairLock<Cached?>(initialState: nil)
+    private static let cache = OSAllocatedUnfairLock<[Slot: Cached]>(initialState: [:])
 
-    private static func load() -> Paired? {
-        guard let hex = UserDefaults.standard.string(forKey: pinKey), let pin = Data(hex: hex), pin.count == 32,
-              let key = storedKey, !key.isEmpty else { return nil }
+    private static func load(_ slot: Slot) -> Paired? {
+        guard let hex = UserDefaults.standard.string(forKey: pinKey(slot)), let pin = Data(hex: hex), pin.count == 32,
+              let key = Keychain.read(service: keyService, account: account(slot)), !key.isEmpty else { return nil }
         return Paired(pin: pin, key: key)
     }
 
     /// Keeps the pairing: the pin in UserDefaults, the key in the Keychain (this device only).
-    static func save(pin hex: String, key: String) -> Bool {
+    static func save(pin hex: String, key: String, slot: Slot = .paired) -> Bool {
         guard let pin = Data(hex: hex), pin.count == 32, !key.isEmpty,
-              Keychain.write(key, service: keyService, account: "access-key") else { return false }
-        UserDefaults.standard.set(pin.hex, forKey: pinKey)
-        cache.withLock { $0 = nil }
+              Keychain.write(key, service: keyService, account: account(slot)) else { return false }
+        UserDefaults.standard.set(pin.hex, forKey: pinKey(slot))
+        cache.withLock { $0[slot] = nil }
         return true
     }
 
-    static func forget() {
-        Keychain.delete(service: keyService, account: "access-key")
-        UserDefaults.standard.removeObject(forKey: pinKey)
-        cache.withLock { $0 = nil }
+    static func forget(_ slot: Slot = .paired) {
+        Keychain.delete(service: keyService, account: account(slot))
+        UserDefaults.standard.removeObject(forKey: pinKey(slot))
+        cache.withLock { $0[slot] = nil }
     }
 
-    private static var storedKey: String? { Keychain.read(service: keyService, account: "access-key") }
+    /// Moves the pairing in `.paired` to `.own`: a Mac from 2.0 paired with its own bridge there.
+    static func movePairedToOwn() {
+        guard let paired = current(.paired) else { return }
+        _ = save(pin: paired.pin.hex, key: paired.key, slot: .own)
+        forget(.paired)
+    }
 
     /// Per app: a Debug build on the Mac is another app, with a pairing of its own.
     private static var keyService: String { "\(Bundle.main.bundleIdentifier ?? "com.merimerimeri.Lantern").mac" }
@@ -81,7 +98,7 @@ nonisolated enum MacPairing {
             case .badCode: "A code has eight letters and numbers, like K7QM-3XPA."
             case .typedCodeRefused: "No Mac nearby is showing this code. Check it, or show a new one on the Mac."
             case .tooManyTries: "Too many wrong tries: that code is gone. Show a new one on the Mac."
-            case .noMacFound: "No Mac serving Inkling was found on this network. Pairing with a code works at home; away from home, scan the QR code."
+            case .noMacFound: "No Mac running Lantern was found on this network. Pairing with a code works at home; away from home, scan the QR code."
             case .wrongComputer: "The computer that answered isn't the one in the code, so Lantern didn't pair with it."
             case .unreachable(let name): "Lantern couldn't reach \(name). Check that this device is on the same network or your tailnet, and that Lantern is open on it."
             case .failed(let message): message
@@ -89,39 +106,23 @@ nonisolated enum MacPairing {
         }
     }
 
-    /// What a pairing found: the computer's name, its addresses by route, and its tailnet's answer.
+    /// What a pairing found: the computer's name and its addresses by route.
     struct Pairing: Sendable {
         let name: String
         let lan: String
         let tailnet: String
-        var join: TailnetJoin = .notConfigured
-    }
-
-    /// The pair response's `tailnet`: a one-time key to join the Mac's tailnet, or why there's none.
-    enum TailnetJoin: Sendable, Equatable {
-        case key(String)
-        case notConfigured
-        case failed(String)
-
-        init(_ answer: BridgeAPI.Paired.Tailnet?) {
-            switch answer?.status {
-            case "ok": self = answer?.auth_key.map { .key($0) } ?? .notConfigured
-            case "failed": self = .failed(answer?.message ?? "The Mac couldn't make a key for its tailnet.")
-            default: self = .notConfigured
-            }
-        }
     }
 
     /// The address on the Mac's tailnet the pair response names, else the first given before.
     private static func tailnetAddress(_ paired: BridgeAPI.Paired, else fallback: String?) -> String {
-        if paired.tailnet?.status == "ok", let address = paired.tailnet?.address, !address.isEmpty { return address }
+        if let address = paired.tailnet?.address, !address.isEmpty { return address }
         return paired.addresses?.first(where: isTailnet) ?? fallback ?? ""
     }
 
     /// Pairs with the bridge in a pairing link: tries each address (home network first), trusting
     /// only the certificate the link names, and trades the one-time code for this device's token.
     /// Keeps the pin and token; the caller saves the addresses.
-    static func pair(_ offer: PairOffer, device: String) async throws -> Pairing {
+    static func pair(_ offer: PairOffer, device: String, slot: Slot = .paired) async throws -> Pairing {
         guard let pin = Data(hex: offer.fingerprint), pin.count == 32 else { throw PairError.badLink }
         let lan = offer.addresses.filter { !isTailnet($0) }
         let tailnet = offer.addresses.filter(isTailnet)
@@ -147,10 +148,10 @@ nonisolated enum MacPairing {
             switch (response as? HTTPURLResponse)?.statusCode ?? 0 {
             case 200:
                 guard let paired = try? JSONDecoder().decode(BridgeAPI.Paired.self, from: data),
-                      save(pin: offer.fingerprint, key: paired.token) else { throw PairError.failed("Lantern couldn't keep the pairing.") }
+                      save(pin: offer.fingerprint, key: paired.token, slot: slot) else { throw PairError.failed("Lantern couldn't keep the pairing.") }
                 // The first of each route answered as the computer; the bridge lists names first.
                 return Pairing(name: paired.name ?? offer.name, lan: lan.first ?? "",
-                               tailnet: tailnetAddress(paired, else: tailnet.first), join: TailnetJoin(paired.tailnet))
+                               tailnet: tailnetAddress(paired, else: tailnet.first))
             case 403: throw PairError.codeRefused
             default:
                 let message = (try? JSONDecoder().decode(BridgeAPI.ErrorBody.self, from: data))?.message
@@ -209,7 +210,7 @@ nonisolated enum MacPairing {
                 guard save(pin: fp, key: paired.token) else { throw PairError.failed("Lantern couldn't keep the pairing.") }
                 let lan = paired.addresses?.first { !isTailnet($0) } ?? host
                 return Pairing(name: paired.name ?? bridge.name, lan: lan,
-                               tailnet: tailnetAddress(paired, else: nil), join: TailnetJoin(paired.tailnet))
+                               tailnet: tailnetAddress(paired, else: nil))
             case 429: tooMany = true
             default: continue  // 403: not this Mac's code (or an older bridge without codes)
             }
@@ -286,21 +287,23 @@ nonisolated enum MacPairing {
         URL(string: "https://\(host)\(path)")
     }
 
-    /// A request to the computer, carrying the access key once paired.
-    static func request(_ host: String, _ path: String, timeout: TimeInterval) -> URLRequest? {
+    /// A request to the computer, carrying the slot's access key once paired.
+    static func request(_ host: String, _ path: String, timeout: TimeInterval, slot: Slot = .paired) -> URLRequest? {
         guard let url = url(host, path) else { return nil }
         var request = URLRequest(url: url, timeoutInterval: timeout)
-        if let key = current?.key { request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
+        if let key = current(slot)?.key { request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
         return request
     }
 
-    /// For the computer over the home network or the Tailscale app's VPN: trusts only the paired
-    /// certificate. (Lantern's own tailnet node has a session of its own with the same delegate.)
-    static let session = URLSession(configuration: .default, delegate: PinningDelegate.shared, delegateQueue: nil)
+    /// For the computer over the home network or the Tailscale app's VPN: trusts only the slot's
+    /// paired certificate. (Lantern's own tailnet route has a session of its own with the same delegate.)
+    static func session(_ slot: Slot = .paired) -> URLSession { slot == .paired ? pairedSession : ownSession }
+    private static let pairedSession = URLSession(configuration: .default, delegate: PinningDelegate(slot: .paired), delegateQueue: nil)
+    private static let ownSession = URLSession(configuration: .default, delegate: PinningDelegate(slot: .own), delegateQueue: nil)
 
     /// Whether a link's error says the computer's certificate isn't the paired one.
-    static func isUntrusted(_ error: Error) -> Bool {
-        isCertificateError(error) && isPaired
+    static func isUntrusted(_ error: Error, slot: Slot = .paired) -> Bool {
+        isCertificateError(error) && isPaired(slot)
     }
 
     /// Whether a link failed on the server's certificate.
@@ -315,18 +318,21 @@ nonisolated enum MacPairing {
 /// certificate); its name and issuer don't matter, since it's the computer's own. Anything else is
 /// left to the system, which turns a self-signed certificate down.
 nonisolated final class PinningDelegate: NSObject, URLSessionDelegate, Sendable {
-    static let shared = PinningDelegate()
     /// A certificate to trust instead of the paired one: the one in a pairing link, while pairing.
     private let fixedPin: Data?
+    private let slot: MacPairing.Slot
 
-    init(pin: Data? = nil) { fixedPin = pin }
+    init(pin: Data? = nil, slot: MacPairing.Slot = .paired) {
+        fixedPin = pin
+        self.slot = slot
+    }
 
     func urlSession(
         _ session: URLSession, didReceive challenge: URLAuthenticationChallenge
     ) async -> (URLSession.AuthChallengeDisposition, URLCredential?) {
         guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
               let trust = challenge.protectionSpace.serverTrust,
-              let pin = fixedPin ?? MacPairing.current?.pin,
+              let pin = fixedPin ?? MacPairing.current(slot)?.pin,
               let leaf = (SecTrustCopyCertificateChain(trust) as? [SecCertificate])?.first
         else { return (.performDefaultHandling, nil) }
         let presented = Data(SHA256.hash(data: SecCertificateCopyData(leaf) as Data))

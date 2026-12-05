@@ -7,16 +7,16 @@ import UIKit
 
 /// Launch arguments for a Debug build in the simulator
 /// (`simctl launch <device> com.merimerimeri.Lantern -seedChats -ui sidebar`):
-/// - `-model e2b|e4b`: this device's model (`CatalogModel.device`); the simulator reports the
-///   Mac's memory and runs llama.cpp on the CPU, so E2B is the one to use there.
+/// - `-model e2b|e4b`: that Gemma answers for the run (`CatalogModel.launchModel`, not stored); the
+///   simulator reports the Mac's memory and runs llama.cpp on the CPU, so E2B is the one to use there.
 /// - `-seedChats`: sample chats, once, the newest holding a comparison and a web search.
-/// - `-ui welcome|model|modelpage|settings|mac|personalization|sidebar|search:<text>|chat|picker|compare|comparepicker`:
+/// - `-ui welcome|modelpage|settings|mac|personalization|sidebar|search:<text>|chat|picker|compare|comparepicker`:
 ///   opens that a second after launch (`chat` and the last three open the seeded chat first).
 /// - `-testflight`: show the build's expiry date in Settings.
-/// - `-e2e [-mac]`: the app's end-to-end check (`scripts/e2e.sh`): a chat through `Engine`.
+/// - `-e2e [-mac]`: the app's end-to-end check (`scripts/e2e.sh`): a chat through `Engine`; `-mac`
+///   picks the paired Mac (on a Mac with none, this Mac) for the run.
 /// - `-pairCode <code>`: pairs by a typed code (`DebugPairing`).
-/// - The Mac: `-role serve|client|none` sets what it does before launch goes on (`none`: the first
-///   run's choice); `-ui role|pair` opens that choice, or Pair a Device; `-snapshot`, below.
+/// - The Mac: `-ui pair` opens Pair a Device; `-snapshot`, below.
 enum DebugLaunch {
     static var arguments: [String] { ProcessInfo.processInfo.arguments }
 
@@ -89,9 +89,7 @@ enum DebugLaunch {
             try? await Task.sleep(for: .seconds(1))
             switch ui {
             case "welcome": hooks.sheet(.welcome)
-            case "role": hooks.sheet(.role)
             case "pair": hooks.settings(.pairDevice)
-            case "model": hooks.sheet(.model)
             case "settings": hooks.settings(nil)
             case "mac": hooks.settings(.mac)
             case "modelpage": hooks.settings(.model)
@@ -109,20 +107,11 @@ enum DebugLaunch {
     static let sampleTitle = "Keeping bread fresh"
 
     static func seed(_ context: ModelContext) {
-        #if targetEnvironment(macCatalyst)
-        if let role = value(after: "-role") {
-            if role == "none" {
-                UserDefaults.standard.removeObject(forKey: MacRole.key)
-            } else {
-                UserDefaults.standard.set(role, forKey: MacRole.key)
-            }
-        }
-        #endif
         let sample = sampleTitle
         guard arguments.contains("-seedChats"),
               (try? context.fetchCount(FetchDescriptor<Conversation>(predicate: #Predicate { $0.title == sample }))) == 0 else { return }
         let day: TimeInterval = 86_400
-        let device = CatalogModel.device.name
+        let device = CatalogModel.recommended.name
         let samples: [(String, TimeInterval)] = [
             ("How a heat pump works", -3_600),
             ("Packing list for a weekend hike", -1.2 * day),
@@ -242,12 +231,7 @@ enum DebugPairing {
             let paired = try await MacPairing.pair(code: code, device: Device.pairingName, bridges: bridges)
             engine.mac.configure(name: paired.name, lan: paired.lan, tailnet: paired.tailnet)
             await engine.mac.resolve()
-            let join = switch paired.join {
-            case .key: "a join key"
-            case .notConfigured: "not configured"
-            case .failed(let why): "failed: \(why)"
-            }
-            print("PAIR ok: \(paired.name) lan=\(paired.lan) tailnet=\(paired.tailnet.isEmpty ? "-" : paired.tailnet) tailscale=\(join) route=\(engine.mac.route.label) models=\(engine.mac.models)")
+            print("PAIR ok: \(paired.name) lan=\(paired.lan) tailnet=\(paired.tailnet.isEmpty ? "-" : paired.tailnet) route=\(engine.mac.route.label) models=\(engine.mac.models)")
         } catch {
             print("PAIR failed: \(error.localizedDescription)")
         }
@@ -289,12 +273,20 @@ enum EndToEnd {
             guard let m = chat.messages.last else { return false }
             return !m.isUser && m.finished && m.error == nil && !m.content.isEmpty
         }
+        let selected = ModelSelection.shared
+        check("the run's model is picked (\(selected.title))", selected.mode == (mac ? .mac : .device))
         if !mac { check("\(engine.store.model.name) is downloaded", engine.store.isReady) }
+        if mac {
+            // The Mac's catalog first, so the answer can be checked against the model it runs.
+            await engine.answeringLink.resolve()
+            print("E2E mac: \(engine.answeringLink.computerName) runs \(engine.answeringLink.modelName.isEmpty ? "nothing" : engine.answeringLink.modelName) (catalog: \(engine.answeringLink.catalog == nil ? "none, an older bridge" : "\(engine.answeringLink.available.count) models"))")
+        }
 
         engine.send("In one sentence, what is a lantern?", in: chat)
         await idle()
         check("a question gets an answer", answered() && chat.messages.count == 2)
-        check("the answer names its model", chat.messages.last?.metrics?.modelTitle.isEmpty == false)
+        let named = chat.messages.last?.metrics?.modelTitle ?? ""
+        check("the answer names the picked model (\(named))", !named.isEmpty && named == selected.title)
         let first = chat.messages.last?.content
 
         engine.retry(in: chat)

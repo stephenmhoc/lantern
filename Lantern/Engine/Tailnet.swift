@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import Observation
 #if canImport(UIKit)
 import UIKit
@@ -7,14 +8,19 @@ import UIKit
 import TailscaleKit
 #endif
 
-/// Lantern's own node on your tailnet (Tailscale's embedded TailscaleKit), so the Mac is reachable
-/// away from home without the Tailscale app. Sign in once in a browser sheet; the node's keys stay in
-/// Application Support and it reconnects at launch. Joining needs Tailscale's servers, so with the
-/// internet down this simply stays offline and the home network is used instead.
+/// Lantern's own node on your tailnet, so a Mac is reachable away from home without the Tailscale
+/// app. "Sign in with Tailscale" once, in the browser; the node's keys stay on the device and it
+/// reconnects at launch. Joining needs Tailscale's servers, so with the internet down this simply
+/// stays offline and the home network is used instead.
 ///
-/// Compiled out until `scripts/fetch-tailscale.sh` has put TailscaleKit.xcframework in Vendor/.
+/// On iPhone and iPad the node is TailscaleKit's, in the app (compiled out until
+/// `scripts/fetch-tailscale.sh` has put TailscaleKit.xcframework in Vendor/). TailscaleKit has no
+/// Mac Catalyst build: on a Mac the node is the bridge's (its `tsnet`), signed in through its admin
+/// socket (`MacServer`), and requests reach other Macs through its loopback CONNECT proxy.
 @Observable
 final class Tailnet {
+    static let shared = Tailnet()
+
     enum State: Equatable {
         case unavailable          // built without TailscaleKit
         case signedOut
@@ -62,8 +68,12 @@ final class Tailnet {
     @ObservationIgnored private var client: LocalAPIClient?
     #endif
 
-    init() {
-        #if canImport(TailscaleKit)
+    private init() {
+        #if targetEnvironment(macCatalyst)
+        // The bridge's node starts at launch if it signed in: connecting until its first /status
+        // (MacServer) says otherwise, so the paired Mac's first check waits for its proxy.
+        state = Self.wantsSignIn ? .starting : .signedOut
+        #elseif canImport(TailscaleKit)
         state = .signedOut
         if UserDefaults.standard.bool(forKey: Self.signedInKey) { Task { await start() } }
         #else
@@ -80,43 +90,87 @@ final class Tailnet {
         }
     }
 
+    /// Starts signing in: the state becomes `needsLogin(url)`, the page to approve this device on.
     func signIn() async {
         UserDefaults.standard.set(true, forKey: Self.signedInKey)
+        #if targetEnvironment(macCatalyst)
+        state = .starting
+        do {
+            try await MacServer.shared.tailnetLogin()
+        } catch {
+            state = .failed("Couldn't start signing in: \(error.localizedDescription)")
+        }
+        #else
         await start()
-    }
-
-    /// Whether this build can join a tailnet itself (TailscaleKit has no Mac Catalyst slice: a
-    /// Mac uses the Tailscale app).
-    var canJoin: Bool { state != .unavailable }
-
-    /// Joins with the one-time key the Mac handed over when pairing (pre-authorized, tagged
-    /// `tag:lantern`): no browser sign-in. A node already connected stays as it is.
-    func join(authKey: String) async {
-        guard canJoin, state != .connected else { return }
-        UserDefaults.standard.set(true, forKey: Self.signedInKey)
-        await stop()
-        try? FileManager.default.removeItem(at: stateDirectory)
-        await start(authKey: authKey)
+        #endif
     }
 
     /// Forgets this device's tailnet identity. Its entry in the Tailscale admin console stays until
     /// removed there or it expires.
     func signOut() async {
         UserDefaults.standard.set(false, forKey: Self.signedInKey)
+        #if targetEnvironment(macCatalyst)
+        await MacServer.shared.tailnetLogout()
+        update(fromBridge: nil, proxy: nil)
+        #else
         await stop()
         try? FileManager.default.removeItem(at: stateDirectory)
+        #endif
         state = .signedOut
     }
 
+    /// Whether this device signed in (and hasn't signed out): the bridge on a Mac that doesn't
+    /// serve runs only for this.
+    static var wantsSignIn: Bool { UserDefaults.standard.bool(forKey: signedInKey) }
+
+    #if targetEnvironment(macCatalyst)
+    /// The bridge's tailnet node, as its admin `/status` says, and its proxy once connected.
+    @ObservationIgnored private var proxyKey: String?
+
+    func update(fromBridge status: MacServer.TailnetStatus?, proxy: MacServer.Proxy?) {
+        let next: State
+        switch status?.state {
+        case "connected": next = .connected
+        case "starting": next = .starting
+        case "needs_login":
+            next = status?.authUrl.flatMap { URL(string: $0) }.map { .needsLogin($0) } ?? .starting
+        case "failed": next = .failed(status?.message ?? "Tailscale stopped.")
+        default: next = state == .starting && Self.wantsSignIn ? .starting : .signedOut
+        }
+        if next != state { state = next }
+        let who = status?.account.flatMap { $0.isEmpty ? nil : $0 }
+        if account != who { account = who }
+        let key = proxy.map { "\($0.port):\($0.token)" }
+        guard key != proxyKey else { return }
+        proxyKey = key
+        session?.finishTasksAndInvalidate()
+        session = proxy.map(Self.proxiedSession)
+    }
+
+    /// Through the bridge's CONNECT proxy, which dials over its tailnet node. TLS to the other
+    /// Mac's bridge runs inside it, pinned like every other way there.
+    private static func proxiedSession(_ proxy: MacServer.Proxy) -> URLSession {
+        let config = URLSessionConfiguration.default
+        let endpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: UInt16(clamping: proxy.port)) ?? 1)
+        let connect = ProxyConfiguration(httpCONNECTProxy: endpoint)
+        connect.applyCredential(username: "lantern", password: proxy.token)
+        config.proxyConfigurations = [connect]
+        return URLSession(configuration: config, delegate: PinningDelegate(slot: .paired), delegateQueue: nil)
+    }
+
+    private func start() async {}
+    private func stop() async {}
+    func refreshPeers() async {}
+    #else
     #if canImport(TailscaleKit)
-    private func start(authKey: String? = nil) async {
+    private func start() async {
         guard node == nil else { return }
         state = .starting
         do {
             try FileManager.default.createDirectory(at: stateDirectory, withIntermediateDirectories: true)
             let config = Configuration(
                 hostName: "lantern-\(UIDevice.current.model.lowercased())",
-                path: stateDirectory.path(), authKey: authKey, controlURL: kDefaultControlURL, ephemeral: false)
+                path: stateDirectory.path(), authKey: nil, controlURL: kDefaultControlURL, ephemeral: false)
             let node = try TailscaleNode(config: config, logger: nil)
             self.node = node
             let client = LocalAPIClient(localNode: node, logger: nil)
@@ -126,7 +180,7 @@ final class Tailnet {
             try await node.up()  // returns once signed in
             let (config2, _) = try await URLSessionConfiguration.tailscaleSession(node)
             // Pinned like every other way to the computer: TLS to the bridge runs inside the tailnet too.
-            session = URLSession(configuration: config2, delegate: PinningDelegate.shared, delegateQueue: nil)
+            session = URLSession(configuration: config2, delegate: PinningDelegate(slot: .paired), delegateQueue: nil)
             state = .connected
             await refreshPeers()
         } catch {
@@ -165,9 +219,10 @@ final class Tailnet {
         magicDNSSuffix = suffix.isEmpty ? nil : suffix
     }
     #else
-    private func start(authKey: String? = nil) async {}
+    private func start() async {}
     private func stop() async {}
     func refreshPeers() async {}
+    #endif
     #endif
 }
 

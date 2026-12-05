@@ -5,12 +5,24 @@ import Observation
 import os
 import SwiftData
 
-/// Runs the one generation that can happen at a time: on this device's model (`store.model`)
-/// or on the Mac.
+/// Runs the one generation that can happen at a time: on the model picked in Settings › Model
+/// (`ModelSelection`), one of this device's Gemmas or a Mac's model. One model in memory: a Gemma
+/// that no longer answers is let go.
 @Observable
 final class Engine {
     let store = ModelStore.shared
-    let mac = MacLink()
+    /// Computed: the pick is first read after `init` has moved a Mac's own pairing out of the paired slot.
+    var selection: ModelSelection { .shared }
+    /// The paired Mac.
+    let mac: MacLink
+    /// On a Mac: its own bridge and Splash (nil on iPhone and iPad).
+    let thisMac: MacLink?
+    /// The Mac that answers when a Mac does: this Mac's own, or the paired one.
+    var answeringLink: MacLink { link(for: selection.resolved) }
+
+    func link(for choice: ModelSelection.Choice) -> MacLink {
+        choice == .thisMac ? thisMac ?? mac : mac
+    }
     /// The chat that's answering. Every other chat's Send is disabled until it's done.
     private(set) var running: PersistentIdentifier?
     /// The reply being written. Read by the chat screen on a timer, not observed per token.
@@ -28,7 +40,25 @@ final class Engine {
     @ObservationIgnored private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
 
     init() {
-        store.modelWillChange = { [weak self] in self?.unload() }
+        #if targetEnvironment(macCatalyst)
+        MacServer.moveOwnPairing()  // before the links read their slots
+        #endif
+        mac = MacLink(slot: .paired)
+        thisMac = Device.isMac ? MacLink(slot: .own) : nil
+        selection.attach(paired: mac, own: thisMac)
+        // A Gemma that no longer answers is freed: one model in memory.
+        selection.didChange = { [weak self] in
+            guard let self else { return }
+            let picked = pickedDeviceModelID
+            // A load for a model that no longer answers stops, unless a reply here waits on it
+            // (that reply's `finish` frees it).
+            if let pendingLoad, pendingLoad.modelID != picked, !(isBusy && live?.mode.isOnDevice == true) {
+                pendingLoad.cancel.set()
+            }
+            if picked != nil, picked == loadedID { return }
+            unload()
+            if let prepared { prepare(prepared) }
+        }
         // The model's cache and buffers are the app's largest dirty memory, and what's in them is
         // saved: under memory pressure, give them back rather than be killed.
         NotificationCenter.default.addObserver(
@@ -53,11 +83,11 @@ final class Engine {
 
     /// Replaces the last reply with a new one. The answer it replaces (and its own earlier
     /// versions) are kept as the new one's other versions.
-    func retry(in conversation: Conversation) {
+    func retry(in conversation: Conversation, override: ModelSelection.Choice? = nil) {
         guard !isBusy, let old = conversation.messages.last, !old.isUser else { return }
         let kept = old.allVersions.list.filter { !$0.content.isEmpty }
         conversation.messages.removeLast()
-        generate(in: conversation, versions: kept)
+        generate(in: conversation, versions: kept, override: override)
     }
 
     // MARK: - Compare (see CompareView)
@@ -66,37 +96,30 @@ final class Engine {
     /// Set by `compare` just before B starts (`running` is set in the same turn); cleared in
     /// `finish` when B ends however it ends (answered, failed, stopped, chat deleted), after B's
     /// metrics are stamped and the chat is back on A's model. `next` is B's model while it runs.
-    private(set) var comparing: (id: UUID, conversation: PersistentIdentifier, next: ModelChoice?)?
-    /// The live reply that is B, and the model and thinking to put the chat back on if B has
-    /// nothing to show (A's).
-    @ObservationIgnored private var comparison: (reply: UUID, mode: Mode, macModel: String, thinking: Thinking)?
+    private(set) var comparing: (id: UUID, conversation: PersistentIdentifier, next: ModelSelection.Choice?)?
+    /// The live reply that is B, and the thinking to put the chat back on if B has nothing to show.
+    @ObservationIgnored private var comparison: (reply: UUID, thinking: Thinking)?
 
     /// Answers the last question again with `other` and keeps both answers as a pair (the current
-    /// answer is A, the new one B), the current answer stays as a version like Retry.
+    /// answer is A, the new one B); the current answer stays as a version, like Retry.
     ///
-    /// Only B runs, through Retry's path, with the chat switched to `other`. The
-    /// chat then continues with the model of the answer it shows (B, the newest), so the next
-    /// question goes to the model that wrote the history it continues and can reuse its cache.
-    /// If B produced nothing (failed or stopped empty) the chat goes back to A's model.
-    /// `continueWith` is how the user picks an answer and its model together.
-    ///
-    /// `thinking`: whether B thinks (nil: as the chat does now). B may be A's own model when the
-    /// thinking differs, to see what thinking buys on the same question.
-    func compare(in conversation: Conversation, with other: ModelChoice, thinking: Thinking? = nil) {
+    /// Only B runs, through Retry's path, on `other` as a one-off: the model picked in Settings
+    /// isn't changed, so the next question goes to it as always. `other` is any model that can
+    /// answer now (a downloaded Gemma, a Mac's served model), or A's own with thinking flipped.
+    /// If B produces nothing (failed or stopped empty) the pair is undone and the thinking is put back.
+    func compare(in conversation: Conversation, with other: ModelSelection.Choice, thinking: Thinking? = nil) {
         guard !isBusy, let last = conversation.messages.indices.last else { return }
         let reply = conversation.messages[last]
         guard !reply.isUser, reply.finished, reply.error == nil, !reply.content.isEmpty else { return }
         // An answer from before replies recorded their model: taken as the chat's.
+        let mode = conversation.answeringMode
         var a = reply.metrics ?? ReplyMetrics(
-            modeRaw: conversation.answeringMode.rawValue,
-            macModel: conversation.answeringMode == .mac ? conversation.resolvedMacModel : nil,
+            modeRaw: mode.rawValue, macModel: mode == .mac ? conversation.resolvedMacModel : nil,
             modelTitle: conversation.modelTitle)
-        let otherMac = other.mode == .mac ? other.macModel ?? conversation.resolvedMacModel : nil
         let bThinking = thinking ?? conversation.thinking
-        // The same model only with the other thinking (an answer from before metrics: the chat's
-        // setting). Told apart by name, so an answer another device's model wrote can be compared
-        // with this device's.
-        let sameModel = a.modelTitle == (otherMac.map(MacLink.displayName) ?? store.model.name)
+        // The same model only with the other thinking. Told apart by name, so an answer another
+        // device's model wrote can be compared with this device's.
+        let sameModel = a.modelTitle == selection.title(of: other)
         let aThinks = a.thinking ?? (conversation.thinking != .off)
         guard !sameModel || aThinks != (bThinking != .off) else { return }
         // A was already one side of an earlier comparison: that pair is undone rather than left
@@ -111,56 +134,56 @@ final class Engine {
         a.compareID = id
         a.preferred = nil
         conversation.messages[last].metrics = a
-        let back = (mode: conversation.mode, macModel: conversation.macModel, thinking: conversation.thinking)
+        let back = conversation.thinking
         comparing = (id, conversation.persistentModelID, other)
         conversation.thinking = bThinking
-        conversation.mode = other.mode.current
-        if let otherMac { conversation.macModel = otherMac }
-        retry(in: conversation)
+        retry(in: conversation, override: other)
         guard let live, running == conversation.persistentModelID else {  // didn't start
             comparing = nil
-            (conversation.mode, conversation.macModel, conversation.thinking) = back
+            conversation.thinking = back
             return
         }
-        comparison = (live.id, back.mode, back.macModel, back.thinking)
+        comparison = (live.id, back)
     }
 
-    /// Makes answer `index` of the last reply the one shown and switches the chat to its model.
-    /// An answer without metrics (from before they existed) leaves the model as it is.
+    /// Makes answer `index` of the last reply the one shown, with its thinking, so comparing
+    /// thinking on and off can be continued either way. The model stays the one picked in Settings.
     func continueWith(in conversation: Conversation, version index: Int) {
         guard running != conversation.persistentModelID, let last = conversation.messages.indices.last,
               !conversation.messages[last].isUser,
               conversation.messages[last].allVersions.list.indices.contains(index) else { return }
         conversation.messages[last].showVersion(index)
-        if let m = conversation.messages[last].metrics, let mode = Mode(rawValue: m.modeRaw)?.current {
-            conversation.mode = mode
-            if mode == .mac, let macModel = m.macModel, !macModel.isEmpty { conversation.macModel = macModel }
-            // And its thinking, so comparing thinking on and off can be continued either way.
-            if let thought = m.thinking { conversation.thinking = thought ? .high : .off }
-        }
+        if let thought = conversation.messages[last].metrics?.thinking { conversation.thinking = thought ? .high : .off }
         try? conversation.modelContext?.save()
-        // Load its model and restore its saved state (kept per model) before the next question.
         prepare(conversation)
     }
 
     /// Stops the reply, including while its model is still loading.
     func stop() { task?.cancel() }
 
-    private func generate(in conversation: Conversation, trim: Bool = false, versions: [ReplyVersion] = []) {
+    /// `override`: a model for this reply only (B of a comparison), else the one picked.
+    private func generate(
+        in conversation: Conversation, trim: Bool = false, versions: [ReplyVersion] = [], override: ModelSelection.Choice? = nil
+    ) {
         var reply = StoredMessage(isUser: false, finished: false)
         reply.versions = versions.isEmpty ? nil : versions
         conversation.messages.append(reply)
         conversation.lastActive = .now
         try? conversation.modelContext?.save()
 
-        let mode = conversation.answeringMode
+        let choice = override ?? selection.resolved
+        let mode = choice.mode
         let thinking = conversation.thinking
         let system = systemMessage(of: conversation, mode: mode)
         var history = [system] + conversation.history(before: conversation.messages.count - 1)
-        let macModel = conversation.resolvedMacModel
-        if mode == .mac, conversation.macModel.isEmpty, !macModel.isEmpty { conversation.macModel = macModel }
+        let link = link(for: choice)
+        let macModel = selection.macModel(of: choice)
+        let deviceModel: CatalogModel = if case .device(let id) = choice { CatalogModel.with(id: id) ?? store.model } else { store.model }
+        // Where this chat's last reply came from.
+        conversation.mode = mode
+        if mode == .mac, !macModel.isEmpty { conversation.macModel = macModel }
         let live = LiveReply(id: reply.id, mode: mode)
-        live.modelTitle = store.model.name
+        live.modelTitle = mode == .mac ? selection.title(of: choice) : deviceModel.name
         live.macModel = macModel
         live.thinkingAsked = thinking != .off
         self.live = live
@@ -175,25 +198,25 @@ final class Engine {
                 let stream: AsyncThrowingStream<Generation, Error>
                 if mode == .mac {
                     live.phase = .waiting
-                    var macModel = macModel
-                    if mac.route.host == nil { await mac.resolve() }
-                    // No model yet (a fresh install), or one the Mac no longer serves (a chat from
-                    // when it ran Ollama): the Mac serves one model, Splash's, and that answers.
-                    if macModel.isEmpty || (!mac.models.isEmpty && !mac.models.contains(macModel)) {
-                        macModel = mac.modelName
-                        live.macModel = macModel
-                        if conversation.modelContext != nil, !conversation.isDeleted { conversation.macModel = macModel }
-                    }
+                    if link.route.host == nil || link.modelName.isEmpty { await link.resolve() }
+                    // The Mac serves one model, whichever it is now: that answers.
+                    let macModel = link.modelName
+                    live.macModel = macModel
+                    if macModel.isEmpty, let why = link.notServing { throw MacError.notServing(why) }
                     let search = conversation.webSearch && WebSearcher.hasKey
-                    (stream, _) = try await mac.stream(history, thinking: thinking, model: macModel, search: search)
-                    conversation.tokenLimit = mac.contextLength
+                    let request: MacLink.Request
+                    (stream, request) = try await link.stream(history, thinking: thinking, model: macModel, search: search)
+                    if request.model != macModel { live.macModel = request.model }
+                    live.modelTitle = selection.title(of: choice)
+                    if conversation.modelContext != nil, !conversation.isDeleted { conversation.macModel = live.macModel }
+                    conversation.tokenLimit = link.contextLength
                 } else {
-                    let model = store.model
-                    guard store.isReady else { throw EngineError.notDownloaded }
-                    let llama = try await load()
+                    let model = deviceModel
+                    guard store.isDownloaded(model) else { throw EngineError.notDownloaded(model.name) }
+                    let llama = try await load(model)
                     try Task.checkCancellation()
                     // A chat with images: load the projector beside the model, if it's here.
-                    if history.contains(where: \.hasImages), !llama.hasVision, store.hasProjector {
+                    if history.contains(where: \.hasImages), !llama.hasVision, store.has(model.projector) {
                         try await llama.loadVision(projector: store.url(for: model.projector).path)
                         try Task.checkCancellation()
                     }
@@ -244,7 +267,7 @@ final class Engine {
 
     private func finish(_ live: LiveReply, in conversation: Conversation, stats: GenerationStats?, error: Error?) {
         // Under the answer: the model that wrote it, then only what the answer can't do without.
-        let title = live.mode == .mac ? MacLink.displayName(live.macModel) : live.modelTitle
+        let title = live.modelTitle.isEmpty ? MacLink.displayName(live.macModel) : live.modelTitle
         var parts = [title]
         if stats == nil && error == nil { parts.insert(live.stopNote ?? "Stopped", at: 0) }
         if live.trimmed { parts.append("Earlier messages left out to fit") }
@@ -259,8 +282,7 @@ final class Engine {
         case .contextFull?: parts.append("Cut off: this chat is full")
         default: break
         }
-        // B of a comparison: stamped with A's compareID. The chat stays on B's model, which wrote
-        // the answer it shows, unless B has nothing to show.
+        // B of a comparison: stamped with A's compareID.
         let pair = comparison.flatMap { $0.reply == live.id ? $0 : nil }
         var metrics = ReplyMetrics(
             modeRaw: live.mode.rawValue, macModel: live.mode == .mac ? live.macModel : nil, modelTitle: title)
@@ -297,8 +319,6 @@ final class Engine {
                     }
                     conversation.messages[i].showVersion(c.a)
                 }
-                conversation.mode = pair.mode
-                conversation.macModel = pair.macModel
                 conversation.thinking = pair.thinking
                 try? conversation.modelContext?.save()
             }
@@ -322,6 +342,14 @@ final class Engine {
         UIApplication.shared.isIdleTimerDisabled = false
         endBackgroundTask()
         pruneStates()
+        // The pick changed while this reply ran (or B of a comparison ran on another Gemma):
+        // the model in memory is the one that answers, or none.
+        if llama != nil, loadedID != pickedDeviceModelID { unload() }
+    }
+
+    /// The Gemma that answers now, if one does.
+    private var pickedDeviceModelID: String? {
+        if case .device(let id) = selection.resolved { id } else { nil }
     }
 
     /// Copies the live reply into the stored message, unless the chat was deleted meanwhile.
@@ -391,7 +419,7 @@ final class Engine {
 
     private static func kind(of error: Error) -> ReplyErrorKind {
         switch error {
-        case EngineError.notDownloaded: .notDownloaded
+        case is EngineError: .notDownloaded
         case LlamaError.contextFull: .contextFull
         case LlamaError.loadFailed, LlamaError.contextFailed: .loadFailed
         case let error as MacError: error.kind
@@ -451,14 +479,14 @@ final class Engine {
         return nil
     }
 
-    /// The most a chat can hold, in tokens.
-    func contextLimit(for mode: Mode) -> Int {
-        mode.isOnDevice ? Int(llama?.contextLength ?? Int(store.model.options.contextLength)) : mac.contextLength
+    /// The most a chat can hold with the model that answers, in tokens.
+    var contextLimit: Int {
+        selection.mode.isOnDevice ? Int(llama?.contextLength ?? Int(store.model.options.contextLength)) : answeringLink.contextLength
     }
 
-    /// Whether attached images are seen: on this device once the projector is here, on the Mac
-    /// if its model has vision (checked when sending).
-    func canSeeImages(_ mode: Mode) -> Bool { mode.isOnDevice ? store.hasProjector : true }
+    /// Whether attached images are seen by the model that answers: on this device once its
+    /// projector is here, on a Mac if its model has vision (checked when sending).
+    var canSeeImages: Bool { selection.mode.isOnDevice ? store.hasProjector : true }
 
     // MARK: - Getting ready ahead of a message
 
@@ -468,9 +496,9 @@ final class Engine {
     func prepare(_ conversation: Conversation) {
         guard !isBusy, !inBackground, conversation.modelContext != nil, !conversation.isDeleted else { return }
         prepared = conversation
-        let mode = conversation.answeringMode
+        let mode = selection.mode
         if mode == .mac {
-            mac.prepare()  // finds the Mac while the question is typed
+            answeringLink.prepare()  // finds the Mac while the question is typed
             return
         }
         guard store.isReady else { return }
@@ -481,7 +509,7 @@ final class Engine {
         prepareCount += 1
         let turn = prepareCount
         Task {
-            guard let llama = try? await load(), turn == prepareCount, !isBusy,
+            guard let llama = try? await load(model), turn == prepareCount, !isBusy,
                   conversation.modelContext != nil, !conversation.isDeleted else { return }
             let checkpoint = self.checkpoint(for: conversation, model: model, llama: llama)
             await llama.prepare(history, thinking: thinking, checkpoint: checkpoint)
@@ -598,7 +626,7 @@ final class Engine {
         inBackground = false
         // Connections, and Lantern's own tailnet node's paths, may not have survived suspension:
         // check the route again while the user reads and types.
-        if prepared?.answeringMode == .mac { mac.cameToFront() }
+        if selection.mode == .mac { answeringLink.cameToFront() }
         if let prepared, llama == nil { prepare(prepared) }
     }
 
@@ -631,34 +659,51 @@ final class Engine {
     func unload() {
         guard !isBusy, let old = llama else { return }
         llama = nil
+        loadedID = nil
         Task { await old.flush() }  // `old` is freed when this is done
     }
 
-    /// Removes this device's model: stops any reply on it, frees it, deletes its files.
-    func deleteModel() async {
-        if live?.mode.isOnDevice == true {
-            let running = task
-            stop()
-            await running?.value
+    /// Removes one of this device's models: stops any reply on it, frees it, deletes its files.
+    func removeModel(_ model: CatalogModel) async {
+        if loadedID == model.id || pendingLoad?.modelID == model.id {
+            if live?.mode.isOnDevice == true {
+                let running = task
+                stop()
+                await running?.value
+            }
+            if let pending = pendingLoad, pending.modelID == model.id {
+                pending.cancel.set()
+                _ = try? await pending.task.value
+            }
+            if let old = llama, loadedID == model.id {
+                llama = nil
+                loadedID = nil
+                await old.flush()
+            }
         }
-        pendingLoad?.cancel.set()
-        _ = try? await pendingLoad?.task.value
-        if let old = llama {
-            llama = nil
-            await old.flush()
-        }
-        store.delete()
+        store.remove(model)
     }
 
     /// One load at a time, shared by whoever asks (a `prepare` and the message sent while it was
-    /// still loading). Cancelling the caller's task (Stop) abandons the load.
-    private func load() async throws -> LlamaModel {
-        let model = store.model
+    /// still loading). Cancelling the caller's task (Stop) abandons the load. Another model
+    /// loaded already is freed first: one in memory.
+    private func load(_ model: CatalogModel) async throws -> LlamaModel {
         if let llama, loadedID == model.id { return llama }
-        if let old = llama {  // the store moved on to a better model: free the old one first
+        if let old = llama {  // another Gemma: free it first
             llama = nil
+            loadedID = nil
             await old.flush()
-            if llama != nil || pendingLoad != nil { return try await load() }
+            if llama != nil || pendingLoad != nil { return try await load(model) }
+        }
+        if let current = pendingLoad, current.modelID != model.id {
+            current.cancel.set()
+            _ = try? await current.task.value
+            if pendingLoad === current { pendingLoad = nil }
+            if let loaded = llama, loadedID != model.id {
+                llama = nil
+                loadedID = nil
+                await loaded.flush()
+            }
         }
         let pending: PendingLoad
         if let current = pendingLoad {
@@ -674,7 +719,7 @@ final class Engine {
                     if let live = self.live, case .loading = live.phase { live.phase = .loading(Double(progress)) }
                 }
             }
-            pending = PendingLoad(cancel: cancel, task: Task.detached(priority: .userInitiated) {
+            pending = PendingLoad(modelID: model.id, cancel: cancel, task: Task.detached(priority: .userInitiated) {
                 try LlamaModel(path: path, options: options, progress: report, isCancelled: { cancel.isSet })
             })
             pendingLoad = pending
@@ -702,10 +747,12 @@ final class Engine {
 
 /// A model on its way into memory.
 private final class PendingLoad {
+    let modelID: String
     let cancel: CancelFlag
     let task: Task<LlamaModel, Error>
 
-    init(cancel: CancelFlag, task: Task<LlamaModel, Error>) {
+    init(modelID: String, cancel: CancelFlag, task: Task<LlamaModel, Error>) {
+        self.modelID = modelID
         self.cancel = cancel
         self.task = task
     }
@@ -787,6 +834,10 @@ final class LiveReply {
 }
 
 nonisolated enum EngineError: LocalizedError {
-    case notDownloaded
-    var errorDescription: String? { "\(CatalogModel.device.name) hasn't been downloaded yet." }
+    case notDownloaded(String)
+    var errorDescription: String? {
+        switch self {
+        case .notDownloaded(let name): "\(name) hasn't been downloaded yet. Download it in Settings › Model."
+        }
+    }
 }

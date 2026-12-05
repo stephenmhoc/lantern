@@ -8,8 +8,10 @@
 //	lantern-bridge pair --code           show a code to type on the device instead
 //	lantern-bridge status                Splash, the drafter, the tailnet and who's paired
 //	lantern-bridge revoke <id>           unpair a device
-//	lantern-bridge tailscale set <id>    keep a Tailscale OAuth client (its secret from stdin)
-//	lantern-bridge tailscale clear       forget it
+//	lantern-bridge models                what this Mac can serve, and what it's doing
+//	lantern-bridge serve-model <id>|none switch Splash to a model (or stop serving)
+//	lantern-bridge tailscale login       sign in to Tailscale (prints the URL to open)
+//	lantern-bridge tailscale logout      sign out and forget the tailnet
 //
 // Its folder (identity, devices, settings, admin socket, Splash's log) is
 // ~/Library/Application Support/Lantern/Bridge, or LANTERN_BRIDGE_DIR. For development,
@@ -18,7 +20,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -63,11 +64,19 @@ func main() {
 			err = admin(dir, http.MethodDelete, "/devices/"+args[1], nil, nil)
 		}
 	case "tailscale":
-		err = tailscaleCommand(dir, args[1], args[2])
+		err = tailscaleCommand(dir, args[1])
+	case "models":
+		err = printModels(dir)
+	case "serve-model":
+		id := args[1]
+		if id == "none" {
+			id = ""
+		}
+		err = admin(dir, http.MethodPost, "/models/select", map[string]string{"id": id}, nil)
 	case "version":
 		fmt.Println(version)
 	default:
-		err = fmt.Errorf("usage: lantern-bridge [serve | pair [--link|--code] | status | revoke <id> | tailscale set <client id>|clear | version]")
+		err = fmt.Errorf("usage: lantern-bridge [serve | pair [--link|--code] | status | models | serve-model <id>|none | revoke <id> | tailscale login|logout | version]")
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -87,15 +96,15 @@ func serve(dir string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	restartSplash := make(chan struct{}, 1)
 	splashDone := make(chan struct{})
 	go func() {
 		defer close(splashDone)
-		b.splash.run(ctx, restartSplash)
+		b.splash.run(ctx)
 	}()
 	go b.advertise(ctx)
+	go b.tailnet.resume(ctx)
 	go func() {
-		if err := b.serveAdmin(ctx, restartSplash); err != nil {
+		if err := b.serveAdmin(ctx); err != nil {
 			log.Printf("admin socket: %v", err)
 		}
 	}()
@@ -169,25 +178,50 @@ func pairCode(dir string) error {
 	return nil
 }
 
-func tailscaleCommand(dir, verb, id string) error {
+func tailscaleCommand(dir, verb string) error {
 	switch verb {
-	case "set":
-		if id == "" {
-			return fmt.Errorf("usage: lantern-bridge tailscale set <client id>   (the secret on stdin)")
-		}
-		fmt.Fprint(os.Stderr, "OAuth client secret: ")
-		secret, _ := bufio.NewReader(os.Stdin).ReadString('\n')
-		var st tailscaleStatus
-		if err := admin(dir, http.MethodPut, "/tailscale", tailscaleClient{ClientID: id, ClientSecret: strings.TrimSpace(secret)}, &st); err != nil {
+	case "login":
+		var st tailnetStatus
+		if err := admin(dir, http.MethodPost, "/tailnet/login", nil, &st); err != nil {
 			return err
 		}
-		fmt.Println("Tailscale: devices that pair get a key to join the tailnet as " + st.Tag + ".")
+		switch {
+		case st.State == "connected":
+			fmt.Printf("Signed in to Tailscale as %s (%s).\n", st.Host, st.Account)
+		case st.AuthURL != "":
+			fmt.Printf("To sign in to Tailscale, open:\n%s\n", st.AuthURL)
+		default:
+			fmt.Printf("Tailscale: %s %s\n", st.State, st.Message)
+		}
 		return nil
-	case "clear":
-		return admin(dir, http.MethodDelete, "/tailscale", nil, nil)
+	case "logout":
+		return admin(dir, http.MethodPost, "/tailnet/logout", nil, nil)
 	default:
-		return fmt.Errorf("usage: lantern-bridge tailscale set <client id> | clear")
+		return fmt.Errorf("usage: lantern-bridge tailscale login | logout")
 	}
+}
+
+func printModels(dir string) error {
+	var c catalog
+	if err := admin(dir, http.MethodGet, "/models", nil, &c); err != nil {
+		return err
+	}
+	fmt.Printf("splash %s %s %s\n", c.Splash.Version, c.Splash.State, c.Splash.Message)
+	for _, m := range c.Models {
+		mark := " "
+		if m.Current {
+			mark = "*"
+		}
+		fmt.Printf("%s %-16s %-13s %s", mark, m.Name, m.State, m.ID)
+		if m.Progress != nil {
+			fmt.Printf(" %.0f%%", *m.Progress*100)
+		}
+		if m.Message != "" {
+			fmt.Printf(" (%s)", m.Message)
+		}
+		fmt.Println()
+	}
+	return nil
 }
 
 // printQR draws the code in the terminal, two rows of modules to a line, with a quiet zone.
@@ -241,15 +275,14 @@ func printStatus(dir string) error {
 	for _, m := range s.Models {
 		fmt.Printf("model %s vision=%v tools=%v thinking=%v efforts=%s\n", m.ID, m.Lantern.Vision, m.Lantern.Tools, m.Lantern.Thinking, strings.Join(m.Lantern.Efforts, ","))
 	}
-	ts := s.Tailscale
-	if ts.Configured {
-		fmt.Printf("tailscale: OAuth client %s, keys tagged %s", ts.ClientID, ts.Tag)
-		if ts.LastError != "" {
-			fmt.Printf(" (last: %s)", ts.LastError)
-		}
-		fmt.Println()
-	} else {
-		fmt.Println("tailscale: not set up (devices pair for the home network only)")
+	ts := s.Tailnet
+	switch ts.State {
+	case "connected":
+		fmt.Printf("tailnet: %s (%s) as %s\n", ts.Address, strings.Join(ts.IPs, ", "), ts.Account)
+	case "needs_login":
+		fmt.Printf("tailnet: sign in at %s\n", ts.AuthURL)
+	default:
+		fmt.Printf("tailnet: %s %s\n", ts.State, ts.Message)
 	}
 	for _, d := range s.Devices {
 		seen := "never"

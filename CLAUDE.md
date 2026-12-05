@@ -4,49 +4,60 @@ An assistant that keeps working in an internet or power outage. iPhone and iPad,
 Mac through Mac Catalyst (the same target; see The Mac). Swift 6 with MainActor default isolation, SwiftData. Lantern 2.0 is deliberately small: few features, each
 finished. When in doubt, delete.
 
-A chat is answered by one of two models:
+Every chat is answered by the one model picked in Settings › Model (`ModelSelection`, UserDefaults
+`model.selection`): per device, never synced. The places it can be:
 
-- **This device's model** (`Mode.device`): the best Gemma 4 its memory runs, picked by
-  `CatalogModel.device` and never by the user. E4B (4.2 GB) on 8 GB devices, E2B (2.6 GB) on 6 GB
-  (the 12B was tried and dropped: its files are retired). Each comes with its MTP drafter (faster, same output) and vision projector,
-  as one download. The model belongs to the device, not the chat: a chat stores only "this device
-  or the Mac", so any device continues any chat with its own model (the chats sync through iCloud:
-  `ChatStore`), and every reply records the model that wrote it (`ReplyMetrics.modelTitle`).
-- **The Mac** (`Mode.mac`): Inkling 2 Mini, which Splash serves on the serving Mac, through
+- **This device's Gemmas** (`ModelStore`, iPhone and iPad): the ones its memory runs
+  (`CatalogModel.offered`): E4B (4.2 GB) on 8 GB devices, E2B (2.6 GB) on any (the 12B was tried
+  and dropped: its files are retired). Each comes with its MTP drafter (faster, same output) and
+  vision projector, as one download. Several may be downloaded; one is in memory. A chat stores
+  only where its last reply came from, so any device continues any chat with its own pick (the
+  chats sync through iCloud: `ChatStore`), and every reply records the model that wrote it
+  (`ReplyMetrics.modelTitle`).
+- **The paired Mac** (`Mode.mac`, `MacLink(slot: .paired)`): whatever its Splash serves, through
   Lantern's bridge (`Bridge/README.md`): home network first, tailnet second. Never call it "cloud".
-  It serves one model; a chat on a model it no longer serves (from before 2.0) moves to it.
-  Thinking follows the model's listed `thinking` flag ("high", or "none", which the bridge makes
-  "minimal"). The bridge's 503 means Splash is starting or failed: shown as such, rechecked.
-  Pairing (`MacPairing`) is by the QR code's link or by the code it shows, typed and proved to a
-  Mac found by Bonjour; a pair response with `tailnet.status == "ok"` carries a one-time key the
-  iPhone and iPad join with (`Tailnet.join`, TailscaleKit). A Mac has no TailscaleKit: the Tailscale app.
+- **This Mac** (Catalyst, `MacLink(slot: .own)`): the Mac's own bridge and Splash, on 127.0.0.1.
+
+A Mac serves one model at a time from the bridge's catalog (Inkling 2 Mini, Qwen 4 35B-A3B):
+picking another of its models in Settings › Model switches it for every device that uses it.
+Thinking follows the model's listed `thinking` flag ("high", or "none", which the bridge makes
+"minimal"). The bridge's 503 and the catalog's `loading` mean Splash is starting a model: shown as
+such, rechecked. Pairing (`MacPairing`) is by the QR code's link or by the code it shows, typed and
+proved to a Mac found by Bonjour. The pair response names the Mac's tailnet address; each device
+signs in to Tailscale itself ("Sign in with Tailscale": TailscaleKit on iPhone and iPad, the
+bridge's tsnet node on a Mac).
 
 `Mode`'s raw values (`fast`, `smart`, `qwen`, `mac`, `apple`) are stored, so all still decode:
 everything but `mac` means this device (`Mode.device` is `fast`), and `Conversation.repairModes`
-moves old chats over at launch. Apple Intelligence only names chats (`ChatTitler`).
+moves old chats over at launch. A chat's `mode`/`macModel` record where its last reply came from;
+what answers next is the selection (`Conversation.answeringMode`, `modelTitle` derive from it).
+Apple Intelligence only names chats (`ChatTitler`).
 
 ## Layout
 
 - `Packages/LlamaKit`: the llama.cpp wrapper (`LlamaModel` with the drafter, hand-written
   `ChatTemplate`s) and the `lantern-smoke` Mac CLI. Its Qwen template and non-rewinding paths stay.
 - `Lantern/Engine`: `Engine` owns the one generation (send, stop, retry, compare, `prepare`, saved
-  state, leaving the app); `ModelCatalog` the three Gemmas and their options; `ModelStore` the
-  download; `MacLink`/`BridgeAPI`/`MacPairing`/`Tailnet` the Mac; `WebSearcher` Tavily;
-  `ChatTitler` titles.
+  state, leaving the app); `ModelSelection` the pick; `ModelContracts` (`ModelPlace`,
+  `AvailableModel`, `MacProblem`); `ModelCatalog` the Gemmas and their options; `ModelStore` their
+  downloads; `MacLink`/`MacLink+Models`/`BridgeAPI`/`MacPairing`/`Tailnet` the Macs; `WebSearcher`
+  Tavily; `ChatTitler` titles.
 - `Lantern/Chat`: the chat screen, in UIKit (`ChatViewController`; `ChatScreen` at its end is the
   SwiftUI wrapper with the title and `ChatBanner`). `ComposerView`, `MessageCells`, `Markdown`,
-  `Attachments`, `ModelPicker` (the two models, Think First, Search the Web), `EmptyChatView`.
+  `Attachments`, `ModelPicker` (the model's row, Think First, Search the Web), `EmptyChatView`.
 - `Lantern/Data`: `Conversation` (the one stored model) and `ChatStore` (its container).
 - `Lantern/Compare`: `CompareView`, two answers side by side with Continue With.
 - `Lantern/Views`: `RootView` (one window: sidebar column on iPad, drawer on iPhone; chats with
-  search, Rename and Delete by swipe or menu), `ModelSetupView` (the welcome and the model's
-  page: the only place the model is downloaded, upgraded or removed), `SettingsView` (the model, the Mac, the
-  Tavily key, Instructions, the build's expiry), `PersonalizationView`, `Computers/` (Settings › Mac: the paired Mac, or pairing),
+  search, Rename and Delete by swipe or menu; New Chat at the sidebar's top right), `ModelsView`
+  (Settings › Model: every model on this device and the Macs, downloads, picking),
+  `ModelSetupView` (the welcome only), `SettingsView` (the model, the Mac, the masked
+  Tavily key, Instructions, the build's expiry), `PersonalizationView`, `Computers/` (Settings › Mac: the paired Mac, or pairing;
+  `MacSectionStatus`, a Mac's problem with its one fix),
   `LanternCommands` (the iPad menu bar, `BuildExpiry`), `DebugLaunch` (launch arguments, the e2e).
-- `Lantern/Mac` (Catalyst only): `MacRole`, `MacServer`, `MacSettings`, `SettingsWindow`,
-  `MacWelcomeView`, `MacUpdater`. `MacSupport/` is a bundle loaded at launch for AppKit and Sparkle (`MacSupportAPI`).
-- `Bridge/` (Go): runs Splash (Inkling 2 Mini + DFlash2 drafter, loopback only) and serves it to
-  paired devices on :11443. `scripts/mac-bundle.sh` builds it into the Mac app with its LaunchAgent.
+- `Lantern/Mac` (Catalyst only): `MacServer`, `MacSettings`, `SettingsWindow`, `MacUpdater`. `MacSupport/` is a bundle loaded at launch for AppKit and Sparkle (`MacSupportAPI`).
+- `Bridge/` (Go): runs Splash (one model at a time from its catalog, loopback only) and serves it
+  to paired devices on :11443: switching models, explicit downloads, installing Splash with
+  Homebrew, and a tsnet node for the tailnet. `scripts/mac-bundle.sh` builds it into the Mac app with its LaunchAgent.
 
 ## Commands
 
@@ -60,7 +71,8 @@ The simulator needs llama.cpp's own `build-xcframework.sh` output in `Vendor/bui
 official xcframework has no simulator slice) and runs it on the CPU: use `-model e2b` there.
 
 There are no unit tests. Two end-to-end checks (and `scripts/bridge-e2e.sh [--spawn]` for the
-bridge: pairing both ways, streaming, tools, an image and Tailscale keys against a running Splash):
+bridge: pairing both ways, streaming, tools, an image and the catalog against a running Splash,
+plus a run with a fake Splash and Homebrew: install, download, switch):
 
 ```sh
 # 1. The models, through the app's wrapper (Mac CLI). Greedy; prints PASS/FAIL.
@@ -74,15 +86,16 @@ cd Packages/LlamaKit && swift build -c release
 
 # 2. The app, in the booted simulator: ask, answer, retry, reopen, follow up. Prints E2E PASS/FAIL.
 scripts/e2e.sh          # this device's model (E2B files cloned from Models/)
-scripts/e2e.sh --mac    # the Mac, if the simulator is paired
+scripts/e2e.sh --mac    # the paired Mac, if the simulator is paired
 ```
 
 Debug launch arguments (`DebugLaunch.swift`): `-model e2b|e4b`, `-seedChats`,
-`-ui welcome|model|modelpage|settings|mac|personalization|sidebar|search:<text>|chat|picker|compare|comparepicker`,
-`-testflight`, `-e2e [-mac]`, `-pairCode <code> [-pairAt host:port@fingerprint]`. The Mac also takes
-`-role serve|client|none`, `-ui role|pair`, `-light`/`-dark` and `-snapshot <path> [-snapshotDelay s]`
+`-ui welcome|modelpage|settings|mac|personalization|sidebar|search:<text>|chat|picker|compare|comparepicker`,
+`-testflight`, `-e2e [-mac]` (`-mac` picks the Mac for the run), `-pairCode <code> [-pairAt host:port@fingerprint]`.
+`-model` picks that Gemma for the run, not stored. The Mac also takes
+`-ui pair`, `-light`/`-dark` and `-snapshot <path> [-snapshotDelay s]`
 (saves the windows and any sheet as PNGs, then quits). Launch the Mac app with
-`open -n --stdout <log> <Lantern.app> --args …` (e.g. `-role serve -e2e -mac`), not its binary: run
+`open -n --stdout <log> <Lantern.app> --args …` (e.g. `-e2e -mac`), not its binary: run
 from a shell, the CloudKit store's setup waits forever on RunningBoard.
 
 Releases: write `release-notes/<version>.md` (a few bullets a user cares about), commit, tag
@@ -102,15 +115,21 @@ DEVELOPER_ID_CERT_PASSWORD and SPARKLE_PRIVATE_KEY.
   `.searchable`, toolbar in the titlebar, Settings in the app menu (⌘,), the chat's title as the
   window's, Mac-sized type, hover on the answer's controls. Mac-only code is under
   `#if targetEnvironment(macCatalyst)` (Catalyst is `os(iOS)`).
-- **No model of its own.** The Mac never shows or offers an on-device model (`ModelStore` does
-  nothing there); every chat answers through `Mode.mac`. Old on-device replies stay as history.
-- **One role, chosen on first run** (`MacRole`, `mac.role`): **serve** (Apple silicon M3+, macOS
-  26.4+) registers the bridge's LaunchAgent with `SMAppService` (`MacServer`), talks to the
-  bridge over `admin.sock`, and pairs the app with its own bridge on 127.0.0.1. **client** works
-  like an iPhone and never installs, starts or registers the bridge, Splash or the agent; switching
-  to it unregisters the agent. Settings (a window of its own, `SettingsWindow`; the Mac build allows a second scene for it)
-  shows the role's sections: Splash's status, Pair a Device (QR code and typed code), paired
-  devices, the Tailscale OAuth client; or the paired Mac.
+- **No model inside the app.** The Mac never runs a Gemma (`ModelStore` does nothing there); every
+  chat answers through `Mode.mac`: this Mac's own Splash or another Mac's. Old on-device replies
+  stay as history.
+- **The bridge, always where it can serve.** On a Mac that can (Apple silicon M3+, macOS 26.4+,
+  `MacServer.canServe`) the bridge's LaunchAgent is registered with `SMAppService` at launch,
+  always; other Macs register it only once signed in to Tailscale (it's their tailnet node). No
+  first-run choice: a fresh Mac opens on a chat whose banner leads to Settings › Model, where
+  Install Splash and each model's Download are one click. "Stop Serving" picks no model (Splash
+  stops, the bridge stays). Lantern talks to it over `admin.sock`.
+- **Two pairing slots** (`MacPairing.Slot`): `.paired`, another Mac (`engine.mac`), and `.own`,
+  this Mac's bridge on 127.0.0.1, which pairs itself (`engine.thisMac`; 2.0's 127.0.0.1 pairing in
+  the paired slot moves there at launch). Settings (a window of its own, `SettingsWindow`; the Mac
+  build allows a second scene for it): the model, then This Mac (Pair a Device…, Open Login
+  Items…, Stop Serving), Paired Devices, Another Mac, and Away From Home (Sign in with Tailscale).
+  Another Mac is reached over the tailnet through the bridge's loopback CONNECT proxy.
 - **Secrets are in the Keychain on the Mac too** (the data protection keychain, which works because
   iCloud gives the app a provisioning profile, Developer ID included). Without one (-34018) they
   fall back to 0600 files in `Secrets/`, which move into the Keychain once it works.
@@ -121,7 +140,7 @@ DEVELOPER_ID_CERT_PASSWORD and SPARKLE_PRIVATE_KEY.
   bundle ID, folder and port): a bridge already on its port that's a `lantern-bridge` (1.x's
   child process) is stopped by the new one (`Bridge/port.go`), which keeps its certificate and
   `devices.json`, so paired devices carry on; a Mac that served carries on serving, and 1.x's
-  open-at-login is undone (`MacRole.tidyOldApp`).
+  open-at-login is undone (`MacServer.tidyOldApp`).
 - **Sparkle**: Check for Updates… in the app menu, automatic checks, `LANTERN_FEED_URL` and
   `LANTERN_UPDATE_KEY` in project.yml; a Debug build has no feed and never checks.
 
@@ -133,19 +152,25 @@ DEVELOPER_ID_CERT_PASSWORD and SPARKLE_PRIVATE_KEY.
 - **Never update UI per token.** `Engine.live` (a plain `LiveReply`) collects tokens; the chat
   reads it on a ~15 Hz display link. SwiftData is written when a turn starts and ends and every ~5 s.
 - **One generation at a time, owned by `Engine`.** Views never hold the task. Stop cancels it.
-- **One model, no choice.** The UI never lists on-device models. `ModelStore.best` is
-  `CatalogModel.device`, the only one downloaded; `ModelStore.model` is the one answering.
-- **A model already here keeps answering.** If it isn't the best (an upgrade from an older
-  version), the best is offered once and in Settings ("A better model is available"), never
-  forced. `model` only becomes `best` when all three of its files are here at their exact size
-  with a GGUF header; only then are the other sizes' and retired models' files deleted. Nothing
-  is deleted in a `-model` or `-e2e` run.
-- **An unpaired Mac is never selected.** `Conversation.answeringMode` is what answers: a chat
-  stored as `mac` answers on this device while no Mac is paired, and the picker's Mac row then
-  leads to Settings (on a Mac, always `mac`, with a banner until it can answer). Use `answeringMode`, not `mode`, to decide where a reply goes.
+- **One pick, every chat.** Settings › Model's pick answers every chat on this device; the picker
+  in the chat holds only its row (leading there) and the two switches.
+- **Resolution, never substitution.** The paired Mac with no Mac paired resolves to the default
+  Gemma (the first downloaded, else `CatalogModel.recommended`; on a Mac, this Mac). One
+  downloaded Gemma never silently stands in for another. Use `answeringMode`, not `mode`, to
+  decide where a reply goes.
+- **A model not downloaded can't be picked.** Its row has one Download button; a finished
+  download never picks itself (the welcome's does).
+- **One model in memory per machine.** `Engine.load` frees another Gemma first; picking a Mac
+  unloads the Gemma.
+- **A Mac's model is what it serves.** A device never asks a Mac for a model it isn't serving
+  (409 `model_changed` re-reads the catalog and answers with the new one, once).
+- **The bridge never downloads by serving.** Downloads are explicit (Settings › Model); an
+  installed model starts offline, a model not downloaded leaves Splash idle.
 - **Reply stats are opt-in** (Settings › Show Reply Stats, `Engine.showStatsKey`): tokens,
   tok/s, time and context from `ReplyMetrics`, appended to the footnote when drawn, never stored in it.
-- **Per-model settings live in `CatalogModel`.** E2B/E4B: lazy embeddings, F16 cache.
+- **Per-model settings live in `CatalogModel`.** E2B/E4B: lazy embeddings, F16 cache. Files of
+  retired models are deleted at launch (never in a `-model` or `-e2e` run); nothing else is
+  deleted but by Remove Download.
 - **llama.cpp is pinned** in `scripts/fetch-llama.sh`. Before moving the pin or touching
   `LlamaModel.run`/`reuse`, run the smoke test on each Gemma (`--state`, `--think --stop`, with
   `--draft`).
@@ -173,9 +198,10 @@ DEVELOPER_ID_CERT_PASSWORD and SPARKLE_PRIVATE_KEY.
   once. The Mac gets `image_url` data URLs if its model lists `vision`.
 - **Leaving the app** stops an on-device reply ("Stopped when you left Lantern") and unloads the
   model after saving its state; a Mac reply gets the few seconds iOS allows. No notifications.
-- **Comparing** is a second answer to the last question (`Engine.compare`): A stays, only B runs;
-  both sit in the reply's `versions` with a shared `compareID`. B may be the same model with
-  thinking the other way. A B with nothing to show undoes the pair.
+- **Comparing** is a second answer to the last question (`Engine.compare`): A stays, only B runs,
+  on any model that can answer now as a one-off override (the pick never changes); both sit in the
+  reply's `versions` with a shared `compareID`. B may be the same model with thinking the other
+  way. Continue With only shows that answer and sets thinking. A B with nothing to show undoes the pair.
 - **The chats sync through iCloud** (`ChatStore`: SwiftData's CloudKit mirror, private database,
   `iCloud.com.merimerimeri.Lantern`, the same on iOS and the Mac). The store is each platform's
   existing one, so chats already in it upload on the first sync. CloudKit's rules hold: every
@@ -186,7 +212,7 @@ DEVELOPER_ID_CERT_PASSWORD and SPARKLE_PRIVATE_KEY.
   properties with defaults; unused ones stay, like `pinned` and the old timings). Never name a
   stored property after an NSManagedObject key (`updated`, `deleted`…).
 - **`Conversation.stateID` never changes** once set.
-- **The system prompt is neutral**: no disaster framing in the prompt, starters or copy.
+- **The system prompt is neutral**: no disaster framing in the prompt or copy.
 - **Offline first.** Nothing may need the network to launch or to open an existing chat.
 - **The only `lantern://` link is `pair`** (`PairOffer`), from the Mac's QR code.
 - **The amber accent takes black text** (`ProminentLabel`): white on it is about 2.3:1.

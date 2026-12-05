@@ -3,21 +3,20 @@ import LlamaKit
 import Network
 import Observation
 
-/// Keeps this device's model on disk and downloads the best one (`CatalogModel.device`): its
-/// weights, drafter and vision projector, as one download with one progress. The files live in
-/// Documents, excluded from backups. A background session, so the download carries on while
-/// Lantern is closed.
+/// Keeps this device's Gemmas on disk and downloads them: each model's weights, drafter and
+/// vision projector, as one download with one progress. Several may be here; the one picked in
+/// Settings › Model answers (`model`, from `ModelSelection`). The files live in Documents,
+/// excluded from backups. A background session, so a download carries on while Lantern is closed.
 ///
-/// Offline first: a model already here keeps answering. If it isn't the best this device runs
-/// (an upgrade from an earlier version, or a new best), the best is offered, never forced, and
-/// the old one answers until the new one is completely here and checked. Only then is the old
-/// one deleted.
+/// A model counts as downloaded once its weights are here at their exact size with a GGUF header;
+/// its drafter and projector follow quietly if they're missing. Nothing here deletes a model
+/// but `remove`; files of models earlier versions ran are deleted at launch.
 @Observable
 final class ModelStore: NSObject {
     static let shared = ModelStore()
     static let sessionID = "com.merimerimeri.Lantern.downloads"
 
-    /// How far along the best model's download is.
+    /// How far along a model's download is.
     enum State: Equatable {
         case missing
         /// Fraction of all the model's bytes.
@@ -28,27 +27,25 @@ final class ModelStore: NSObject {
         case ready
     }
 
-    /// The best model this device runs: what gets downloaded.
-    let best = CatalogModel.device
-    /// The model that answers: `best` once it's here, until then an older one that is.
-    private(set) var model = CatalogModel.device
+    /// The Gemmas this device runs, best first.
+    let offered = CatalogModel.offered
+    /// The on-device model that answers (or would, with a Gemma picked).
+    var model: CatalogModel { ModelSelection.shared.deviceModel }
     /// Whether `model` can answer: its weights are here.
-    private(set) var isReady = false
-    /// The download of `best`. `.ready` when `model` is `best` and here.
-    private(set) var state = State.missing
+    var isReady: Bool { isDownloaded(model) }
     /// Whether attached images are seen: `model`'s projector is here.
-    private(set) var hasProjector = false
-    /// Called just before `model` changes to `best`, so the engine lets go of the old one.
-    @ObservationIgnored var modelWillChange: () -> Void = {}
+    var hasProjector: Bool { has(model.projector) }
+    /// `model`'s download.
+    var state: State { state(of: model) }
 
-    /// A better model than the one answering can be downloaded (or is on its way).
-    var hasUpgrade: Bool { isReady && model != best }
-
-    @ObservationIgnored private var done: Set<String> = []       // filenames complete on disk
-    @ObservationIgnored private var received: [String: Int64] = [:]  // bytes so far, per file in flight
-    @ObservationIgnored private var active: Set<String> = []
-    @ObservationIgnored private var resumeData: [String: Data] = [:]
-    @ObservationIgnored private var failure: String?
+    /// Filenames complete on disk. Observed: every view of a model's state follows it.
+    private var done: Set<String> = []
+    /// Bytes so far, per file in flight.
+    private var received: [String: Int64] = [:]
+    private var active: Set<String> = []
+    private var resumeData: [String: Data] = [:]
+    /// Why a model's download stopped, by model id.
+    private var failures: [String: String] = [:]
     @ObservationIgnored private var backgroundCompletion: (() -> Void)?
     @ObservationIgnored private var backgroundEventsDone = false
     @ObservationIgnored private let pathMonitor = NWPathMonitor()
@@ -67,19 +64,19 @@ final class ModelStore: NSObject {
         // Mac app before this one kept its models in the same folder).
         guard !Device.isMac else { return }
         refresh()
+        removeRetired()
         // Reattach to downloads that kept going while the app was closed.
+        let names = Set(offered.flatMap(\.files).map(\.filename))
         session.getAllTasks { tasks in
             Task { @MainActor in
                 for task in tasks where task.state == .running {
-                    guard let name = task.taskDescription, self.best.files.contains(where: { $0.filename == name }),
-                          !self.done.contains(name) else {
-                        task.cancel()  // a file of a model this device doesn't download
+                    guard let name = task.taskDescription, names.contains(name), !self.done.contains(name) else {
+                        task.cancel()  // a file of a model this device doesn't offer
                         continue
                     }
                     self.active.insert(name)
                     self.received[name] = task.countOfBytesReceived
                 }
-                self.update()
             }
         }
         pathMonitor.pathUpdateHandler = { [weak self] path in
@@ -94,6 +91,7 @@ final class ModelStore: NSObject {
 
     func url(for file: ModelFile) -> URL { Folders.models.appending(path: file.filename) }
     func has(_ file: ModelFile) -> Bool { done.contains(file.filename) }
+    func isDownloaded(_ model: CatalogModel) -> Bool { has(model.weights) }
 
     static var freeBytes: Int64 {
         (try? Folders.models.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
@@ -114,56 +112,53 @@ final class ModelStore: NSObject {
         return true
     }
 
-    /// Looks at what's on disk and settles which model answers.
+    /// Looks at what's on disk.
     func refresh() {
         guard !Device.isMac else { return }
-        done = Set(CatalogModel.all.flatMap(\.files).filter(verified).map(\.filename))
-        // The best, if it's here and nothing older is still answering; else whichever is here.
-        let here = CatalogModel.all.filter { has($0.weights) }
-        let complete = best.files.allSatisfy(has)
-        let next = has(best.weights) && (complete || here == [best]) ? best : here.first { $0 != best } ?? best
-        if next != model {
-            if isReady { modelWillChange() }
-            model = next
-        }
-        update()
+        let found = Set(CatalogModel.all.flatMap(\.files).filter(verified).map(\.filename))
+        if found != done { done = found }
         fetchExtras()
-        if model == best, isReady { removeOthers() }
     }
 
-    private func update() {
-        isReady = has(model.weights)
-        hasProjector = has(model.projector)
-        if model == best, isReady {
-            state = .ready
-            return
-        }
-        let have = best.files.reduce(Int64(0)) { $0 + (done.contains($1.filename) ? $1.bytes : received[$1.filename] ?? 0) }
-        let fraction = min(1, Double(have) / Double(best.bytes))
-        if !active.isEmpty {
-            state = .downloading(fraction)
-        } else if let failure {
-            state = .failed(failure)
-        } else if have > 0 || !resumeData.isEmpty {
-            state = .paused(fraction)
-        } else {
-            state = .missing
+    /// How far along `model`'s download is.
+    func state(of model: CatalogModel) -> State {
+        if has(model.weights) { return .ready }
+        let have = model.files.reduce(Int64(0)) { $0 + (done.contains($1.filename) ? $1.bytes : received[$1.filename] ?? 0) }
+        let fraction = min(1, Double(have) / Double(model.bytes))
+        if model.files.contains(where: { active.contains($0.filename) }) { return .downloading(fraction) }
+        if let failure = failures[model.id] { return .failed(failure) }
+        if have > 0 || model.files.contains(where: { resumeData[$0.filename] != nil }) { return .paused(fraction) }
+        return .missing
+    }
+
+    /// The offered Gemmas as Settings › Model lists them.
+    var available: [AvailableModel] {
+        let current = ModelSelection.shared.resolved
+        return offered.map { m in
+            let state: AvailableModel.State = switch state(of: m) {
+            case .ready: .ready
+            case .missing: .notDownloaded
+            case .downloading(let p): .downloading(p)
+            case .paused(let p): .paused(p)
+            case .failed(let why): .failed(why)
+            }
+            return AvailableModel(place: .device, id: m.id, name: m.name, state: state, bytes: m.bytes,
+                                  isCurrent: current == .device(m.id), isDownloaded: isDownloaded(m))
         }
     }
 
-    /// Starts, or carries on, downloading whatever of the best model isn't here yet.
-    func download() {
+    /// Starts, or carries on, downloading whatever of `model` isn't here yet.
+    func download(_ model: CatalogModel) {
         guard !Device.isMac else { return }
-        failure = nil
-        let missing = best.files.filter { !done.contains($0.filename) && !active.contains($0.filename) }
+        failures[model.id] = nil
+        let missing = model.files.filter { !done.contains($0.filename) && !active.contains($0.filename) }
         let needed = missing.reduce(Int64(0)) { $0 + $1.bytes - (received[$1.filename] ?? 0) } + 1_000_000_000
         guard Self.freeBytes >= needed else {
             let short = ByteCountFormatter.string(fromByteCount: needed - Self.freeBytes, countStyle: .file)
-            failure = "Not enough space. Free up \(short) and try again."
-            return update()
+            failures[model.id] = "Not enough space. Free up \(short) and try again."
+            return
         }
         for file in missing { start(file) }
-        update()
     }
 
     private func start(_ file: ModelFile) {
@@ -175,71 +170,73 @@ final class ModelStore: NSObject {
         task.resume()
     }
 
-    /// The drafter and projector of the best model when its weights are already here (downloaded
-    /// before they came with it), fetched quietly when there's a network. Free to call often.
+    /// The drafter and projector of a downloaded model whose weights came without them (before
+    /// they came with it), fetched quietly when there's a network. Free to call often.
     private func fetchExtras() {
-        guard online, model == best, isReady, failure == nil else { return }
-        for file in [best.drafter, best.projector] where !done.contains(file.filename) && !active.contains(file.filename) {
-            guard Self.freeBytes >= file.bytes + 1_000_000_000 else { continue }
-            start(file)
+        guard online else { return }
+        for model in offered where has(model.weights) && failures[model.id] == nil {
+            for file in [model.drafter, model.projector] where !done.contains(file.filename) && !active.contains(file.filename) {
+                guard Self.freeBytes >= file.bytes + 1_000_000_000 else { continue }
+                start(file)
+            }
         }
     }
 
-    /// Stops the download, keeping what has arrived so `download()` carries on from there.
-    func pause() {
+    /// Stops `model`'s download, keeping what has arrived so `download` carries on from there.
+    func pause(_ model: CatalogModel) {
+        let names = Set(model.files.map(\.filename))
         session.getAllTasks { tasks in
-            for case let task as URLSessionDownloadTask in tasks {
+            for case let task as URLSessionDownloadTask in tasks where names.contains(task.taskDescription ?? "") {
                 task.cancel { data in
                     Task { @MainActor in
                         if let data, let name = task.taskDescription { self.resumeData[name] = data }
-                        self.update()
                     }
                 }
             }
         }
-        active = []
-        update()
+        active.subtract(names)
     }
 
-    /// Gives up on the download: stops it and deletes what had arrived of the best model. A model
-    /// already answering is left alone.
-    func cancelDownload() {
-        session.getAllTasks { $0.forEach { $0.cancel() } }
-        active = []
-        received = [:]
-        resumeData = [:]
-        failure = nil
-        if model != best || !isReady {
-            for file in best.files { try? FileManager.default.removeItem(at: url(for: file)) }
+    /// Gives up on `model`'s download: stops it and deletes what had arrived. A model already
+    /// downloaded is left alone (its missing drafter or projector is what's stopped).
+    func cancelDownload(_ model: CatalogModel) {
+        let names = Set(model.files.map(\.filename))
+        session.getAllTasks { $0.filter { names.contains($0.taskDescription ?? "") }.forEach { $0.cancel() } }
+        active.subtract(names)
+        for name in names {
+            received[name] = nil
+            resumeData[name] = nil
+        }
+        failures[model.id] = nil
+        if !isDownloaded(model) {
+            for file in model.files { try? FileManager.default.removeItem(at: url(for: file)) }
         }
         refresh()
     }
 
-    /// Removes every model file from this device. The caller unloads the model first.
-    func delete() {
+    /// Deletes `model`'s files. The caller unloads it first.
+    func remove(_ model: CatalogModel) {
         guard !Device.isMac else { return }
-        session.getAllTasks { $0.forEach { $0.cancel() } }
-        active = []
-        received = [:]
-        resumeData = [:]
-        failure = nil
-        for file in CatalogModel.all.flatMap(\.files) { try? FileManager.default.removeItem(at: url(for: file)) }
+        cancelDownload(model)
+        for file in model.files { try? FileManager.default.removeItem(at: url(for: file)) }
         refresh()
     }
 
-    /// Once the best model is here and answering: deletes the files of the others, and of models
-    /// earlier versions ran. Never in a debug run that picks its model (`-model`, `-e2e`).
-    private func removeOthers() {
+    /// Files of models earlier versions ran. Never in a debug run that picks its model (`-model`, `-e2e`).
+    private func removeRetired() {
         #if DEBUG
         let arguments = ProcessInfo.processInfo.arguments
         if arguments.contains("-model") || arguments.contains("-e2e") { return }
         #endif
-        let names = CatalogModel.all.filter { $0 != best }.flatMap(\.files).map(\.filename) + CatalogModel.retiredFilenames
-        for name in names { done.remove(name) }
         let folder = Folders.models
+        let names = CatalogModel.retiredFilenames
         Task.detached(priority: .utility) {
             for name in names { try? FileManager.default.removeItem(at: folder.appending(path: name)) }
         }
+    }
+
+    private func model(owning filename: String) -> CatalogModel? {
+        CatalogModel.all.first { $0.files.contains { $0.filename == filename } }
     }
 
     /// The system relaunches the app to deliver finished downloads; this runs once they're handled.
@@ -263,7 +260,6 @@ extension ModelStore: URLSessionDownloadDelegate {
         MainActor.assumeIsolated {
             guard active.contains(name) else { return }
             received[name] = written
-            update()
         }
     }
 
@@ -292,9 +288,8 @@ extension ModelStore: URLSessionDownloadDelegate {
                 try? FileManager.default.removeItem(at: dest)
                 error = "The download didn't arrive intact."
             }
-            if let error, !isReady || model != best {
-                failure = error
-                update()
+            if let error, let model = model(owning: name), !isDownloaded(model) {
+                failures[model.id] = error
             }
         }
     }
@@ -306,8 +301,9 @@ extension ModelStore: URLSessionDownloadDelegate {
         MainActor.assumeIsolated {
             if let resume { resumeData[name] = resume }
             // A pause already cleared `active`; anything else stopping a file in flight is a failure.
-            if active.remove(name) != nil, !cancelled { failure = error.localizedDescription }
-            update()
+            if active.remove(name) != nil, !cancelled, let model = model(owning: name) {
+                failures[model.id] = error.localizedDescription
+            }
         }
     }
 

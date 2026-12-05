@@ -12,12 +12,11 @@ final class Conversation {
     /// When the chat last changed (a turn started or ended): the sidebar's order and dates.
     /// Set to the reference date in chats from before it existed until `repairActivity` fills it.
     var lastActive: Date = Date(timeIntervalSinceReferenceDate: 0)
-    /// This device's model or the Mac. Which on-device model is never the chat's business: it's
-    /// whatever the device it's open on runs (`CatalogModel.device`), so a chat can be continued
-    /// on any device. Each reply records the model that wrote it (`ReplyMetrics`).
+    /// Where this chat's last reply came from: this device's model or a Mac. What answers next is
+    /// the model picked in Settings › Model (`ModelSelection`), on whichever device the chat is
+    /// open. Each reply records the model that wrote it (`ReplyMetrics`).
     var mode: Mode = Mode.device
-    /// For the Mac, which of its models answers ("inkling2:mini"). Empty means the Mac's usual
-    /// one (`MacLink.modelKey`); the first reply fixes it.
+    /// For a Mac, the model its last reply came from (the bridge's id).
     var macModel: String = ""
     var thinking: Thinking = Thinking.off
     /// Whether the model may search the web while answering in this chat (the picker's switch,
@@ -98,22 +97,18 @@ final class Conversation {
 
     func index(of id: UUID) -> Int? { messages.firstIndex { $0.id == id } }
 
-    /// The model this chat uses on the Mac (its id, as the bridge lists it).
-    var resolvedMacModel: String {
-        macModel.isEmpty ? UserDefaults.standard.string(forKey: MacLink.modelKey) ?? "" : macModel
+    /// The model the Mac that answers serves (its id, as the bridge lists it).
+    @MainActor var resolvedMacModel: String {
+        let selection = ModelSelection.shared
+        return selection.macModel(of: selection.resolved)
     }
 
-    /// Where the next answer comes from. A chat set to the Mac answers on this device while no
-    /// Mac is paired (it was unpaired, or the chat came from another device): an unpaired Mac is
-    /// never what's selected. On a Mac every chat is answered by a Mac's model: it has none of
-    /// its own (`Device.isMac`).
-    @MainActor var answeringMode: Mode { Device.isMac || (mode == .mac && MacLink.isConfigured) ? .mac : .device }
+    /// Where the next answer comes from: the model picked in Settings › Model, as it resolves
+    /// (`ModelSelection.resolved`: an unpaired Mac is never what answers).
+    @MainActor var answeringMode: Mode { ModelSelection.shared.mode }
 
     /// What answers next, by name: "Gemma 4 E4B", "Inkling 2 Mini" ("Mac" until the Mac has named its model).
-    @MainActor var modelTitle: String {
-        guard answeringMode == .mac else { return ModelStore.shared.model.name }
-        return resolvedMacModel.isEmpty ? "Mac" : MacLink.displayName(resolvedMacModel)
-    }
+    @MainActor var modelTitle: String { ModelSelection.shared.title }
 }
 
 struct StoredMessage: Codable, Hashable, Identifiable {
@@ -251,17 +246,6 @@ extension StoredMessage {
         guard versions?.indices.contains(i) == true else { return }
         change(&versions![i].metrics)
     }
-}
-
-/// A model to answer with: this device's, or the Mac with one of its models.
-struct ModelChoice: Hashable, Sendable {
-    let mode: Mode
-    /// For `.mac`, which of its models; nil means the chat's (or the Mac's usual one).
-    let macModel: String?
-
-    static let device = ModelChoice(mode: .device, macModel: nil)
-
-    @MainActor var title: String { macModel.map(MacLink.displayName) ?? (mode == .mac ? "Mac" : ModelStore.shared.model.name) }
 }
 
 /// Which model wrote a reply and how, kept on the reply (and its versions). Codable and additive:

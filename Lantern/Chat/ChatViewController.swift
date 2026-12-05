@@ -122,13 +122,8 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
         wasTyping = !conversation.draft.isEmpty
         view.addSubview(composer)
 
-        // A starter fills the message box for the user to finish; it never replaces a draft.
-        let starters = host(EmptyChat(conversation: conversation) { [unowned self] text in
-            if composer.text.isEmpty { composer.text = text }
-            // Next turn: the same tap also reaches `tappedTranscript`, which would put the keyboard away.
-            DispatchQueue.main.async { self.composer.textView.becomeFirstResponder() }
-        })
-        collectionView.backgroundView = starters.view
+        let empty = host(EmptyChat())
+        collectionView.backgroundView = empty.view
 
         jumpButton.configuration?.image = UIImage(systemName: "chevron.down")
         jumpButton.configuration?.cornerStyle = .capsule
@@ -173,8 +168,8 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
         takeJump()
         observeJump()
         // Ready to type on iPad and Mac; on iPhone the keyboard would cover a chat you came to read.
-        // A new chat is the page the app opens on, with its prompt ideas: there the on-screen
-        // keyboard stays down, so only with a hardware keyboard. Not behind a sheet (Settings),
+        // A new chat is the page the app opens on: there the on-screen keyboard stays down, so
+        // only with a hardware keyboard. Not behind a sheet (Settings),
         // whose keyboard-covered content would be hidden.
         let keyboardOK = !conversation.messages.isEmpty || GCKeyboard.coalesced != nil
         if traitCollection.userInterfaceIdiom != .phone, keyboardOK,
@@ -262,7 +257,7 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
         composer.canSend = !engine.isBusy
         composer.isEditingMessage = editingID != nil
         composer.placeholderText = engine.isBusy && !runningHere ? "Another chat is answering…"
-            : MacLink.isConfigured ? "Ask \(conversation.modelTitle)" : "Message"  // who answers, once there's a choice
+            : "Ask \(conversation.modelTitle)"
         updateModeButton()
         updateAttachMenu()
 
@@ -375,7 +370,7 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
     }
 
     /// Answers the last question again with `other`, keeping both answers as a pair to compare.
-    private func compare(with other: ModelChoice, thinking: Thinking) {
+    private func compare(with other: ModelSelection.Choice, thinking: Thinking) {
         guard let old = conversation.messages.last, !old.isUser, !engine.isBusy else { return }
         isPinned = true
         engine.compare(in: conversation, with: other, thinking: thinking)
@@ -438,20 +433,22 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
         dataSource.apply(snapshot, animatingDifferences: false)
     }
 
-    private func setMode(_ mode: Mode) {
-        guard live == nil else { return }
-        conversation.mode = mode
-        ChatDefaults.remember(conversation)
-        engine.prepare(conversation)
-        refresh()
-    }
-
     private func updateModeButton() {
-        let mode = conversation.answeringMode
+        let selection = ModelSelection.shared
         let title = conversation.modelTitle
-        composer.setMode(title: title, symbol: mode.symbol)
+        let symbol = switch selection.place {
+        case .device: CatalogModel.deviceSymbol
+        case .pairedMac: "desktopcomputer"
+        case .thisMac: "laptopcomputer"
+        }
+        composer.setMode(title: title, symbol: symbol)
         composer.modeButton.accessibilityLabel = "Model"
-        var value = "\(title), on \(mode == .mac ? (Device.isMac ? engine.mac.computerName : "your Mac") : "this \(Device.name)")"
+        let place = switch selection.place {
+        case .device: "this \(Device.name)"
+        case .pairedMac: engine.mac.computerName
+        case .thisMac: "this Mac"
+        }
+        var value = "\(title), on \(place)"
         if conversation.thinking != .off { value += ", thinks first" }
         if conversation.webSearch, WebSearcher.hasKey { value += ", searches the web" }
         composer.modeButton.accessibilityValue = value
@@ -460,46 +457,6 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
     }
 
     // MARK: - Model picker
-
-    /// The two models, as the picker's rows (on a Mac, only the Mac's). `current`: which one is
-    /// checked, if any.
-    private func modelRows(current: Mode?) -> [ModelPicker.Row] {
-        if Device.isMac { return [macRow(current: current)] }
-        let store = engine.store
-        let deviceNote: String = if store.isReady {
-            "On this \(Device.name)"
-        } else if case .downloading(let p) = store.state {
-            "Downloading · \(Int(p * 100))%"
-        } else {
-            "Not downloaded yet"
-        }
-        let device = ModelPicker.Row(choice: .device, title: store.model.name, symbol: Mode.device.symbol, note: deviceNote,
-                                     enabled: true, current: current == .device)
-        return [device, macRow(current: current)]
-    }
-
-    /// The Mac's model. An unpaired Mac is never the selected model: its row leads to where it's
-    /// paired (on a Mac that serves, it's on its way).
-    private func macRow(current: Mode?) -> ModelPicker.Row {
-        let choice = ModelChoice(mode: .mac, macModel: nil)
-        guard MacLink.isConfigured else {
-            #if targetEnvironment(macCatalyst)
-            if MacRole.current == .serve {
-                return ModelPicker.Row(choice: choice, title: "Inkling", symbol: "desktopcomputer",
-                                       note: "Starting on this Mac", enabled: false, current: false)
-            }
-            #endif
-            return ModelPicker.Row(choice: choice, title: Device.isMac ? "Inkling" : "Mac", symbol: "desktopcomputer",
-                                   note: "Pair in Settings", enabled: true, current: false, opens: true)
-        }
-        let model = conversation.resolvedMacModel
-        let reachable = engine.mac.route != .unreachable
-        let place = MacLink.lanHost.hasPrefix("127.0.0.1") ? "On this Mac" : "On \(engine.mac.computerName)"
-        return ModelPicker.Row(
-            choice: choice, title: model.isEmpty ? "Mac" : MacLink.displayName(model),
-            symbol: "desktopcomputer", note: place + (reachable ? "" : " · Not reachable"),
-            enabled: true, current: current == .mac)
-    }
 
     /// The model button's picker (`ModelPicker`). On iPhone the keyboard goes down while it's up,
     /// or it would sit over the sheet, and comes back after.
@@ -529,18 +486,11 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
                 engine.prepare(conversation)  // the system turn changed: read it while the question is typed
                 refresh()
             })
-        let openSettings = { [unowned self] in close { self.onOpenSettings?() } }
         let picker = ModelPicker(
-            rows: { [unowned self] _ in modelRows(current: conversation.answeringMode) },
+            openModels: { [unowned self] in close { self.onGetModel?() } },
             thinking: thinking,
             search: search,
-            setUpSearch: openSettings,
-            select: { [unowned self] choice in
-                // An unpaired Mac can't answer: its row leads to where it's paired.
-                if choice.mode == .mac, !MacLink.isConfigured { return openSettings() }
-                setMode(choice.mode)
-                close {}
-            },
+            setUpSearch: { [unowned self] in close { self.onOpenSettings?() } },
             close: { close {} })
         let controller = PickerHost(rootView: AnyView(picker.environment(engine).environment(engine.store).environment(engine.mac)))
         controller.onClose = { [weak self] in if refocus { self?.composer.textView.becomeFirstResponder() } }
@@ -553,15 +503,14 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
     private func presentPicker(_ controller: UIViewController, from source: UIView, rect: CGRect? = nil) {
         controller.view.backgroundColor = .systemGroupedBackground
         controller.modalPresentationStyle = .popover
-        // The Mac lists one model, so less height.
-        controller.preferredContentSize = CGSize(width: 360, height: Device.isMac ? 400 : 520)
+        controller.preferredContentSize = CGSize(width: 360, height: 440)
         if let popover = controller.popoverPresentationController {
             popover.sourceView = source
             popover.sourceRect = rect ?? source.bounds
             popover.permittedArrowDirections = [.down, .up]
             let sheet = popover.adaptiveSheetPresentationController
-            // Tall enough for both models and both switches without scrolling at the default text size.
-            sheet.detents = [.custom { context in min(540, context.maximumDetentValue) }, .large()]
+            // Tall enough for the model and both switches without scrolling at the default text size.
+            sheet.detents = [.custom { context in min(460, context.maximumDetentValue) }, .large()]
             sheet.prefersGrabberVisible = true
             sheet.prefersScrollingExpandsWhenScrolledToEdge = true
         }
@@ -578,15 +527,12 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
         let picker = ComparePicker(
             answerThought: thought,
             rows: { [unowned self] thinking in
-                modelRows(current: nil).map { row in
+                compareRows().map { row in
                     var row = row
-                    let available = row.choice.mode == .mac ? MacLink.isConfigured : engine.store.isReady
-                    if available, row.title == ownTitle {
+                    if row.title == ownTitle {
                         row.enabled = thinking != thought
                         row.note = row.enabled ? "This answer's model, thinking \(thinking ? "on" : "off")"
                             : "This answer's model: switch thinking to compare"
-                    } else {
-                        row.enabled = available
                     }
                     return row
                 }
@@ -601,6 +547,23 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
         // From the answer's bubble on iPad.
         let cell = dataSource.indexPath(for: id).flatMap { collectionView.cellForItem(at: $0) }
         presentPicker(controller, from: cell ?? composer.modeButton)
+    }
+
+    /// The models that can answer now: this device's downloaded Gemmas and each Mac's running model.
+    private func compareRows() -> [ComparePicker.Row] {
+        let selection = ModelSelection.shared
+        var rows: [ComparePicker.Row] = engine.store.available.filter { $0.state == .ready }.map {
+            ComparePicker.Row(choice: .device($0.id), title: $0.name, place: .device, note: "On this \(Device.name)", enabled: true)
+        }
+        var macs: [(MacLink, ModelSelection.Choice)] = []
+        if let own = engine.thisMac { macs.append((own, .thisMac)) }
+        if engine.mac.isConfigured { macs.append((engine.mac, .pairedMac)) }
+        for (link, choice) in macs where !link.models.isEmpty && link.problem == nil && link.loadingModel == nil {
+            rows.append(ComparePicker.Row(
+                choice: choice, title: selection.title(of: choice), place: choice.place,
+                note: choice == .thisMac ? "On this Mac" : "On \(link.computerName)", enabled: true))
+        }
+        return rows
     }
 
     // MARK: - Drafts and warming up
@@ -699,7 +662,7 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
         switch kind {
         case .notDownloaded:
             if let open = onGetModel {
-                actions.append(UIAction(title: "Download \(engine.store.best.name)", image: UIImage(systemName: "arrow.down.circle")) { _ in open() })
+                actions.append(UIAction(title: "Download \(engine.store.model.name)", image: UIImage(systemName: "arrow.down.circle")) { _ in open() })
             }
         case .macUnreachable, .macNoModel, .macFailed:
             actions.append(UIAction(title: "Check the Mac", image: UIImage(systemName: "desktopcomputer")) {
@@ -724,7 +687,7 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
     /// Looks for the Mac again; if it still can't be reached, opens Settings to check its address.
     private func checkMac() {
         Task {
-            let route = await engine.mac.resolve()
+            let route = await engine.answeringLink.resolve()
             if route.host == nil {
                 announce("Still can't reach the Mac.")
                 onOpenSettings?()
@@ -887,7 +850,7 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
 extension ChatViewController: UIDocumentPickerDelegate, PHPickerViewControllerDelegate, UIDropInteractionDelegate {
     /// Choose File, Choose Photo. Photo is off until the model's image support has downloaded.
     fileprivate func updateAttachMenu() {
-        let seesImages = engine.canSeeImages(conversation.answeringMode)
+        let seesImages = engine.canSeeImages
         composer.attachButton.menu = UIMenu(children: [
             UIAction(title: "Choose File…", subtitle: "Text or PDF", image: UIImage(systemName: "doc")) { [unowned self] _ in
                 chooseFile()
@@ -979,11 +942,10 @@ extension ChatViewController: UIDocumentPickerDelegate, PHPickerViewControllerDe
     /// use of (over half its context), or is an image the mode can't see.
     private func add(_ new: [Attachment]) {
         guard !new.isEmpty else { return }
-        let mode = conversation.answeringMode
-        let seen = engine.canSeeImages(mode) ? new : new.filter { !$0.isImage }
+        let seen = engine.canSeeImages ? new : new.filter { !$0.isImage }
         if seen.count < new.count { showProblem("\(Self.noImages). Photos can be attached once it's here.") }
         guard !seen.isEmpty else { return }
-        let limit = engine.contextLimit(for: mode)
+        let limit = engine.contextLimit
         let big = seen.filter { AttachmentReader.estimatedTokens($0) > limit / 2 }
         guard let first = big.first else { return append(seen) }
         let tokens = AttachmentReader.estimatedTokens(first)
@@ -1081,25 +1043,28 @@ struct ChatScreen: View {
         h.combine(engine.running)
         h.combine(engine.live?.id)
         h.combine(engine.isBusy)
+        let selection = ModelSelection.shared
+        h.combine(selection.resolved)
+        h.combine(selection.revision)
         h.combine(engine.store.isReady)
         h.combine(engine.store.model)
         h.combine(MacLink.isConfigured)
         h.combine(engine.store.hasProjector)
-        h.combine(engine.mac.route)
+        h.combine(engine.answeringLink.route)
         return h.finalize()
     }
 }
 
 /// Above the transcript, when this chat can't answer yet: another chat is answering (with a way to
-/// stop it), or this device's model isn't downloaded (with its progress, or a way to get it).
+/// stop it), the picked Gemma isn't downloaded (one tap downloads it, with its progress), a Mac is
+/// loading its model, or what's wrong with the Mac (leading to Settings › Model).
 private struct ChatBanner: View {
     let conversation: Conversation
     @Environment(Engine.self) private var engine
     @Environment(ModelStore.self) private var store
     @Environment(\.modelContext) private var context
     @Environment(\.showModel) private var showModel
-    @Environment(\.showMacSettings) private var showMacSettings
-    @Environment(\.showSettings) private var showSettings
+    @State private var selection = ModelSelection.shared
 
     var body: some View {
         if let busy {
@@ -1109,77 +1074,75 @@ private struct ChatBanner: View {
                 Spacer(minLength: 8)
                 Button("Stop") { engine.stop() }.buttonStyle(.bordered).controlSize(.small)
             }
-        } else if let mac = macProblem {
-            Button { mac.action?() } label: {
+        } else if let link = selection.link {
+            if let loading = link.loadingModel {
                 row {
-                    if mac.action == nil {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Image(systemName: "desktopcomputer").foregroundStyle(.tint)
-                    }
-                    Text(mac.text)
+                    ProgressView().controlSize(.small)
+                    Text("Loading \(loading)\(selection.place == .thisMac ? "" : " on \(link.computerName)")…")
                     Spacer(minLength: 8)
-                    if mac.action != nil {
+                }
+            } else if let problem = link.problem {
+                Button { showModel() } label: {
+                    row {
+                        if problem == .starting || {
+                            switch problem { case .installingSplash, .downloading: true; default: false }
+                        }() {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: problem == .unreachable ? "wifi.exclamationmark" : "desktopcomputer").foregroundStyle(.tint)
+                        }
+                        Text(text(problem, link: link)).lineLimit(2)
+                        Spacer(minLength: 8)
                         Image(systemName: "chevron.forward").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
                     }
+                    .foregroundStyle(.primary)
                 }
-                .foregroundStyle(.primary)
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
-            .disabled(mac.action == nil)
-        } else if conversation.answeringMode.isOnDevice, !store.isReady {
-            Button { showModel() } label: {
+        } else if !store.isReady {
+            let model = store.model
+            Button {
+                if case .downloading = store.state { showModel() } else { store.download(model) }
+            } label: {
                 row {
-                    if case .downloading(let p) = store.state {
+                    switch store.state {
+                    case .downloading(let p):
                         ProgressView(value: p).progressViewStyle(.circular).controlSize(.small)
-                        Text("Downloading \(store.best.name) · \(Int(p * 100))%").monospacedDigit()
-                    } else {
+                        Text("Downloading \(model.name) · \(Int(p * 100))%").monospacedDigit()
+                    case .failed(let why):
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                        Text("\(why) Tap to try again.").lineLimit(2)
+                    case .paused(let p):
                         Image(systemName: "arrow.down.circle.fill").foregroundStyle(.tint)
-                        Text("Download \(store.best.name) to chat on this \(Device.name)")
+                        Text("\(model.name) paused at \(Int(p * 100))% · Tap to resume").monospacedDigit()
+                    default:
+                        Image(systemName: "arrow.down.circle.fill").foregroundStyle(.tint)
+                        Text("Download \(model.name) to chat on this \(Device.name)")
                     }
                     Spacer(minLength: 8)
-                    Image(systemName: "chevron.forward").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+                    if case .downloading = store.state {
+                        Image(systemName: "chevron.forward").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+                    } else {
+                        Text(ByteCountFormatter.string(fromByteCount: model.bytes, countStyle: .file))
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 .foregroundStyle(.primary)
             }
             .buttonStyle(.plain)
+            .accessibilityHint("Downloads the model")
         }
     }
 
-    /// Why the Mac can't answer yet, and the way on: Splash starting or failed there (the bridge's
-    /// 503), and on a Mac, no Mac to reach yet (pairing, or Login Items for a Mac that serves).
-    private var macProblem: (text: String, action: (() -> Void)?)? {
-        if conversation.answeringMode == .mac, MacLink.isConfigured, let why = engine.mac.notServing {
-            #if targetEnvironment(macCatalyst)
-            let here = MacRole.current == .serve
-            #else
-            let here = false
-            #endif
-            if MacError.isStarting(why) { return (here ? "Starting Inkling on this Mac…" : "The Mac is starting Inkling…", nil) }
-            return ("Inkling isn't running\(here ? "" : " on the Mac"): \(why)",
-                    here ? { showSettings() } : { Task { await engine.mac.resolve() } })
+    private func text(_ problem: MacProblem, link: MacLink) -> String {
+        switch problem {
+        case .notPaired: "Pair your Mac to chat with its model"
+        case .unreachable: "Can't reach \(link.computerName)"
+        case .noModel: "\(link.slot == .own ? "This Mac" : link.computerName) isn't running a model. Pick one"
+        case .notDownloaded(_, let name): "Download \(name)\(link.slot == .own ? "" : " on \(link.computerName)") to chat with it"
+        case .starting: link.slot == .own ? "Starting Lantern's helper on this Mac…" : "Starting…"
+        default: problem.title
         }
-        #if targetEnvironment(macCatalyst)
-        _ = engine.mac.route  // observed: it changes once this Mac's own bridge is connected
-        guard !MacLink.isConfigured else { return nil }
-        switch MacRole.current {
-        case .client:
-            return ("Pair with a Mac to chat with Inkling", { showMacSettings() })
-        case .serve:
-            switch MacServer.shared.state {
-            case .needsApproval:
-                return ("Turn Lantern on in Login Items to serve Inkling", { MacServer.shared.openLoginItems() })
-            case .failed(let message):
-                return (message, { showSettings() })
-            default:
-                return ("Starting Inkling on this Mac…", nil)
-            }
-        case nil:
-            return nil
-        }
-        #else
-        return nil
-        #endif
     }
 
     private func row(@ViewBuilder _ content: () -> some View) -> some View {

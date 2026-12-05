@@ -3,15 +3,18 @@ import Foundation
 import Observation
 import ServiceManagement
 
-/// Everything a Mac that serves does (`MacRole.serve`), and nothing a Mac that doesn't ever
-/// touches: the bridge and its LaunchAgent, pairing devices, and this Mac's own chats.
+/// This Mac's bridge: its LaunchAgent, its Splash and models, pairing devices, its tailnet node,
+/// and this Mac's own pairing with it (`MacPairing.Slot.own`).
 ///
 /// The bridge (`lantern-bridge`, in the app's Contents/MacOS) isn't a child of the app: launchd
 /// runs it from the agent in Contents/Library/LaunchAgents, registered here with `SMAppService`,
-/// so it serves at login and while Lantern is closed. It runs Splash (Inkling), keeps it running
-/// and stops it with itself (Bridge/README.md). Lantern talks to it over its admin socket.
-/// The app's own chats reach it like any device: paired (over the socket, no code to scan), on
-/// 127.0.0.1, its certificate pinned, so `MacLink` works unchanged.
+/// so it serves at login and while Lantern is closed. It runs Splash (one model at a time, from
+/// its catalog), keeps it running and stops it with itself (Bridge/README.md). Lantern talks to it
+/// over its admin socket, and this Mac's chats reach it like any device's: paired, on 127.0.0.1,
+/// its certificate pinned (`MacLink(slot: .own)`).
+///
+/// A Mac that can serve (Apple silicon M3+, macOS 26.4+) registers the agent at launch, always.
+/// Another Mac only once it has signed in to Tailscale: its bridge is then just its tailnet node.
 @Observable
 final class MacServer {
     static let shared = MacServer()
@@ -33,23 +36,20 @@ final class MacServer {
         var fingerprint: String
         var splash: Splash?
         var devices: [PairedDevice]
-        var tailscale: Tailscale?
+        var catalog: BridgeAPI.Catalog?
+        var tailnet: TailnetStatus?
+        /// The tailnet CONNECT proxy, while the node is connected.
+        var proxy: Proxy?
         var pairingCodeExpires: Date?
     }
 
-    /// Splash, as the bridge runs it.
+    /// Splash, as the bridge runs it (the catalog has its state too).
     struct Splash: Decodable, Equatable {
-        /// "starting", "ready" or "failed".
         var state: String
-        /// Why it failed, or what it's doing.
         var message: String?
         var version: String?
         var model: String?
-        var restarts: Int?
         var drafter: Drafter?
-
-        var isReady: Bool { state == "ready" }
-        var isFailed: Bool { state == "failed" }
     }
 
     /// The drafter's work on the last reply.
@@ -59,13 +59,20 @@ final class MacServer {
         var tokensPerSecond: Double?
     }
 
-    /// The Tailscale OAuth client that makes join keys for paired devices (never its secret).
-    struct Tailscale: Decodable, Equatable {
-        var configured: Bool
-        var clientId: String?
-        var tag: String?
-        var lastError: String?
+    /// The bridge's tailnet node.
+    struct TailnetStatus: Decodable, Equatable {
+        /// signed_out, starting, needs_login, connected or failed.
+        var state: String
+        var authUrl: String?
+        var message: String?
         var host: String?
+        var account: String?
+        var address: String?
+    }
+
+    struct Proxy: Decodable, Equatable {
+        var port: Int
+        var token: String
     }
 
     struct Code: Decodable, Equatable {
@@ -88,13 +95,16 @@ final class MacServer {
 
     private(set) var state = State.off
     private(set) var status: Status?
-    /// The iPhones and iPads paired with this Mac (not Lantern itself).
+    /// The iPhones, iPads and Macs paired with this Mac (not Lantern itself).
     var devices: [PairedDevice] { status?.devices.filter { $0.name != Self.ownDeviceName } ?? [] }
 
     /// The name the bridge lists this app under.
     private static let ownDeviceName = "Lantern on This Mac"
     @ObservationIgnored private var poller: Task<Void, Never>?
     @ObservationIgnored private var connecting = false
+    @ObservationIgnored private weak var link: MacLink?
+    /// The paired Mac: checked again once the tailnet's proxy can reach it.
+    @ObservationIgnored private weak var paired: MacLink?
 
     private static var agent: SMAppService {
         SMAppService.agent(plistName: "\(Bundle.main.bundleIdentifier ?? "com.merimerimeri.Lantern").bridge.plist")
@@ -103,33 +113,109 @@ final class MacServer {
     /// The bridge's folder: its certificate, paired devices and admin socket.
     nonisolated static var folder: URL { Folders.support.appending(path: "Bridge", directoryHint: .isDirectory) }
 
-    // MARK: - Serving
+    // MARK: - Which Macs can serve
+
+    /// The M in "Apple M3 Max"; nil on an Intel Mac.
+    static let chipGeneration: Int? = {
+        var size = 0
+        sysctlbyname("machdep.cpu.brand_string", nil, &size, nil, 0)
+        var bytes = [CChar](repeating: 0, count: max(size, 1))
+        sysctlbyname("machdep.cpu.brand_string", &bytes, &size, nil, 0)
+        let brand = String(decoding: bytes.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        return brand.firstMatch(of: /Apple M(\d+)/).flatMap { Int($0.output.1) }
+    }()
+
+    /// Splash needs Apple silicon from the M3 on and macOS 26.4.
+    static let canServe: Bool = {
+        guard let chip = chipGeneration, chip >= 3 else { return false }
+        if #available(macCatalyst 26.4, *) { return true }
+        return false
+    }()
+
+    /// Why this Mac can't run models.
+    static var whyNot: String? {
+        if canServe { return nil }
+        guard let chip = chipGeneration, chip >= 3 else { return "Running models needs a Mac with an M3 chip or later." }
+        return "Running models needs macOS 26.4 or later."
+    }
+
+    // MARK: - Launch
+
+    /// 2.0 paired this Mac's chats with its own bridge in the paired slot (127.0.0.1): that's the
+    /// own slot now, so the paired slot is free for another Mac. Before the links read their slots.
+    static func moveOwnPairing() {
+        let defaults = UserDefaults.standard
+        // 2.0 asked a Mac to serve or be a client. One that chose client never ran the bridge:
+        // now that every capable Mac runs it, it starts serving nothing until a model is picked.
+        if defaults.string(forKey: "mac.role") == "client" { startWithNoModel() }
+        defaults.removeObject(forKey: "mac.role")
+        guard let lan = defaults.string(forKey: MacLink.lanKey), lan.hasPrefix("127.0.0.1") else { return }
+        MacPairing.movePairedToOwn()
+        let own = MacLink.Keys.of(.own)
+        defaults.set(lan, forKey: own.lan)
+        if let model = defaults.string(forKey: MacLink.modelKey) { defaults.set(model, forKey: own.model) }
+        for key in [MacLink.lanKey, MacLink.tailnetKey, MacLink.modelKey, MacLink.computerNameKey, "mac.knownModels"] {
+            defaults.set("", forKey: key)  // empty, not removed: no default Mac either
+        }
+        defaults.removeObject(forKey: "mac.knownModels")
+    }
+
+    /// Writes `"model": ""` to the bridge's settings.json (read as it starts), so the bridge
+    /// registered next starts no model. Its other settings are kept.
+    private static func startWithNoModel() {
+        prepareDevFolder()
+        let url = folder.appending(path: "settings.json")
+        var settings = (try? Data(contentsOf: url)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+        settings["model"] = ""
+        guard let data = try? JSONSerialization.data(withJSONObject: settings, options: [.prettyPrinted, .sortedKeys]) else { return }
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try? data.write(to: url, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    /// At launch: a Mac that can serve starts its bridge (likely running already, since login), as
+    /// does one signed in to Tailscale; any other makes sure no agent of Lantern's is left registered.
+    func resume(_ engine: Engine) {
+        guard let own = engine.thisMac else { return }
+        link = own
+        paired = engine.mac
+        if Self.canServe || Tailnet.wantsSignIn {
+            start(own)
+        } else {
+            unregisterIfNeeded()
+        }
+        Self.tidyOldApp()
+    }
+
+    /// Set by Lantern for Mac before 2.0 (the same app, in the same place) when it made itself
+    /// open at login, to keep its bridge running.
+    private static let oldLoginKey = "setUpOpenAtLogin"
+
+    /// What Lantern for Mac before 2.0 left behind. It opened at login to run its bridge as a child
+    /// process; 2.0's bridge has a LaunchAgent, so the app no longer opens at login. (Its bridge,
+    /// still running, gives up the port to the new one: Bridge/port.go. Its certificate and paired
+    /// devices are in the same folder, so paired iPhones and iPads carry on.)
+    private static func tidyOldApp() {
+        guard UserDefaults.standard.object(forKey: oldLoginKey) != nil else { return }
+        UserDefaults.standard.removeObject(forKey: oldLoginKey)
+        if SMAppService.mainApp.status == .enabled { try? SMAppService.mainApp.unregister() }
+    }
 
     /// Registers the agent if it isn't, then follows the bridge and keeps this Mac's chats
     /// connected to it. Safe to call again.
     func start(_ link: MacLink) {
+        self.link = link
         guard poller == nil else { return }
         state = .starting
-        prepareDevFolder()
+        Self.prepareDevFolder()
         register()
         poller = Task {
             while !Task.isCancelled {
                 await refresh()
                 await connect(link)
-                try? await Task.sleep(for: .seconds(4))
+                try? await Task.sleep(for: .seconds(status == nil ? 2 : 4))
             }
         }
-    }
-
-    /// Stops serving: the agent is unregistered (which stops the bridge), and this Mac's chats
-    /// forget it. Paired devices stay paired, for when it serves again.
-    func stop(_ link: MacLink) async {
-        poller?.cancel()
-        poller = nil
-        try? await Self.agent.unregister()
-        status = nil
-        state = .off
-        link.removeComputer()
     }
 
     /// A Mac that doesn't serve leaves nothing registered (it may have served before).
@@ -146,18 +232,26 @@ final class MacServer {
             try agent.register()
         } catch {
             state = agent.status == .requiresApproval ? .needsApproval
-                : .failed("Lantern couldn't start serving: \(error.localizedDescription)")
+                : .failed("Lantern couldn't start its helper: \(error.localizedDescription)")
         }
     }
 
     /// Opens Login Items, where the agent is allowed again.
     func openLoginItems() { SMAppService.openSystemSettingsLoginItems() }
 
-    private func refresh() async {
+    func refresh() async {
         do {
             let fresh = try await AdminSocket.decode(Status.self, "GET", "/status")
             if fresh != status { status = fresh }
             if state != .running { state = .running }
+            let hadProxy = Tailnet.shared.session != nil
+            Tailnet.shared.update(fromBridge: fresh.tailnet, proxy: fresh.proxy)
+            if !hadProxy, Tailnet.shared.session != nil, let paired, paired.isConfigured {
+                Task { await paired.resolve() }  // it may have been checked without the tailnet
+            }
+            if let catalog = fresh.catalog, let link, link.isConfigured, link.catalog != catalog, link.route.host != nil {
+                link.apply(MacLink.served(catalog))
+            }
         } catch {
             status = nil
             let agent = Self.agent.status
@@ -165,7 +259,7 @@ final class MacServer {
                 state = .needsApproval
             } else if agent == .enabled {
                 if state == .running { state = .starting }  // launchd starts it again
-            } else {
+            } else if Self.canServe || Tailnet.wantsSignIn {
                 register()
             }
         }
@@ -173,24 +267,24 @@ final class MacServer {
 
     /// A Debug build's bridge keeps to its own port and name, beside the installed Lantern's. (Its
     /// agent also uses the Splash already running on :8000 rather than starting one: mac-bundle.sh.)
-    private func prepareDevFolder() {
+    private static func prepareDevFolder() {
         guard Folders.isDevBuild else { return }
-        let settings = Self.folder.appending(path: "settings.json")
+        let settings = folder.appending(path: "settings.json")
         guard !FileManager.default.fileExists(atPath: settings.path) else { return }
-        try? FileManager.default.createDirectory(at: Self.folder, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try? Data(#"{"name": "Lantern Dev", "port": 11444, "splashPort": 11481}"#.utf8).write(to: settings)
     }
 
     // MARK: - This Mac's own chats
 
     /// Pairs Lantern with its own bridge if it isn't (first run, a new certificate, or the
-    /// pairing removed), and points `MacLink` at it.
+    /// pairing removed), in the own slot, and points that link at it.
     private func connect(_ link: MacLink) async {
         guard let status, !connecting else { return }
         connecting = true
         defer { connecting = false }
         let host = "127.0.0.1:\(status.port)"
-        let samePin = MacPairing.current?.pin.hex == status.fingerprint.lowercased()
+        let samePin = MacPairing.current(.own)?.pin.hex == status.fingerprint.lowercased()
         let listed = status.devices.contains { $0.name == Self.ownDeviceName }
         if !(samePin && listed) {
             guard let pairing = try? await newPairing(),
@@ -198,15 +292,13 @@ final class MacServer {
             // Only the loopback address: the bridge is on this Mac.
             parts.queryItems = (parts.queryItems ?? []).filter { $0.name != "addr" } + [URLQueryItem(name: "addr", value: host)]
             guard let url = parts.url, let offer = PairOffer(url: url),
-                  (try? await MacPairing.pair(offer, device: Self.ownDeviceName)) != nil else { return }
+                  (try? await MacPairing.pair(offer, device: Self.ownDeviceName, slot: .own)) != nil else { return }
             // Earlier pairings of this app are of no use any more.
             for old in status.devices where old.name == Self.ownDeviceName { await remove(old) }
-        } else if MacLink.lanHost == host, MacLink.tailnetHost.isEmpty, link.route.host != nil {
+        } else if link.lanHost == host, link.route.host != nil {
             return  // connected already
         }
-        if MacLink.lanHost != host || !MacLink.tailnetHost.isEmpty {
-            link.configure(name: "This Mac", lan: host, tailnet: "")
-        }
+        if link.lanHost != host { link.configure(name: "This Mac", lan: host, tailnet: "") }
         await link.resolve()
     }
 
@@ -227,7 +319,12 @@ final class MacServer {
         await refresh()
     }
 
-    // MARK: - Splash and Tailscale
+    // MARK: - Splash, models and Tailscale
+
+    /// Installs Splash with Homebrew, or updates it. Progress comes as the catalog's Splash state.
+    func installSplash() async throws {
+        try await post("/splash/install")
+    }
 
     /// Tries starting Splash again now, rather than after the bridge's backoff.
     func restartSplash() async {
@@ -235,19 +332,41 @@ final class MacServer {
         await refresh()
     }
 
-    /// Keeps a Tailscale OAuth client, once the bridge has checked it with Tailscale. Throws
-    /// Tailscale's reason when it doesn't work.
-    func setTailscale(clientID: String, secret: String) async throws {
-        let body = try JSONEncoder().encode(["client_id": clientID, "client_secret": secret])
-        let (code, data) = try await AdminSocket.request("PUT", "/tailscale", body: body)
-        guard code < 300 else {
-            throw AdminSocket.Failure(status: code, message: (try? JSONDecoder().decode(BridgeAPI.ErrorBody.self, from: data))?.message)
-        }
-        await refresh()
+    /// Stops serving: no model is picked (Splash stops; the bridge stays, for pairing and the tailnet).
+    func stopServing() async throws {
+        try await post("/models/select", body: try JSONEncoder().encode(["id": ""]))
     }
 
-    func forgetTailscale() async {
-        _ = try? await AdminSocket.request("DELETE", "/tailscale")
+    /// Starts the bridge's tailnet sign-in (starting the bridge first on a Mac that doesn't serve).
+    /// The page to approve it on arrives as `Tailnet.State.needsLogin`.
+    func tailnetLogin() async throws {
+        if poller == nil, let link { start(link) }
+        for _ in 0..<20 where status == nil {
+            try await Task.sleep(for: .milliseconds(500))
+            await refresh()
+        }
+        try await post("/tailnet/login")
+    }
+
+    /// Signs the bridge's node out. On a Mac that can't serve the bridge ran only for it: it stops
+    /// (the poller first, so it doesn't register the agent again).
+    func tailnetLogout() async {
+        _ = try? await AdminSocket.request("POST", "/tailnet/logout")
+        guard !Self.canServe else { return await refresh() }
+        poller?.cancel()
+        poller = nil
+        status = nil
+        state = .off
+        unregisterIfNeeded()
+    }
+
+    private func post(_ path: String, body: Data = Data()) async throws {
+        let (code, data) = try await AdminSocket.request("POST", path, body: body)
+        guard code < 300 else {
+            let error = try? JSONDecoder().decode(BridgeAPI.ErrorBody.self, from: data)
+            if error?.code == "no_homebrew" { throw AdminSocket.Failure(status: code, message: "Homebrew isn't installed.") }
+            throw AdminSocket.Failure(status: code, message: error?.message)
+        }
         await refresh()
     }
 }
@@ -264,8 +383,7 @@ nonisolated enum AdminSocket {
     static func decode<T: Decodable>(_ type: T.Type, _ method: String, _ path: String) async throws -> T {
         let (code, data) = try await request(method, path)
         guard code < 300 else { throw Failure(status: code) }
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let decoder = BridgeAPI.decoder
         decoder.dateDecodingStrategy = .custom { decoder in
             let text = try decoder.singleValueContainer().decode(String.self)
             let formatter = ISO8601DateFormatter()
@@ -295,7 +413,7 @@ nonisolated enum AdminSocket {
                 $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
             }
             guard connected == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .ECONNREFUSED) }
-            var timeout = timeval(tv_sec: 10, tv_usec: 0)
+            var timeout = timeval(tv_sec: 20, tv_usec: 0)  // /tailnet/login waits up to 15 s
             setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
             var message = Data("\(method) \(path) HTTP/1.0\r\nHost: bridge\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\n\r\n".utf8)
             message.append(body)

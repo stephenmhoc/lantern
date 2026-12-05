@@ -1,52 +1,48 @@
 import SwiftUI
 
 /// The composer's model button opens this: a sheet on iPhone (half height, pulls up to full), a
-/// popover on iPad. The two models (this device's and the Mac's), then how the chat answers:
-/// Think First and Search the Web, a switch each. Picking a model closes it.
-///
-/// The answer menu's Compare With uses it too (`ComparePicker`), with the thinking switch for the
-/// second answer and no search switch.
+/// popover on iPad and the Mac. The model that answers (picked in Settings › Model, for every
+/// chat: its row leads there), then how this chat answers: Think First and Search the Web.
 struct ModelPicker: View {
-    struct Row: Identifiable {
-        let choice: ModelChoice
-        var title: String
-        var symbol: String
-        /// Where it runs, or why it can't be picked.
-        var note: String
-        var enabled: Bool
-        var current: Bool
-        /// Leads somewhere (Settings) rather than being picked.
-        var opens = false
-        var id: ModelChoice { choice }
-    }
-
-    var title = "Model"
-    /// Compare With closes with Cancel: picking a model is what starts it.
-    var cancels = false
-    /// Read while drawing, so the rows follow the engine and the chat (the download's progress,
-    /// the Mac answering) and the switch while the picker is open.
-    let rows: (_ thinking: Bool) -> [Row]
+    /// Opens Settings › Model.
+    let openModels: () -> Void
     let thinking: Binding<Bool>
-    var thinkingFooter = "The model reasons before it answers: slower, but better at hard questions."
-    /// Nil where searching isn't offered (Compare With).
     var search: Binding<Bool>?
     /// Opens Settings, where the Tavily key goes.
     var setUpSearch: (() -> Void)?
-    let select: (ModelChoice) -> Void
     let close: () -> Void
+    @Environment(Engine.self) private var engine
     @Environment(ModelStore.self) private var store
-    @Environment(MacLink.self) private var mac
+    @State private var selection = ModelSelection.shared
 
     var body: some View {
         NavigationStack {
             List {
                 Section {
-                    ForEach(rows(thinking.wrappedValue)) { row($0) }
+                    Button(action: openModels) {
+                        HStack(spacing: 12) {
+                            ModelSymbol(place: selection.place)
+                            VStack(alignment: .leading, spacing: 2) {
+                                // Explicit colours: in a list button, `.primary` and `.secondary` take the amber tint.
+                                Text(selection.title).foregroundStyle(Color(.label))
+                                Text(note).font(.footnote).foregroundStyle(Color(.secondaryLabel))
+                            }
+                            Spacer(minLength: 8)
+                            Image(systemName: "chevron.forward")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(Color(.tertiaryLabel))
+                                .accessibilityHidden(true)
+                        }
+                        .contentShape(.rect)
+                    }
+                    .accessibilityHint("Opens Settings to pick the model")
+                } footer: {
+                    Text("Answers every chat. Pick another in Settings.")
                 }
                 Section {
                     Toggle(isOn: thinking) { Label("Think First", systemImage: "lightbulb") }
                 } footer: {
-                    Text(thinkingFooter)
+                    Text("The model reasons before it answers: slower, but better at hard questions.")
                 }
                 if let search {
                     Section {
@@ -77,62 +73,64 @@ struct ModelPicker: View {
             .toggleStyle(.switch)  // the Mac's checkbox reads as a form, not a setting of the chat
             .scrollContentBackground(.hidden)
             .background(Color(.systemGroupedBackground))
-            .navigationTitle(title)
+            .navigationTitle("Model")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                if cancels {
-                    ToolbarItem(placement: .cancellationAction) { Button("Cancel", action: close) }
-                } else {
-                    ToolbarItem(placement: .confirmationAction) { Button("Done", action: close) }
-                }
+                ToolbarItem(placement: .confirmationAction) { Button("Done", action: close) }
             }
         }
     }
 
-    private func row(_ row: Row) -> some View {
-        Button { select(row.choice) } label: {
-            HStack(spacing: 12) {
-                // Explicit colours: in a list button, `.primary` and `.secondary` take the amber tint.
-                Image(systemName: row.symbol)
-                    .foregroundStyle(Color(.secondaryLabel))
-                    .font(.title3)
-                    .frame(width: 30)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(row.title).foregroundStyle(Color(.label))
-                    Text(row.note).font(.footnote).foregroundStyle(Color(.secondaryLabel))
-                }
-                Spacer(minLength: 8)
-                if row.current {
-                    Image(systemName: "checkmark")
-                        .fontWeight(.semibold)
-                        .foregroundStyle(.tint)
-                } else if row.opens {
-                    Image(systemName: "chevron.forward")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(Color(.tertiaryLabel))
-                        .accessibilityHidden(true)
-                }
-            }
-            .contentShape(.rect)
+    /// Where it runs, or why it can't answer yet.
+    private var note: String {
+        if let link = selection.link {
+            if let loading = link.loadingModel { return "Loading \(loading)…" }
+            if let problem = link.problem { return problem.title }
+            return selection.place == .thisMac ? "On this Mac" : "On \(link.computerName)"
         }
-        .disabled(!row.enabled)
-        .opacity(row.enabled ? 1 : 0.45)
-        .accessibilityAddTraits(row.current ? .isSelected : [])
+        switch store.state {
+        case .ready: return "On this \(Device.name)"
+        case .downloading(let p): return "Downloading · \(Int(p * 100))%"
+        default: return "Not downloaded yet"
+        }
     }
 }
 
-/// Compare With: which model writes the second answer, and whether it thinks. The switch starts
-/// as the first answer was made; the first answer's own model can be picked once it's flipped.
+/// A model's place as a symbol: this device, a Mac.
+struct ModelSymbol: View {
+    let place: ModelPlace
+
+    var body: some View {
+        Image(systemName: place == .device ? CatalogModel.deviceSymbol : place == .thisMac ? "laptopcomputer" : "desktopcomputer")
+            .foregroundStyle(Color(.secondaryLabel))
+            .font(.title3)
+            .frame(width: 30)
+            .accessibilityHidden(true)
+    }
+}
+
+/// Compare With: which model writes the second answer, and whether it thinks. Any model that can
+/// answer now: a downloaded Gemma, a Mac's running model. The switch starts as the first answer
+/// was made; the first answer's own model can be picked once it's flipped.
 struct ComparePicker: View {
+    struct Row: Identifiable {
+        let choice: ModelSelection.Choice
+        var title: String
+        var place: ModelPlace
+        var note: String
+        var enabled: Bool
+        var id: String { choice.raw }
+    }
+
     /// Whether the answer being compared was written with thinking.
     let answerThought: Bool
-    let rows: (_ thinking: Bool) -> [ModelPicker.Row]
-    let select: (ModelChoice, _ thinking: Bool) -> Void
+    let rows: (_ thinking: Bool) -> [Row]
+    let select: (ModelSelection.Choice, _ thinking: Bool) -> Void
     let close: () -> Void
     @State private var thinking: Bool
 
-    init(answerThought: Bool, rows: @escaping (_ thinking: Bool) -> [ModelPicker.Row],
-         select: @escaping (ModelChoice, _ thinking: Bool) -> Void, close: @escaping () -> Void) {
+    init(answerThought: Bool, rows: @escaping (_ thinking: Bool) -> [Row],
+         select: @escaping (ModelSelection.Choice, _ thinking: Bool) -> Void, close: @escaping () -> Void) {
         self.answerThought = answerThought
         self.rows = rows
         self.select = select
@@ -141,16 +139,48 @@ struct ComparePicker: View {
     }
 
     var body: some View {
-        ModelPicker(
-            title: "Compare With",
-            cancels: true,
-            rows: rows,
-            thinking: $thinking,
-            thinkingFooter: """
-                For the second answer. This one was written with thinking \(answerThought ? "on" : "off"): \
-                switch it to compare the same model \(answerThought ? "without" : "with") it.
-                """,
-            select: { select($0, thinking) },
-            close: close)
+        NavigationStack {
+            List {
+                Section {
+                    let shown = rows(thinking)
+                    ForEach(shown) { row($0) }
+                    if shown.isEmpty {
+                        Text("No other model can answer right now.").foregroundStyle(.secondary)
+                    }
+                }
+                Section {
+                    Toggle(isOn: $thinking) { Label("Think First", systemImage: "lightbulb") }
+                } footer: {
+                    Text("""
+                        For the second answer. This one was written with thinking \(answerThought ? "on" : "off"): \
+                        switch it to compare the same model \(answerThought ? "without" : "with") it.
+                        """)
+                }
+            }
+            .toggleStyle(.switch)
+            .scrollContentBackground(.hidden)
+            .background(Color(.systemGroupedBackground))
+            .navigationTitle("Compare With")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel", action: close) }
+            }
+        }
+    }
+
+    private func row(_ row: Row) -> some View {
+        Button { select(row.choice, thinking) } label: {
+            HStack(spacing: 12) {
+                ModelSymbol(place: row.place)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(row.title).foregroundStyle(Color(.label))
+                    Text(row.note).font(.footnote).foregroundStyle(Color(.secondaryLabel))
+                }
+                Spacer(minLength: 8)
+            }
+            .contentShape(.rect)
+        }
+        .disabled(!row.enabled)
+        .opacity(row.enabled ? 1 : 0.45)
     }
 }

@@ -33,21 +33,18 @@ struct ChatSection: Identifiable {
 
 /// What a new chat starts with: the model, thinking and web search last chosen in a chat.
 enum ChatDefaults {
+    /// `modeKey`: before 2.1, where the last chat answered; read once to seed `ModelSelection`.
     nonisolated static let modeKey = "chat.lastMode", thinkingKey = "chat.lastThinking", searchKey = "chat.lastSearch"
     /// Settings' old "Search the Web" switch (see `Conversation.repairModes`).
     nonisolated static let oldSearchKey = "webSearch"
 
-    /// The Mac only if it was used last and is still paired (always, on a Mac).
-    static var mode: Mode {
-        if Device.isMac { return .mac }
-        return UserDefaults.standard.string(forKey: modeKey) == Mode.mac.rawValue && MacLink.isConfigured ? .mac : .device
-    }
+    /// What answers new chats is the model picked in Settings › Model.
+    static var mode: Mode { ModelSelection.shared.mode }
     nonisolated static var thinking: Thinking { UserDefaults.standard.bool(forKey: thinkingKey) ? .high : .off }
     nonisolated static var webSearch: Bool { UserDefaults.standard.bool(forKey: searchKey) }
 
     static func remember(_ c: Conversation) {
         let d = UserDefaults.standard
-        d.set(c.mode.current.rawValue, forKey: modeKey)
         d.set(c.thinking != .off, forKey: thinkingKey)
         d.set(c.webSearch, forKey: searchKey)
     }

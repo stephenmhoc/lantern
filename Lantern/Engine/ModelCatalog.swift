@@ -1,8 +1,9 @@
 import Foundation
 import LlamaKit
 
-/// Where a chat's answers come from: this device's model, or the Mac. Only `mac` is special;
-/// every other value means "this device" (`isOnDevice`), whichever model that is here.
+/// Where a chat's last reply came from: this device's model, or a Mac. Only `mac` is special;
+/// every other value means "this device" (`isOnDevice`). What answers next is the model picked in
+/// Settings › Model (`ModelSelection`), not this.
 ///
 /// The raw values are stored in chats and replies, so all five still decode: `fast`, `smart`,
 /// `qwen` and `apple` were separate on-device models before each device had exactly one.
@@ -26,9 +27,8 @@ nonisolated struct ModelFile: Hashable, Sendable {
     let bytes: Int64
 }
 
-/// An on-device model Lantern knows how to run, with the settings it needs. A device only ever
-/// downloads one: `CatalogModel.device`, the best its memory can run. An older one already on
-/// it answers until that's here (`ModelStore.model`).
+/// An on-device model Lantern knows how to run, with the settings it needs. A device offers the
+/// ones its memory runs (`offered`); the one picked in Settings › Model answers.
 nonisolated struct CatalogModel: Identifiable, Hashable, Sendable {
     /// Also names the model's saved states (Caches/kv/<chat>/<id>), so it never changes.
     let id: String
@@ -84,26 +84,35 @@ nonisolated struct CatalogModel: Identifiable, Hashable, Sendable {
     /// Best first.
     static let all = [gemmaE4B, gemmaE2B]
 
-    /// This device's model: the best its memory can run. Devices report a little less than their
-    /// marketed RAM, so there's 10% slack. Never a choice the user makes.
-    static let device: CatalogModel = {
+    /// The Gemmas this device's memory runs, best first: E4B on 8 GB devices, E2B on any. Devices
+    /// report a little less than their marketed RAM, so there's 10% slack. Several may be
+    /// downloaded; the one picked in Settings › Model answers (`ModelSelection`).
+    static let offered: [CatalogModel] = {
+        let gb = Double(MemoryStats.deviceBytes) / 1_073_741_824
+        return all.filter { $0 == gemmaE2B || gb >= Double($0.minDeviceGB) * 0.9 }
+    }()
+
+    /// The one to start with: the best this device runs. The welcome downloads it.
+    static var recommended: CatalogModel { offered.first ?? gemmaE2B }
+
+    /// `-model e2b|e4b` (Debug): that Gemma answers for the run, not stored. The simulator reports
+    /// the Mac's memory and runs on the CPU.
+    static var launchModel: CatalogModel? {
         #if DEBUG
-        // `-model e2b|e4b`: the simulator reports the Mac's memory and runs on the CPU.
         let args = ProcessInfo.processInfo.arguments
-        if let i = args.firstIndex(of: "-model"), args.indices.contains(i + 1),
-           let asked = all.first(where: { $0.name.lowercased().hasSuffix(args[i + 1].lowercased()) }) {
-            return asked
+        if let i = args.firstIndex(of: "-model"), args.indices.contains(i + 1) {
+            return all.first { $0.name.lowercased().hasSuffix(args[i + 1].lowercased()) }
         }
         #endif
-        let gb = Double(MemoryStats.deviceBytes) / 1_073_741_824
-        return all.first { gb >= Double($0.minDeviceGB) * 0.9 } ?? gemmaE2B
-    }()
+        return nil
+    }
+
+    static func with(id: String) -> CatalogModel? { all.first { $0.id == id } }
 
     /// The on-device model's symbol, in the picker and Settings.
     static let deviceSymbol = "iphone"
 
-    /// Files of models earlier versions ran. `ModelStore` deletes them, with the other sizes'
-    /// files, once this device's model is here.
+    /// Files of models earlier versions ran. `ModelStore` deletes them at launch.
     static let retiredFilenames = [
         "Qwen3.5-4B-UD-Q4_K_XL.gguf", "Inkling-2-Mini-UD-Q2_K_XL.gguf", "Inkling-2-Mini-UD-IQ3_XXS.gguf",
         "gemma-4-12B-it-qat-UD-Q4_K_XL.gguf", "mtp-gemma-4-12B-it.gguf", "gemma-4-12B-it-qat-mmproj-F16.gguf",

@@ -20,6 +20,10 @@ import (
 //	POST /lantern/v1/pair         {code, device}: the QR code's one-time code → token   (no token needed)
 //	POST /lantern/v1/pair-code    {nonce, proof, device}: a typed code, proved → token    (no token needed)
 //	GET  /lantern/v1/info         the bridge's name and version, and Splash's state
+//	GET  /lantern/v1/models       the catalog: what this Mac can serve, and what it's doing
+//	POST /lantern/v1/models/select           {id}: switch Splash to it, for every device
+//	POST /lantern/v1/models/download         {id}: download it (one at a time, in order)
+//	POST /lantern/v1/models/cancel-download  {id}
 //	GET  /v1/models               Splash's model, with `lantern` details
 //	POST /v1/chat/completions     passed to Splash, streamed back as it comes
 //
@@ -33,6 +37,10 @@ func (s *server) handler() http.Handler {
 	mux.HandleFunc("POST /lantern/v1/pair", s.pair)
 	mux.HandleFunc("POST /lantern/v1/pair-code", s.pairCode)
 	mux.Handle("GET /lantern/v1/info", s.authed(s.info))
+	mux.Handle("GET /lantern/v1/models", s.authed(func(w http.ResponseWriter, r *http.Request) { writeJSON(w, s.b.catalog()) }))
+	mux.Handle("POST /lantern/v1/models/select", s.authed(func(w http.ResponseWriter, r *http.Request) { s.b.selectModel(w, r, false) }))
+	mux.Handle("POST /lantern/v1/models/download", s.authed(s.b.downloadModel))
+	mux.Handle("POST /lantern/v1/models/cancel-download", s.authed(s.b.cancelDownload))
 	mux.Handle("GET /v1/models", s.authed(s.models))
 	mux.Handle("POST /v1/chat/completions", s.authed(s.complete))
 	return mux
@@ -64,9 +72,21 @@ func (s *server) serve(ctx context.Context, ln net.Listener) error {
 
 // An error as the OpenAI API words them, so any client reads it.
 func apiError(w http.ResponseWriter, status int, message string) {
+	apiErrorCode(w, status, "", message, nil)
+}
+
+// apiErrorCode adds a code for the app to act on ("model_changed"…), and any more fields.
+func apiErrorCode(w http.ResponseWriter, status int, code, message string, more map[string]string) {
+	e := map[string]string{"message": message}
+	if code != "" {
+		e["code"] = code
+	}
+	for k, v := range more {
+		e[k] = v
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"message": message}})
+	_ = json.NewEncoder(w).Encode(map[string]any{"error": e})
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
@@ -145,18 +165,13 @@ func (s *server) pairCode(w http.ResponseWriter, r *http.Request) {
 	s.finishPairing(w, r, d, paired{DeviceID: d.ID, Token: token, Proof: proof})
 }
 
-// finishPairing adds what every pairing answer carries: the Mac's name and addresses, and a key
-// to join its tailnet when it has one to give.
+// finishPairing adds what every pairing answer carries: the Mac's name and addresses, and where
+// it is on its tailnet, if it's on one.
 func (s *server) finishPairing(w http.ResponseWriter, r *http.Request, d device, p paired) {
 	log.Printf("paired %q (%s)", d.Name, d.ID)
-	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
-	defer cancel()
 	p.Name = s.b.name()
 	p.Addresses = s.b.addresses()
-	p.Tailnet = s.b.tailscale.offer(ctx, d.Name, s.b.port())
-	if p.Tailnet.Status != "ok" {
-		log.Printf("tailnet for %q: %s", d.Name, p.Tailnet.Message)
-	}
+	p.Tailnet = s.b.tailnet.offer(s.b.port())
 	writeJSON(w, p)
 }
 
@@ -190,49 +205,24 @@ type modelInfo struct {
 	DefaultEffort string   `json:"default_reasoning_effort,omitempty"`
 }
 
-// upstreamModels asks Splash for its models, as devices see them.
-func (s *server) upstreamModels(ctx context.Context) ([]model, error) {
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, s.b.splash.url+"/v1/models", nil)
-	resp, err := s.b.splash.client.Do(req)
-	if err != nil {
-		return nil, err
+// notReady answers 503 with why Splash can't take chats now, for people.
+func (s *server) notReady(w http.ResponseWriter) bool {
+	ok, why := s.b.splash.ready()
+	if ok {
+		return false
 	}
-	defer resp.Body.Close()
-	var listing struct {
-		Data []struct {
-			ID        string `json:"id"`
-			Context   int    `json:"context_length"`
-			Vision    bool   `json:"vision"`
-			Reasoning *struct {
-				Thinks  bool     `json:"thinks"`
-				Efforts []string `json:"efforts"`
-				Default string   `json:"default"`
-			} `json:"reasoning"`
-		} `json:"data"`
+	if why == "" {
+		why = s.b.name() + " isn't serving a model."
 	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, errors.New(resp.Status)
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&listing); err != nil {
-		return nil, err
-	}
-	out := []model{}
-	for _, m := range listing.Data {
-		info := modelInfo{Backend: "splash", BackendName: "Splash", Name: m.ID, Vision: m.Vision, Tools: true, Context: m.Context}
-		if r := m.Reasoning; r != nil {
-			info.Thinking, info.Efforts, info.DefaultEffort = r.Thinks, r.Efforts, r.Default
-		}
-		out = append(out, model{ID: m.ID, Object: "model", OwnedBy: "splash", Lantern: info})
-	}
-	return out, nil
+	apiError(w, http.StatusServiceUnavailable, why)
+	return true
 }
 
 func (s *server) models(w http.ResponseWriter, r *http.Request) {
-	if ok, why := s.b.splash.ready(); !ok {
-		apiError(w, http.StatusServiceUnavailable, why)
+	if s.notReady(w) {
 		return
 	}
-	models, err := s.upstreamModels(r.Context())
+	models, err := s.b.splash.listModels(r.Context())
 	if err != nil {
 		apiError(w, http.StatusBadGateway, "Splash on "+s.b.name()+" didn't answer.")
 		return
@@ -244,8 +234,7 @@ func (s *server) models(w http.ResponseWriter, r *http.Request) {
 // the drafter's numbers from the last chunk. A client that goes away cancels the request, which
 // stops Splash generating.
 func (s *server) complete(w http.ResponseWriter, r *http.Request) {
-	if ok, why := s.b.splash.ready(); !ok {
-		apiError(w, http.StatusServiceUnavailable, why)
+	if s.notReady(w) {
 		return
 	}
 	data, err := io.ReadAll(io.LimitReader(r.Body, 128<<20)) // images make big requests
@@ -258,10 +247,27 @@ func (s *server) complete(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusBadRequest, "The request isn't JSON.")
 		return
 	}
+	// The model: the one serving now when none is named; another is refused, so a device that
+	// asked for the model the Mac served before learns it switched (and to what).
+	current := s.b.splash.snapshot().Model
+	if served := s.b.splash.servedModels(); s.b.splash.adopted && len(served) > 0 {
+		current = served[0].ID
+	}
+	var asked string
+	_ = json.Unmarshal(request["model"], &asked)
+	switch {
+	case asked == "" && current != "":
+		request["model"], _ = json.Marshal(current)
+		data, _ = json.Marshal(request)
+	case asked != current && current != "":
+		apiErrorCode(w, http.StatusConflict, "model_changed",
+			s.b.name()+" is serving "+displayName(current)+" now.", map[string]string{"model": current})
+		return
+	}
 	// "none" is what Lantern asks for with thinking off. Splash takes it, but Inkling thinks
-	// anyway, and longer than at its least effort: minimal.
+	// anyway, and longer than at its least effort: minimal. Other models take "none" as it is.
 	var effort string
-	if json.Unmarshal(request["reasoning_effort"], &effort) == nil && effort == "none" {
+	if json.Unmarshal(request["reasoning_effort"], &effort) == nil && effort == "none" && (current == "" || strings.Contains(current, "Inkling")) {
 		request["reasoning_effort"], _ = json.Marshal("minimal")
 		data, _ = json.Marshal(request)
 	}

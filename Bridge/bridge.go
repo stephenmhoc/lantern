@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-const version = "0.2.0"
+const version = "0.3.0"
 
 // What the bridge keeps in `settings.json`, edited by the Mac app (or by hand).
 type settings struct {
@@ -25,24 +25,26 @@ type settings struct {
 	// The bridge's port (11443), and Splash's, on this Mac only (11480).
 	Port       int `json:"port,omitempty"`
 	SplashPort int `json:"splashPort,omitempty"`
+	// The model Splash serves (catalog.go): absent for the catalog's first, "" for none.
+	Model *string `json:"model,omitempty"`
 }
 
 const defaultPort = 11443
 
 type bridge struct {
-	dir       string
-	identity  *identity
-	devices   *deviceStore
-	splash    *splash
-	tailscale *tailscale
+	dir      string
+	identity *identity
+	devices  *deviceStore
+	splash   *splash
+	tailnet  *tailnet
 
 	mu  sync.Mutex
 	cfg settings
 }
 
-// openBridge reads the bridge's folder. LANTERN_BRIDGE_PORT overrides the port, and
-// LANTERN_BRIDGE_UPSTREAM (http://127.0.0.1:8000) uses a Splash already running instead of
-// starting one.
+// openBridge reads the bridge's folder. LANTERN_BRIDGE_PORT and LANTERN_SPLASH_PORT override
+// the ports, and LANTERN_BRIDGE_UPSTREAM (http://127.0.0.1:8000) uses a Splash already running
+// instead of starting one.
 func openBridge(dir string) (*bridge, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
@@ -64,14 +66,25 @@ func openBridge(dir string) (*bridge, error) {
 	if b.devices, err = loadDevices(filepath.Join(dir, "devices.json")); err != nil {
 		return nil, err
 	}
-	if b.tailscale, err = loadTailscale(dir); err != nil {
-		return nil, err
-	}
 	splashPort := b.cfg.SplashPort
+	if p, err := strconv.Atoi(os.Getenv("LANTERN_SPLASH_PORT")); err == nil && p > 0 {
+		splashPort = p
+	}
 	if splashPort <= 0 {
 		splashPort = defaultSplashPort
 	}
-	b.splash = newSplash(dir, splashPort, os.Getenv("LANTERN_BRIDGE_UPSTREAM"))
+	model := catalogModels[0].ID // a Mac that served before 2.1 carries on with Inkling
+	if b.cfg.Model != nil {
+		model = *b.cfg.Model
+	}
+	if model != "" && catalogEntry(model) == nil {
+		model = catalogModels[0].ID // one this bridge no longer knows
+	}
+	save := func(id string) error { return b.update(func(s *settings) { s.Model = &id }) }
+	b.splash = newSplash(dir, splashPort, os.Getenv("LANTERN_BRIDGE_UPSTREAM"), model, save)
+	b.tailnet = newTailnet(dir, b.port(), b.name, func(ctx context.Context, ln net.Listener) error {
+		return (&server{b: b}).serve(ctx, ln)
+	})
 	return b, nil
 }
 
@@ -117,7 +130,8 @@ func computerName() string {
 }
 
 // addresses are where devices can reach the bridge, best first: the Mac's .local name (home
-// network, internet or not), its MagicDNS name on the tailnet, then its IP addresses.
+// network, internet or not), its name on the tailnet (the bridge's own node, else the Tailscale
+// app's), then its IP addresses.
 func (b *bridge) addresses() []string {
 	port := fmt.Sprint(b.port())
 	var out []string
@@ -126,8 +140,8 @@ func (b *bridge) addresses() []string {
 			out = append(out, net.JoinHostPort(h+".local", port))
 		}
 	}
-	if self := tailnetSelf(); self.host != "" {
-		out = append(out, net.JoinHostPort(self.host, port))
+	if a := b.tailnet.address(b.port()); a != "" {
+		out = append(out, a)
 	}
 	ifaces, _ := net.Interfaces()
 	for _, iface := range ifaces {

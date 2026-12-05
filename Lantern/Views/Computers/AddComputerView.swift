@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-/// Pairing with Lantern on a Mac, whose bridge serves Inkling to paired devices, encrypted.
+/// Pairing with Lantern on a Mac, whose bridge serves its models to paired devices, encrypted.
 /// "Pair a Device" on the Mac shows a QR code for the camera (or a link to paste) and a code to
 /// type here, which is tried with the Macs found on this network. It's Settings › Mac until a Mac
 /// is paired.
@@ -27,8 +27,8 @@ struct AddComputerView: View {
                         .accessibilityHidden(true)
                     Text(Device.isMac ? "Pair with a Mac" : "Pair Your Mac").font(.title.bold())
                     Text(Device.isMac
-                         ? "Use Inkling on the Mac that serves it: at home on your own network, or anywhere over your tailnet. Encrypted all the way."
-                         : "Use your Mac's larger model from this \(Device.name): at home on your own network, or anywhere over your tailnet. Encrypted all the way.")
+                         ? "Use another Mac's models: at home on your own network, or anywhere over your tailnet. Encrypted all the way."
+                         : "Use your Mac's larger models from this \(Device.name): at home on your own network, or anywhere over your tailnet. Encrypted all the way.")
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                 }
@@ -39,7 +39,7 @@ struct AddComputerView: View {
             }
 
             Section {
-                step(1, Device.isMac ? "Open Lantern on the Mac that serves Inkling." : "Open Lantern on your Mac.")
+                step(1, Device.isMac ? "Open Lantern on the other Mac." : "Open Lantern on your Mac.")
                 step(2, "In its Settings, choose \u{201C}Pair a Device…\u{201D}")
                 step(3, Device.isMac ? "Type the code it shows below."
                      : "Point this \(Device.name)'s camera at the QR code, or type the code below.")
@@ -82,7 +82,7 @@ struct AddComputerView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(found.name)
                             Text(found.fingerprint == nil ? "Running an older Lantern: pair with its QR code."
-                                 : "Serving Inkling. Enter the code it shows to pair.").font(.subheadline).foregroundStyle(.secondary)
+                                 : "Running Lantern. Enter the code it shows to pair.").font(.subheadline).foregroundStyle(.secondary)
                         }
                     } icon: {
                         Image(systemName: "desktopcomputer")
@@ -106,7 +106,7 @@ struct AddComputerView: View {
         }
         .onAppear { browser.start() }
         .onDisappear { browser.stop() }
-        .onChange(of: mac.tailnet.state) { _, state in
+        .onChange(of: Tailnet.shared.state) { _, state in
             if case .needsLogin(let url) = state { openURL(url) }
         }
         .sheet(item: $pairing) { request in
@@ -118,11 +118,10 @@ struct AddComputerView: View {
     }
 
     /// Lantern's own tailnet node, for reaching the Mac away from home without the Tailscale app.
-    /// Pairing joins it with the Mac's key when the Mac has Tailscale set up; signing in here is
-    /// the way otherwise.
     @ViewBuilder private var tailnetSection: some View {
+        let tailnet = Tailnet.shared
         Section {
-            switch mac.tailnet.state {
+            switch tailnet.state {
             case .connected:
                 Label {
                     Text("Signed In to Tailscale")
@@ -130,9 +129,9 @@ struct AddComputerView: View {
                     Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
                 }
             case .signedOut, .failed:
-                Button("Sign In with Tailscale") { Task { await mac.tailnet.signIn() } }
+                SignInWithTailscaleButton(tailnet: tailnet)
             case .needsLogin(let url):
-                Button("Open Tailscale Sign-In") { openURL(url) }
+                Button("Open Tailscale Sign-In…") { openURL(url) }
             case .starting:
                 HStack(spacing: 10) { ProgressView(); Text("Connecting to your tailnet…").foregroundStyle(.secondary) }
             case .unavailable:
@@ -141,14 +140,13 @@ struct AddComputerView: View {
         } header: {
             Text("Away From Home")
         } footer: {
-            switch mac.tailnet.state {
+            switch tailnet.state {
             case .unavailable:
-                // A Mac can't be a tailnet node of its own (TailscaleKit has no Mac Catalyst build).
-                Text("Away from home, Lantern reaches the serving Mac through the Tailscale app, signed in to the same tailnet. Without it, Lantern works on your home network only.")
+                Text("Away from home, Lantern reaches your Mac through the Tailscale app, signed in to the same tailnet. Without it, Lantern works on your home network only.")
             case .connected:
                 Text("Lantern is on your tailnet as its own device, so your Mac answers away from home too.")
             default:
-                Text("If the Mac has Tailscale set up, pairing joins its tailnet by itself. Otherwise sign in here, or use the Tailscale app.")
+                Text("Sign in to the same tailnet as your Mac, and it answers away from home too.")
             }
         }
     }

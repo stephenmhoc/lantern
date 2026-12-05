@@ -1,52 +1,29 @@
 import SwiftUI
 import UIKit
 
-/// This device's model: the one place it's downloaded and removed. The welcome on first launch, a
-/// sheet from a chat that needs it, and the model's page in Settings are all this view.
-///
-/// Until a model is here it's a few words and one control that follows the download (get it, its
-/// progress with Pause, Resume, Try Again). Once one is, it says what the model is and how much
-/// room it takes, and offers a better one if this device can run it: offered, never forced, and
-/// the model already here keeps answering until the new one has arrived. There's nothing to
-/// choose: the model is the best this device runs.
+/// The welcome on first launch: what Lantern is, and one control that downloads the model this
+/// device runs best (`CatalogModel.recommended`): get it, its progress with Pause, Resume, Try
+/// Again. Other models, and removing them, are in Settings › Model.
 struct ModelSetupView: View {
-    enum Style {
-        /// First launch: says what Lantern is, and ends with Start Chatting.
-        case welcome
-        /// From a chat: just the model, with Done.
-        case sheet
-        /// Pushed in Settings.
-        case page
-    }
-    let style: Style
-
-    @Environment(Engine.self) private var engine
     @Environment(ModelStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var confirmingDelete = false
-    @State private var deleting = false
     /// The welcome's points come in one after another.
     @State private var appeared = false
 
     private var device: String { Device.name }
-    /// What the page is about: the model answering, or the one to get.
-    private var model: CatalogModel { store.isReady ? store.model : store.best }
-    private var showsControls: Bool { style == .welcome || !store.isReady || store.hasUpgrade }
+    private let model = CatalogModel.recommended
+    private var state: ModelStore.State { store.state(of: model) }
 
     var body: some View {
         ScrollView {
             VStack(spacing: 28) {
                 hero
-                if style == .welcome {
-                    points
-                } else if store.isReady {
-                    details
-                }
+                points
             }
             .padding(.horizontal, 24)
-            .padding(.top, style == .welcome ? 56 : 24)
+            .padding(.top, 56)
             .padding(.bottom, 24)
             .frame(maxWidth: 520)
             .frame(maxWidth: .infinity)
@@ -54,37 +31,20 @@ struct ModelSetupView: View {
         .scrollBounceBehavior(.basedOnSize)
         .background(Color(.systemGroupedBackground))
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if showsControls {
-                controls
-                    .padding(.horizontal, 24)
-                    .padding(.top, 14)
-                    .padding(.bottom, 16)
-                    .frame(maxWidth: 520)
-                    .frame(maxWidth: .infinity)
-                    .background(.bar)
-                    .animation(reduceMotion ? nil : .snappy(duration: 0.3), value: phase)
-            }
+            controls
+                .padding(.horizontal, 24)
+                .padding(.top, 14)
+                .padding(.bottom, 16)
+                .frame(maxWidth: 520)
+                .frame(maxWidth: .infinity)
+                .background(.bar)
+                .animation(reduceMotion ? nil : .snappy(duration: 0.3), value: phase)
         }
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            if style == .sheet {
-                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+        .onChange(of: state == .ready) { _, ready in
+            if ready {
+                ModelSelection.shared.select(.device(model.id))
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
             }
-        }
-        .confirmationDialog("Remove \(store.model.name)?", isPresented: $confirmingDelete, titleVisibility: .visible) {
-            Button("Remove Model", role: .destructive) {
-                deleting = true
-                Task {
-                    await engine.deleteModel()
-                    deleting = false
-                }
-            }
-        } message: {
-            Text("This frees \(Self.size(store.model.bytes)). Your chats stay, and you can download it again whenever you like. Until then Lantern can't answer on this \(device).")
-        }
-        .onChange(of: store.model) { UINotificationFeedbackGenerator().notificationOccurred(.success) }
-        .onChange(of: store.isReady) { _, ready in
-            if ready { UINotificationFeedbackGenerator().notificationOccurred(.success) }
         }
         .onAppear { appeared = true }
     }
@@ -99,13 +59,11 @@ struct ModelSetupView: View {
                 .frame(width: 88, height: 88)
                 .background(.tint.opacity(colorScheme == .dark ? 0.18 : 0.12), in: .circle)
                 .accessibilityHidden(true)
-            Text(style == .welcome ? "Welcome to Lantern" : model.name)
+            Text("Welcome to Lantern")
                 .font(.largeTitle.bold())
                 .multilineTextAlignment(.center)
                 .accessibilityAddTraits(.isHeader)
-            Text(style == .welcome
-                 ? "An assistant that runs on this \(device), and keeps working when the internet doesn't."
-                 : "Lantern's model on this \(device). It writes, explains and summarizes, reads the files and photos you attach, and needs no connection.")
+            Text("An assistant that runs on this \(device), and keeps working when the internet doesn't.")
                 .font(.body)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -116,7 +74,7 @@ struct ModelSetupView: View {
         VStack(alignment: .leading, spacing: 22) {
             point(0, "lock.fill", "Private", "Your chats are answered and kept on this \(device).")
             point(1, "wifi.slash", "Always There", "Once its model is here, Lantern needs no connection at all.")
-            point(2, "desktopcomputer", "Your Mac, Too", "Pair a Mac later to use its larger model from anywhere.")
+            point(2, "desktopcomputer", "Your Mac, Too", "Pair a Mac later to use its larger models from anywhere.")
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 4)
@@ -141,36 +99,13 @@ struct ModelSetupView: View {
         .animation(reduceMotion ? nil : .spring(duration: 0.55, bounce: 0.15).delay(0.25 + 0.12 * Double(index)), value: appeared)
     }
 
-    /// Once the model is here: what it takes up, and the way to remove it.
-    private var details: some View {
-        VStack(spacing: 0) {
-            LabeledContent("Made By", value: "Google")
-                .padding(.horizontal, 16).frame(minHeight: 48)
-            Divider().padding(.leading, 16)
-            LabeledContent("Size on This \(device)", value: Self.size(store.model.bytes))
-                .padding(.horizontal, 16).frame(minHeight: 48)
-            Divider().padding(.leading, 16)
-            LabeledContent("Reads Photos", value: store.hasProjector ? "Yes" : "Still Downloading")
-                .padding(.horizontal, 16).frame(minHeight: 48)
-            if style == .page {
-                Divider().padding(.leading, 16)
-                Button(role: .destructive) { confirmingDelete = true } label: {
-                    Text("Remove Model").frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 16).frame(minHeight: 48).contentShape(.rect)
-                }
-                .disabled(deleting || engine.isBusy)
-            }
-        }
-        .background(Color(.secondarySystemGroupedBackground), in: .rect(cornerRadius: 20, style: .continuous))
-    }
-
     // MARK: - The one control
 
     /// Which control shows; the progress within a phase doesn't animate the layout.
     private enum Phase { case missing, downloading, paused, failed, ready }
 
     private var phase: Phase {
-        switch store.state {
+        switch state {
         case .missing: .missing
         case .downloading: .downloading
         case .paused: .paused
@@ -181,56 +116,46 @@ struct ModelSetupView: View {
 
     @ViewBuilder
     private var controls: some View {
-        let best = store.best
         VStack(spacing: 12) {
-            if store.hasUpgrade {
-                VStack(spacing: 4) {
-                    Text("A better model is available for this \(device)").font(.headline)
-                    Text("\(best.name) gives better answers. \(store.model.name) keeps answering until it's here.")
-                        .font(.footnote).foregroundStyle(.secondary)
-                }
-                .multilineTextAlignment(.center)
-                .accessibilityElement(children: .combine)
-            }
-            switch store.state {
+            switch state {
             case .missing:
-                primary("Download \(best.name)") { store.download() }
-                caption("\(Self.size(best.bytes)), once. Wi‑Fi is best.")
+                primary("Download \(model.name)") { store.download(model) }
+                caption("\(Self.size(model.bytes)), once. Wi‑Fi is best.")
             case .downloading(let fraction):
-                progress(fraction, label: "Downloading \(best.name)")
+                progress(fraction, label: "Downloading \(model.name)")
                 HStack {
                     caption("You can leave Lantern while it downloads.")
                     Spacer(minLength: 12)
-                    Button("Pause") { store.pause() }
+                    Button("Pause") { store.pause(model) }
                         .buttonStyle(.bordered)
                         .buttonBorderShape(.capsule)
                         .tint(.primary)
                 }
             case .paused(let fraction):
                 progress(fraction, label: "Paused")
-                primary("Resume Download") { store.download() }
+                primary("Resume Download") { store.download(model) }
             case .failed(let message):
                 Label(message, systemImage: "exclamationmark.triangle.fill")
                     .symbolRenderingMode(.multicolor)
                     .font(.subheadline)
                     .multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                primary("Try Again") { store.download() }
+                primary("Try Again") { store.download(model) }
                 caption("It carries on from where it stopped.")
             case .ready:
                 Label {
-                    Text("\(best.name) is ready")
+                    Text("\(model.name) is ready")
                 } icon: {
                     Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
                 }
                 .font(.headline)
-                .symbolEffect(.bounce, value: store.isReady)
+                .symbolEffect(.bounce, value: state == .ready)
                 primary("Start Chatting") { dismiss() }
             }
             if phase == .paused || phase == .failed {
-                Button("Cancel Download", role: .destructive) { store.cancelDownload() }.frame(minHeight: 44)
-            } else if style == .welcome, phase != .ready {
-                Button(phase == .downloading ? "Continue" : store.isReady ? "Keep \(store.model.name)" : "Not Now") { dismiss() }
+                Button("Cancel Download", role: .destructive) { store.cancelDownload(model) }.frame(minHeight: 44)
+            } else if phase != .ready {
+                Button(phase == .downloading ? "Continue" : "Not Now") { dismiss() }
                     .font(.body.weight(.medium))
                     .frame(minHeight: 44)
             }
@@ -263,7 +188,7 @@ struct ModelSetupView: View {
             HStack {
                 Text(label)
                 Spacer()
-                Text("\(Self.size(Int64(fraction * Double(store.best.bytes)))) of \(Self.size(store.best.bytes))")
+                Text("\(Self.size(Int64(fraction * Double(model.bytes)))) of \(Self.size(model.bytes))")
                     .monospacedDigit()
                     .contentTransition(.numericText())
             }

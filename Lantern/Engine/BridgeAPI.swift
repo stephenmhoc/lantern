@@ -1,9 +1,9 @@
 import Foundation
 import LlamaKit
 
-/// What Lantern says to the bridge on the serving Mac (`Bridge/`, `lantern-bridge`; see its README):
-/// the OpenAI API (`/v1/models`, streamed `/v1/chat/completions`) passed to Splash, which serves
-/// Inkling, plus the bridge's own `/lantern/v1/…` (pairing, its info).
+/// What Lantern says to the bridge on a Mac (`Bridge/`, `lantern-bridge`; see its README): the
+/// OpenAI API (`/v1/models`, streamed `/v1/chat/completions`) passed to Splash, which serves one
+/// model at a time, plus the bridge's own `/lantern/v1/…` (pairing, its info, the catalog).
 nonisolated enum BridgeAPI {
     // MARK: Models
 
@@ -40,10 +40,9 @@ nonisolated enum BridgeAPI {
     /// Both ways of pairing answer with this (`proof` only for a typed code).
     struct Paired: Decodable {
         struct Tailnet: Decodable {
-            /// "ok", "not_configured" or "failed".
+            /// "ok" or "not_configured" ("failed" from older bridges).
             let status: String
             let message: String?
-            let auth_key: String?
             let address: String?
         }
         let token: String
@@ -53,9 +52,78 @@ nonisolated enum BridgeAPI {
         let tailnet: Tailnet?
     }
 
+    /// The bridge's catalog (`GET /lantern/v1/models`, and `catalog` in the admin `/status`): the
+    /// models it can serve, which one it serves, and Splash's state. Decoded with `decoder`
+    /// (snake case to camel case), as the admin socket's answers are.
+    struct Catalog: Decodable, Sendable, Equatable {
+        struct Splash: Decodable, Sendable, Equatable {
+            /// missing, outdated, installing, idle, starting, ready or failed.
+            var state: String
+            var message: String?
+            var version: String?
+            var homebrew: Bool?
+            /// How the last Install or Update Splash failed, until one works (bridge 0.3.0 on).
+            var installError: String?
+        }
+
+        struct Model: Decodable, Sendable, Equatable, Identifiable {
+            var id: String
+            var name: String
+            /// serving, loading, installed, not_installed, downloading, unsupported or failed.
+            var state: String
+            var installed: Bool?
+            var current: Bool?
+            var message: String?
+            var progress: Double?
+            var bytesDone: Int64?
+            var bytesTotal: Int64?
+            var downloadBytes: Int64?
+            /// The memory a Mac needs to run it, when it needs more than most.
+            var minMemoryGb: Int?
+            var vision: Bool?
+            var tools: Bool?
+            var thinking: Bool?
+            var contextLength: Int?
+
+            var capabilities: Set<String> {
+                var set: Set<String> = []
+                if vision == true { set.insert("vision") }
+                if tools == true { set.insert("tools") }
+                if thinking == true { set.insert("thinking") }
+                return set
+            }
+        }
+
+        var name: String?
+        var bridge: String?
+        var canSwitch: Bool?
+        var current: String?
+        var tailnetAddress: String?
+        var splash: Splash?
+        var models: [Model]
+
+        var currentModel: Model? {
+            guard let current, !current.isEmpty else { return nil }
+            return models.first { $0.id == current }
+        }
+    }
+
+    /// For the catalog and the admin socket: snake case keys, ISO 8601 dates.
+    static var decoder: JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return decoder
+    }
+
     /// An error as the OpenAI API (and the bridge) word them.
     struct ErrorBody: Decodable {
-        struct Detail: Decodable { let message: String? }
+        struct Detail: Decodable {
+            let message: String?
+            /// The bridge's: `model_changed`, `not_installed`, `unsupported`, `cannot_switch`…
+            var code: String?
+            /// With `model_changed`: the model it serves now.
+            var model: String?
+        }
         let detail: Detail?
         let text: String?
         enum CodingKeys: String, CodingKey { case error }
@@ -65,6 +133,7 @@ nonisolated enum BridgeAPI {
             text = try? c.decode(String.self, forKey: .error)
         }
         var message: String? { detail?.message ?? text }
+        var code: String? { detail?.code }
     }
 
     // MARK: A chat completion

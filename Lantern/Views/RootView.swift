@@ -11,6 +11,7 @@ struct RootView: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.colorSchemeContrast) private var contrast
     @Query(sort: \Conversation.lastActive, order: .reverse) private var conversations: [Conversation]
     @State private var selection: Conversation?
     @State private var started = false
@@ -38,14 +39,11 @@ struct RootView: View {
     @State private var jumpRequested: PersistentIdentifier?
     /// The welcome is shown once, to someone with no model yet.
     @AppStorage("setup.welcomed") private var welcomed = false
-    /// The better model already offered (its id), so the offer comes up once.
-    @AppStorage("setup.offered") private var offeredModel = ""
     /// A Mac being paired from its QR code.
     @State private var pairing: PairOffer?
 
     enum Sheet: String, Identifiable {
-        /// `role`: the Mac's first run (`MacWelcomeView`).
-        case settings, welcome, model, role
+        case settings, welcome
         var id: String { rawValue }
     }
 
@@ -88,7 +86,7 @@ struct RootView: View {
         } message: { _ in
             Text("This can't be undone.")
         }
-        .environment(\.showModel, OpenSheetAction { sheet = .model })
+        .environment(\.showModel, OpenSheetAction { showSettings(.model) })
         .environment(\.showSettings, OpenSheetAction { showSettings() })
         .environment(\.showMacSettings, OpenSheetAction { showSettings(.mac) })
         .environment(\.openChat, OpenChatAction { selection = $0 })
@@ -137,22 +135,7 @@ struct RootView: View {
             // The Mac: never a sheet, Settings has a window of its own (`SettingsWindow`).
             SettingsStack(path: $settingsPath).presentationSizing(.page)
         case .welcome:
-            ModelSetupView(style: .welcome).presentationSizing(.page)
-        case .model:
-            NavigationStack { ModelSetupView(style: .sheet) }.presentationSizing(.page)
-        case .role:
-            #if targetEnvironment(macCatalyst)
-            MacWelcomeView { role in
-                sheet = nil
-                Task {
-                    await MacRole.choose(role, link: engine.mac)
-                    if role == .client { showSettings(.mac) }  // pairing is next
-                }
-            }
-            .presentationSizing(.fitted)
-            #else
-            EmptyView()
-            #endif
+            ModelSetupView().presentationSizing(.page)
         }
     }
 
@@ -163,14 +146,15 @@ struct RootView: View {
             // The sidebar button right after the window's buttons, so it opens and closes the
             // sidebar without moving the pointer: ours while the sidebar shows (the system's sits
             // at the sidebar's far edge), the system's once it's hidden, which is in the same place.
-            // (A second item in the sidebar's part of the title bar crashes AppKit's toolbar layout
-            // on macOS 26, so New Chat stays the chat's.)
+            // New Chat at the sidebar's trailing edge, a toolbar item of its own (only images draw
+            // there, and nothing else in the title bar takes a click).
             macSidebar
                 .toolbar(removing: columns == .detailOnly ? nil : .sidebarToggle)
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
                         Button("Hide Sidebar", systemImage: "sidebar.left") { toggleSidebar() }.help("Hide Sidebar (⌃⌘S)")
                     }
+                    ToolbarItem(placement: .topBarTrailing) { macNewChatButton }
                 }
             #else
             sidebar
@@ -178,14 +162,15 @@ struct RootView: View {
         } detail: {
             chat
                 .toolbar {
-                    #if !targetEnvironment(macCatalyst)  // the Mac's sidebar button is the sidebar's (above)
+                    // The sidebar has New Chat while it shows (the Mac's in its part of the title bar).
                     if columns == .detailOnly {
+                        #if !targetEnvironment(macCatalyst)  // the Mac's sidebar button is the sidebar's (above)
                         ToolbarItem(placement: .topBarLeading) {
                             Button("Show Sidebar", systemImage: "sidebar.left") { toggleSidebar() }
                         }
+                        #endif
+                        ToolbarItem(placement: .topBarTrailing) { newChatButton.help("New Chat (⌘N)") }
                     }
-                    #endif
-                    ToolbarItem(placement: .topBarTrailing) { newChatButton.help("New Chat (⌘N)") }
                 }
         }
     }
@@ -196,6 +181,19 @@ struct RootView: View {
             ChatScreen(conversation: selection).id(selection.persistentModelID)
         }
     }
+
+    #if targetEnvironment(macCatalyst)
+    /// The Mac's New Chat, in the sidebar's part of the title bar at its trailing edge: the iPad's
+    /// amber circle at title-bar size, in the toolbar's glass. A toolbar item on the Mac is AppKit's
+    /// and draws only an image (a SwiftUI view in it is reduced to its first one; an SF Symbol is
+    /// redrawn in AppKit's colours), so the circle and its glyph are drawn into a bitmap.
+    private var macNewChatButton: some View {
+        Button { newChat() } label: {
+            Label { Text("New Chat") } icon: { Image(uiImage: AmberCircleImage.newChat(highContrast: contrast == .increased)) }
+        }
+        .help("New Chat (⌘N)")
+    }
+    #endif
 
     /// Nothing to do on the new-chat page itself.
     private var newChatButton: some View {
@@ -221,7 +219,10 @@ struct RootView: View {
                             Button("Chats and Settings", systemImage: "sidebar.left") { setDrawer(true) }
                                 .overlay(alignment: .topTrailing) { if needsAttention { attentionBadge } }
                         }
-                        ToolbarItem(placement: .topBarTrailing) { newChatButton }
+                        // The drawer has its own New Chat at its far right: one at a time.
+                        if !drawerOpen {
+                            ToolbarItem(placement: .topBarTrailing) { newChatButton }
+                        }
                     }
                 }
                 .accessibilityHidden(drawerOpen)
@@ -284,10 +285,10 @@ struct RootView: View {
         if !open { searchFocused = false }
     }
 
-    /// Settings needs a look only when nothing here can answer or this build is about to stop
-    /// launching.
+    /// Settings needs a look only when the picked model can't answer or this build is about to
+    /// stop launching.
     private var needsAttention: Bool {
-        (!store.isReady && !MacLink.isConfigured) || BuildExpiry.isSoon
+        (ModelSelection.shared.mode.isOnDevice && !store.isReady) || BuildExpiry.isSoon
     }
 
     private var attentionBadge: some View {
@@ -340,7 +341,7 @@ struct RootView: View {
     #if targetEnvironment(macCatalyst)
     /// The Mac's sidebar is the system's: a sidebar list with its own selection, the search field
     /// and the sidebar button where a Mac app has them. Settings is in the app menu, New Chat in
-    /// the toolbar.
+    /// the title bar at the sidebar's trailing edge.
     private var macSidebar: some View {
         let byID = Dictionary(conversations.map { ($0.persistentModelID, $0) }, uniquingKeysWith: { a, _ in a })
         let picked = Binding<Conversation?>(
@@ -383,7 +384,8 @@ struct RootView: View {
         Button("Delete", systemImage: "trash", role: .destructive) { deleting = c }
     }
 
-    /// "Lantern" with the flame, the iPad's hide-sidebar button and the search field.
+    /// "Lantern" with the flame, the iPad's hide-sidebar button, New Chat at the far right, and the
+    /// search field.
     private var sidebarHeader: some View {
         VStack(spacing: 12) {
             HStack(spacing: 8) {
@@ -399,6 +401,24 @@ struct RootView: View {
                         .buttonStyle(.borderless)
                         .tint(.primary)
                 }
+                // ⌘N lives in the menu bar (LanternCommands), so it works with the sidebar hidden.
+                // On the new chat already, it just puts the drawer away.
+                Button { newChat() } label: {
+                    Image(systemName: "square.and.pencil")
+                        .font(.system(size: 17, weight: .semibold))
+                        // Black on the amber: white on it is about 2.3:1, black about 9:1, in light
+                        // and dark mode alike (the fill doesn't change).
+                        .foregroundStyle(.black)
+                        .offset(x: 1, y: -1)  // the pencil's optical centre
+                        .frame(width: 36, height: 36)
+                        .modifier(AmberGlassCircle())
+                        .frame(width: 44, height: 44)
+                        .contentShape(.circle)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("New Chat")
+                .hoverEffect(.lift)
+                .padding(.trailing, -4)
             }
             .frame(minHeight: 44)
             HStack(spacing: 6) {
@@ -423,7 +443,7 @@ struct RootView: View {
         .padding(.bottom, 8)
     }
 
-    /// Settings on the left (badged when it needs a look), New Chat on the right, as round glass buttons.
+    /// Settings on the left (badged when it needs a look), as a round glass button.
     private var sidebarButtons: some View {
         HStack {
             Button { showSettings() } label: {
@@ -436,17 +456,6 @@ struct RootView: View {
             .overlay(alignment: .topTrailing) { if needsAttention { attentionBadge.font(.footnote) } }
             .accessibilityLabel(needsAttention ? "Settings, needs attention" : "Settings")
             Spacer()
-            // ⌘N lives in the menu bar (LanternCommands), so it works with the sidebar hidden.
-            Button { newChat() } label: {
-                Label("New Chat", systemImage: "square.and.pencil")
-                    .labelStyle(.iconOnly)
-                    .font(.title3.weight(.medium))
-                    // Dark on the amber: white on it is about 2.3:1, under the 3:1 icons need;
-                    // black is about 9:1, in light and dark mode alike (the fill doesn't change).
-                    .foregroundStyle(.black)
-                    .frame(width: 28, height: 28)
-            }
-            .modifier(RoundGlass(prominent: true))
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
@@ -583,23 +592,15 @@ struct RootView: View {
         #endif
         newChat()
         #if targetEnvironment(macCatalyst)
-        // A Mac has no model to download: its first run asks what it does instead.
-        if MacRole.current == nil {
-            sheet = .role
-        } else {
-            MacRole.resume(engine.mac)
-        }
+        // A Mac has no model to download here: its bridge runs its models (Settings › Model).
+        MacServer.shared.resume(engine)
         MacUpdater.start()
         #else
         // First run: the welcome, which downloads the model. Once.
-        if store.isReady || MacLink.isConfigured { welcomed = true }
+        if store.offered.contains(where: store.isDownloaded) || MacLink.isConfigured { welcomed = true }
         if !welcomed {
             welcomed = true
             sheet = .welcome
-        } else if store.hasUpgrade, store.state == .missing, offeredModel != store.best.id {
-            // A better model than the one here: offered once, never forced. It stays in Settings.
-            offeredModel = store.best.id
-            sheet = .model
         }
         #endif
         #if DEBUG
@@ -751,6 +752,46 @@ private struct SidebarRowStyle: ButtonStyle {
             .onHover { hovering = $0 }
     }
 }
+
+/// The iPhone and iPad New Chat button's circle: the amber accent as glass on iOS 26, filled before.
+private struct AmberGlassCircle: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 26, *) {
+            content
+                .background(Color.accentColor, in: .circle)
+                .glassEffect(.regular.tint(.accentColor).interactive(), in: .circle)
+        } else {
+            content.background(Color.accentColor, in: .circle)
+        }
+    }
+}
+
+#if targetEnvironment(macCatalyst)
+/// The amber circle with a black glyph, as an image for the Mac's title bar (`macNewChatButton`).
+/// The amber is the same in light and dark mode; Increase Contrast has a deeper one.
+@MainActor enum AmberCircleImage {
+    private static var cache: [Bool: UIImage] = [:]
+
+    static func newChat(highContrast: Bool) -> UIImage {
+        if let image = cache[highContrast] { return image }
+        let side: CGFloat = 28
+        let traits = UITraitCollection(accessibilityContrast: highContrast ? .high : .normal)
+        let amber = (UIColor(named: "AccentColor") ?? .orange).resolvedColor(with: traits)
+        let glyph = UIImage(systemName: "square.and.pencil", withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold))?
+            .withTintColor(.black, renderingMode: .alwaysOriginal)  // white on the amber is about 2.3:1
+        let image = UIGraphicsImageRenderer(size: CGSize(width: side, height: side)).image { _ in
+            amber.setFill()
+            UIBezierPath(ovalIn: CGRect(x: 0, y: 0, width: side, height: side)).fill()
+            if let glyph {
+                // Centred, nudged to the pencil's optical centre.
+                glyph.draw(at: CGPoint(x: (side - glyph.size.width) / 2 + 0.5, y: (side - glyph.size.height) / 2 - 0.5))
+            }
+        }.withRenderingMode(.alwaysOriginal)
+        cache[highContrast] = image
+        return image
+    }
+}
+#endif
 
 /// A round button: glass on iOS 26 (prominent glass in the accent colour for the main action),
 /// bordered before.

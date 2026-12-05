@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// Settings › Mac: the paired Mac, whose model a chat can use through Lantern's bridge. What it
-/// is, whether it answers and how Lantern reaches it, and the way to unpair. Without one it's the
+/// Settings › Mac: the paired Mac, whose models this device can use through Lantern's bridge. What
+/// it is, whether it answers and how Lantern reaches it, and the way to unpair. Without one it's the
 /// pairing page (`AddComputerView`). It checks the Mac while open, and only then: nothing here
 /// runs at launch.
 struct ComputersView: View {
@@ -10,7 +10,6 @@ struct ComputersView: View {
     @AppStorage(MacLink.lanKey) private var lanHost = MacLink.defaultLAN
     @AppStorage(MacLink.tailnetKey) private var tailnetHost = MacLink.defaultTailnet
     @AppStorage(MacLink.computerNameKey) private var storedName = ""
-    @AppStorage(MacLink.modelKey) private var modelName = ""
     @State private var confirmingRemove = false
 
     /// A Mac is set up once this device is paired with its bridge.
@@ -52,17 +51,16 @@ struct ComputersView: View {
             }
 
             Section {
-                LabeledContent("Model", value: modelName.isEmpty ? "None Yet" : MacLink.displayName(modelName))
+                NavigationLink(value: SettingsPage.model) {
+                    LabeledContent("Running", value: mac.modelName.isEmpty ? "No Model" : ModelSelection.shared.title(of: .pairedMac))
+                }
             } footer: {
-                Text(modelName.isEmpty
-                     ? "Lantern will show \(name)'s model once it answers."
-                     : Device.isMac ? "Chats with it are encrypted from this Mac to \(name)."
-                     : "Pick it for a chat where you pick the model. Chats with it are encrypted from this \(Device.name) to \(name).")
+                Text("Pick its models in Settings › Model. Chats with it are encrypted from this \(Device.name) to \(name).")
             }
 
             Section {
                 LabeledContent("At Home", value: MacLink.normalized(lanHost) == nil ? "Not Set Up" : "Your Network")
-                TailscaleRows(tailnet: mac.tailnet, route: mac.route)
+                TailscaleRows(tailnet: Tailnet.shared, route: mac.route)
             } header: {
                 Text("How Lantern Reaches It")
             } footer: {
@@ -72,14 +70,14 @@ struct ComputersView: View {
             Section {
                 Button("Unpair \(name)", role: .destructive) { confirmingRemove = true }
             } footer: {
-                Text(Device.isMac ? "To use another Mac instead, unpair this one, then paste the other's pairing link."
+                Text(Device.isMac ? "To use another Mac instead, unpair this one, then enter the other's code."
                      : "To use another Mac instead, scan its pairing code with the camera.")
             }
         }
         .confirmationDialog("Unpair \(name)?", isPresented: $confirmingRemove, titleVisibility: .visible) {
             Button("Unpair", role: .destructive) { mac.removeComputer() }
         } message: {
-            Text(Device.isMac ? "Lantern forgets how to reach it. Your chats stay, for when this Mac is paired again."
+            Text(Device.isMac ? "Lantern forgets how to reach it. Your chats stay, and carry on with this Mac's own model."
                  : "Lantern forgets how to reach it. Your chats stay, and carry on with this \(Device.name)'s model.")
         }
         // Checks while the page is open, and again when its addresses change.
@@ -120,15 +118,14 @@ struct TailscaleRows: View {
                 case .unavailable:
                     LabeledContent("Away From Home", value: "The Tailscale App")
                 case .signedOut, .failed:
-                    Button("Sign In with Tailscale") { Task { await tailnet.signIn() } }
-                        .frame(minHeight: 44).tint(.primary)
+                    SignInWithTailscaleButton(tailnet: tailnet)
                     if case .failed(let message) = tailnet.state {
                         Text(message).font(.subheadline).foregroundStyle(.secondary)
                     }
                 case .starting:
                     LabeledContent("Away From Home") { HStack { Text("Connecting…"); ProgressView() } }
                 case .needsLogin(let url):
-                    Button("Open Tailscale Sign-In") { openURL(url) }.frame(minHeight: 44).tint(.primary)
+                    Button("Open Tailscale Sign-In…") { openURL(url) }.frame(minHeight: 44)
                 case .connected:
                     LabeledContent("Away From Home", value: tailnet.account ?? "Your Tailnet")
                     Button("Sign Out of Tailscale", role: .destructive) { Task { await tailnet.signOut() } }
@@ -139,5 +136,33 @@ struct TailscaleRows: View {
         .onChange(of: tailnet.state) { _, state in
             if case .needsLogin(let url) = state { openURL(url) }
         }
+    }
+}
+
+/// "Sign in with Tailscale": this device joins your tailnet as its own node (on a Mac, the bridge's),
+/// approved once in the browser, so your Mac answers away from home.
+struct SignInWithTailscaleButton: View {
+    let tailnet: Tailnet
+    @State private var starting = false
+
+    var body: some View {
+        Button {
+            starting = true
+            Task {
+                await tailnet.signIn()
+                starting = false
+            }
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "point.3.filled.connected.trianglepath.dotted")
+                    .accessibilityHidden(true)
+                Text("Sign in with Tailscale")
+                Spacer(minLength: 8)
+                if starting { ProgressView().controlSize(.small) }
+            }
+            .frame(minHeight: 44)
+            .contentShape(.rect)
+        }
+        .disabled(starting || tailnet.state == .starting)
     }
 }

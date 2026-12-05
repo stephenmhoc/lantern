@@ -16,7 +16,7 @@ label="$PRODUCT_BUNDLE_IDENTIFIER.bridge"
 plist="$contents/Library/LaunchAgents/$label.plist"
 mkdir -p "$contents/MacOS" "$contents/Library/LaunchAgents"
 
-# Only Apple silicon serves, so only arm64 is built.
+# Only Apple silicon serves, so only arm64 is built. Pure Go (tsnet included): about 21 MB.
 (cd "$SRCROOT/Bridge" && CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o "$bridge" .)
 if [ -n "${EXPANDED_CODE_SIGN_IDENTITY:-}" ]; then
   stamp=--timestamp=none; [ "$CONFIGURATION" = Release ] && stamp=--timestamp
@@ -51,9 +51,14 @@ case "$PRODUCT_BUNDLE_IDENTIFIER" in
   *.dev)
     # The bridge's own folder is the installed Lantern's. A launchd plist can't say "~", and a
     # Debug build only runs on the Mac that built it, so this one names the folder outright.
-    # It uses the Splash already serving on :8000 instead of starting a second Inkling.
+    # It uses the Splash already serving on :8000 instead of starting a second model, unless
+    # LANTERN_DEV_UPSTREAM=none: then it runs its own Splash on :11481 (switching, downloads).
     /usr/libexec/PlistBuddy -c "Add :EnvironmentVariables dict" \
-      -c "Add :EnvironmentVariables:LANTERN_BRIDGE_DIR string $HOME/Library/Application Support/Lantern Dev/Bridge" \
-      -c "Add :EnvironmentVariables:LANTERN_BRIDGE_UPSTREAM string ${LANTERN_DEV_UPSTREAM:-http://127.0.0.1:8000}" "$plist"
+      -c "Add :EnvironmentVariables:LANTERN_BRIDGE_DIR string $HOME/Library/Application Support/Lantern Dev/Bridge" "$plist"
+    if [ "${LANTERN_DEV_UPSTREAM:-}" = none ]; then
+      /usr/libexec/PlistBuddy -c "Add :EnvironmentVariables:LANTERN_SPLASH_PORT string 11481" "$plist"
+    else
+      /usr/libexec/PlistBuddy -c "Add :EnvironmentVariables:LANTERN_BRIDGE_UPSTREAM string ${LANTERN_DEV_UPSTREAM:-http://127.0.0.1:8000}" "$plist"
+    fi
     ;;
 esac

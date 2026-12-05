@@ -16,15 +16,20 @@ import (
 // folder, which only this user can open. Nothing here is reachable from the network.
 //
 //	GET    /status                 name, port, fingerprint, addresses, splash (with the drafter),
-//	                               models, devices, tailscale, pairing_code (expiry only)
+//	                               models, catalog, devices, tailnet, proxy (while connected),
+//	                               pairing_code (expiry only)
 //	POST   /pairing                a QR code's link → {link, expires}
 //	POST   /pairing/code           a new code to type, replacing any → {code: "ABCD-EFGH", expires}
 //	GET    /pairing/code           the code showing now → {code, expires}, or 404
 //	DELETE /pairing/code           stop showing it
-//	GET    /tailscale              {configured, client_id, tag, last_error, last_minted, host, ips}
-//	PUT    /tailscale              {client_id, client_secret}: checked with Tailscale, then kept
-//	DELETE /tailscale              forget the OAuth client
+//	GET    /models                 the catalog (as devices see it)
+//	POST   /models/select          {id}: switch Splash to it; "" stops serving
+//	POST   /models/download        {id}
+//	POST   /models/cancel-download {id}
+//	POST   /splash/install         install or update Splash with Homebrew (409 without it)
 //	POST   /splash/restart         try starting Splash again now (after an update, or giving up)
+//	POST   /tailnet/login          start signing in to Tailscale → tailnet status, with auth_url
+//	POST   /tailnet/logout         sign out and forget the tailnet
 //	DELETE /devices/{id}           unpair a device
 //	POST   /devices/{id}/name      {name}
 //	PUT    /name                   {name}
@@ -45,7 +50,7 @@ func shortSocketPath(dir string) string {
 	return full
 }
 
-func (b *bridge) serveAdmin(ctx context.Context, restartSplash chan<- struct{}) error {
+func (b *bridge) serveAdmin(ctx context.Context) error {
 	path := socketPath(b.dir)
 	_ = os.Remove(path)
 	listener, err := net.Listen("unix", shortSocketPath(b.dir))
@@ -54,7 +59,7 @@ func (b *bridge) serveAdmin(ctx context.Context, restartSplash chan<- struct{}) 
 	}
 	_ = os.Chmod(path, 0o600)
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /status", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, b.status(r.Context())) })
+	mux.HandleFunc("GET /status", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, b.status()) })
 	mux.HandleFunc("POST /pairing", func(w http.ResponseWriter, r *http.Request) {
 		o := b.devices.newOffer()
 		writeJSON(w, map[string]any{"link": b.pairingLink(o), "expires": o.expires})
@@ -75,34 +80,32 @@ func (b *bridge) serveAdmin(ctx context.Context, restartSplash chan<- struct{}) 
 		b.devices.clearCode()
 		w.WriteHeader(http.StatusNoContent)
 	})
-	mux.HandleFunc("GET /tailscale", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, b.tailscale.status()) })
-	mux.HandleFunc("PUT /tailscale", func(w http.ResponseWriter, r *http.Request) {
-		var c tailscaleClient
-		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&c); err != nil {
-			apiError(w, http.StatusBadRequest, "Send {client_id, client_secret}.")
+	mux.HandleFunc("GET /models", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, b.catalog()) })
+	mux.HandleFunc("POST /models/select", func(w http.ResponseWriter, r *http.Request) { b.selectModel(w, r, true) })
+	mux.HandleFunc("POST /models/download", b.downloadModel)
+	mux.HandleFunc("POST /models/cancel-download", b.cancelDownload)
+	mux.HandleFunc("POST /splash/install", func(w http.ResponseWriter, r *http.Request) {
+		if b.splash.adopted {
+			apiErrorCode(w, http.StatusConflict, "cannot_switch", "This bridge uses a Splash it didn't start.", nil)
 			return
 		}
-		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
-		defer cancel()
-		if err := b.tailscale.set(ctx, c); err != nil {
-			apiError(w, http.StatusBadRequest, err.Error())
+		if err := b.splash.install(); err != nil {
+			apiErrorCode(w, http.StatusConflict, "no_homebrew", err.Error(), nil)
 			return
 		}
-		writeJSON(w, b.tailscale.status())
+		w.WriteHeader(http.StatusAccepted)
 	})
-	mux.HandleFunc("DELETE /tailscale", func(w http.ResponseWriter, r *http.Request) {
-		if err := b.tailscale.clear(); err != nil {
+	mux.HandleFunc("POST /splash/restart", func(w http.ResponseWriter, r *http.Request) {
+		b.splash.poke()
+		w.WriteHeader(http.StatusAccepted)
+	})
+	mux.HandleFunc("POST /tailnet/login", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, b.tailnet.login(r.Context())) })
+	mux.HandleFunc("POST /tailnet/logout", func(w http.ResponseWriter, r *http.Request) {
+		if err := b.tailnet.logout(r.Context()); err != nil {
 			apiError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
-	})
-	mux.HandleFunc("POST /splash/restart", func(w http.ResponseWriter, r *http.Request) {
-		select {
-		case restartSplash <- struct{}{}:
-		default:
-		}
-		w.WriteHeader(http.StatusAccepted)
 	})
 	mux.HandleFunc("DELETE /devices/{id}", func(w http.ResponseWriter, r *http.Request) {
 		if err := b.devices.revoke(r.PathValue("id")); err != nil {
@@ -142,31 +145,29 @@ func (b *bridge) serveAdmin(ctx context.Context, restartSplash chan<- struct{}) 
 }
 
 type status struct {
-	Name        string          `json:"name"`
-	Version     string          `json:"version"`
-	Port        int             `json:"port"`
-	Fingerprint string          `json:"fingerprint"`
-	Addresses   []string        `json:"addresses"`
-	Splash      splashStatus    `json:"splash"`
-	Models      []model         `json:"models"`
-	Devices     []device        `json:"devices"`
-	Tailscale   tailscaleStatus `json:"tailscale"`
+	Name        string        `json:"name"`
+	Version     string        `json:"version"`
+	Port        int           `json:"port"`
+	Fingerprint string        `json:"fingerprint"`
+	Addresses   []string      `json:"addresses"`
+	Splash      splashStatus  `json:"splash"`
+	Models      []model       `json:"models"`
+	Catalog     catalog       `json:"catalog"`
+	Devices     []device      `json:"devices"`
+	Tailnet     tailnetStatus `json:"tailnet"`
+	Proxy       *proxyInfo    `json:"proxy,omitempty"` // the tailnet proxy, while connected
 	// When the code to type stops working, while one shows (the code itself: GET /pairing/code).
 	PairingCodeExpires *time.Time `json:"pairing_code_expires,omitempty"`
 }
 
-func (b *bridge) status(ctx context.Context) status {
+func (b *bridge) status() status {
 	s := status{
 		Name: b.name(), Version: version, Port: b.port(), Fingerprint: b.identity.fingerprint,
 		Addresses: nonNil(b.addresses()), Splash: b.splash.snapshot(), Models: []model{},
-		Devices: nonNil(b.devices.list()), Tailscale: b.tailscale.status(),
+		Catalog: b.catalog(), Devices: nonNil(b.devices.list()), Tailnet: b.tailnet.status(), Proxy: b.tailnet.proxyInfo(),
 	}
-	if s.Splash.State == splashReady {
-		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		defer cancel()
-		if models, err := (&server{b: b}).upstreamModels(ctx); err == nil {
-			s.Models = models
-		}
+	if served := b.splash.servedModels(); served != nil {
+		s.Models = served
 	}
 	if _, expires, ok := b.devices.currentCode(); ok {
 		s.PairingCodeExpires = &expires

@@ -212,7 +212,7 @@ struct CompareView: View {
             let others = list.indices.filter { $0 != current }
             guard let ai = others.last(where: { list[$0].metrics?.compareID == running.id }) ?? others.last else { return nil }
             let mode = engine.live?.mode ?? running.next?.mode ?? .mac
-            var title = conversation.modelTitle  // the chat is on B's model and thinking while B runs
+            var title = engine.live?.modelTitle ?? running.next.map(ModelSelection.shared.title(of:)) ?? conversation.modelTitle
             if conversation.thinking != .off { title += " · Thinking" }
             let b = Answer(content: "", title: title, mode: mode, index: nil, isRunning: true)
             return Pair(a: answer(list[ai], index: ai), b: b, question: question, canAct: false)

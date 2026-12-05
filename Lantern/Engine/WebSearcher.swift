@@ -98,6 +98,14 @@ nonisolated enum WebSearcher {
         Keychain.read(service: service, account: account).flatMap { $0.isEmpty ? nil : $0 }
     }
 
+    /// The stored key as Settings shows it: "tvly-••••••••a1B2" (its prefix, if it has Tavily's,
+    /// then eight dots and its last four characters). Nil without one.
+    static var maskedKey: String? {
+        guard let key = storedKey else { return nil }
+        let prefix = key.hasPrefix("tvly-") ? "tvly-" : ""
+        return prefix + String(repeating: "•", count: 8) + String(key.suffix(4))
+    }
+
     /// Saves the key, or removes it when it's empty. It stays on this device: not synced.
     static func setKey(_ key: String) {
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)

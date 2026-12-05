@@ -2,34 +2,81 @@
 import CoreImage.CIFilterBuiltins
 import SwiftUI
 
-/// Settings' first sections on a Mac: what it does (`MacRole`). One that serves shows how Inkling
-/// is doing (Splash, through the bridge), pairs devices and lists them, and keeps the Tailscale
-/// client that lets them in from away; one that doesn't shows the Mac it uses.
-struct MacRoleSections: View {
-    @Environment(MacLink.self) private var mac
-    @AppStorage(MacRole.key) private var storedRole = ""
+/// Settings' sections on a Mac, after the model: this Mac (pairing devices with it, its helper in
+/// Login Items, Stop Serving), the devices paired with it, the other Mac it uses, and Tailscale.
+struct MacSections: View {
+    @Environment(Engine.self) private var engine
     @State private var server = MacServer.shared
-    @State private var switching: MacRole?
     @State private var unpairing: MacServer.PairedDevice?
+    @State private var problem: String?
 
-    private var role: MacRole? { MacRole(rawValue: storedRole) ?? MacRole.current }
+    private var serving: Bool { !(server.status?.catalog?.current ?? "").isEmpty }
 
     var body: some View {
         Group {
-            if role == .serve { serving } else { client }
-        }
-        .confirmationDialog(
-            switching == .client ? "Stop Serving Inkling?" : "Serve Inkling from This Mac?",
-            isPresented: Binding(get: { switching != nil }, set: { if !$0 { switching = nil } }),
-            titleVisibility: .visible, presenting: switching
-        ) { next in
-            Button(next == .client ? "Stop Serving" : "Serve Inkling") {
-                Task { await MacRole.choose(next, link: mac) }
+            Section {
+                NavigationLink(value: SettingsPage.pairDevice) {
+                    Label("Pair a Device…", systemImage: "qrcode")
+                }
+                .disabled(server.state != .running)
+                if server.state == .needsApproval {
+                    Button("Open Login Items…", systemImage: "gearshape") { server.openLoginItems() }
+                }
+                if serving {
+                    Button("Stop Serving", systemImage: "stop.circle") {
+                        Task {
+                            do { try await server.stopServing() } catch { problem = error.localizedDescription }
+                        }
+                    }
+                }
+                if let problem {
+                    Text(problem).font(.callout).foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("This Mac")
+            } footer: {
+                Text(footer)
             }
-        } message: { next in
-            Text(next == .client
-                 ? "Your iPhones and iPads can't use this Mac until it serves again. They stay paired."
-                 : "This Mac stops using \(mac.computerName) and runs Inkling itself, at login and while Lantern is closed.")
+
+            if MacServer.canServe || !server.devices.isEmpty {
+                Section {
+                    if server.devices.isEmpty {
+                        Text("None yet").foregroundStyle(.secondary)
+                    }
+                    ForEach(server.devices) { device in
+                        LabeledContent {
+                            Button("Unpair…") { unpairing = device }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(device.name)
+                                Text(Self.seen(device)).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                } header: {
+                    Text("Paired Devices")
+                }
+            }
+
+            Section {
+                NavigationLink(value: SettingsPage.mac) {
+                    LabeledContent {
+                        Text(engine.mac.isConfigured ? engine.mac.computerName : "Not Paired")
+                    } label: {
+                        Label("Another Mac", systemImage: "desktopcomputer")
+                    }
+                }
+            } footer: {
+                Text("Use the models another Mac runs, beside this Mac's own.")
+            }
+
+            Section {
+                TailscaleRows(tailnet: Tailnet.shared, route: engine.mac.route)
+            } header: {
+                Text("Away From Home")
+            } footer: {
+                Text("Signed in to Tailscale, this Mac reaches your other Macs from anywhere, and your devices reach it.")
+            }
         }
         .confirmationDialog(
             "Unpair \(unpairing?.name ?? "")?",
@@ -42,47 +89,10 @@ struct MacRoleSections: View {
         }
     }
 
-    // MARK: - Serving
-
-    @ViewBuilder private var serving: some View {
-        Section {
-            SplashRow(server: server)
-            if server.state == .needsApproval {
-                Button("Open Login Items…") { server.openLoginItems() }
-            }
-            NavigationLink("Pair a Device…", value: SettingsPage.pairDevice)
-                .disabled(server.state != .running)
-        } header: {
-            Text("This Mac")
-        } footer: {
-            Text(server.state == .needsApproval
-                 ? "Turn Lantern on in Login Items, and this Mac serves Inkling again."
-                 : "This Mac serves Inkling to itself and to the devices paired with it, even while Lantern is closed.")
-        }
-
-        Section {
-            if server.devices.isEmpty {
-                Text("None yet").foregroundStyle(.secondary)
-            }
-            ForEach(server.devices) { device in
-                LabeledContent {
-                    Button("Unpair…") { unpairing = device }
-                } label: {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(device.name)
-                        Text(Self.seen(device)).font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-            }
-        } header: {
-            Text("Paired Devices")
-        }
-
-        TailscaleSection(server: server)
-
-        Section {
-            Button("Use Another Mac Instead…") { switching = .client }
-        }
+    private var footer: String {
+        if server.state == .needsApproval { return "Turn Lantern on in Login Items, and this Mac runs its models again." }
+        if !MacServer.canServe { return MacServer.whyNot ?? "" }
+        return "This Mac runs its model for itself and the devices paired with it, even while Lantern is closed."
     }
 
     private static func seen(_ device: MacServer.PairedDevice) -> String {
@@ -90,30 +100,6 @@ struct MacRoleSections: View {
             return "Last used \(last.formatted(.relative(presentation: .named)))"
         }
         return "Paired \(device.paired.formatted(date: .abbreviated, time: .omitted))"
-    }
-
-    // MARK: - Using another Mac
-
-    @ViewBuilder private var client: some View {
-        Section {
-            NavigationLink(value: SettingsPage.mac) {
-                LabeledContent {
-                    Text(MacLink.isConfigured ? mac.computerName : "Not Paired")
-                } label: {
-                    Label("Mac", systemImage: "desktopcomputer")
-                }
-            }
-        } header: {
-            Text("Inkling")
-        } footer: {
-            Text("This Mac uses Inkling on a Mac that serves it, at home or over your tailnet.")
-        }
-        Section {
-            Button("Serve Inkling from This Mac Instead…") { switching = .serve }
-                .disabled(!MacRole.canServe)
-        } footer: {
-            if let why = MacRole.whyNot { Text(why) }
-        }
     }
 }
 
@@ -215,7 +201,7 @@ struct PairDeviceView: View {
                 .symbolEffect(.bounce, value: device.id)
                 .accessibilityHidden(true)
             Text("\(device.name) Is Paired").font(.title2.weight(.semibold))
-            Text("Its chats with Inkling are encrypted all the way to this Mac.")
+            Text("Its chats are encrypted all the way to this Mac.")
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.secondary)
             Button("Pair Another") { Task { await makeCode() } }
@@ -247,168 +233,6 @@ struct PairDeviceView: View {
         guard let output = filter.outputImage,
               let image = CIContext().createCGImage(output, from: output.extent) else { return nil }
         return UIImage(cgImage: image)
-    }
-}
-/// How Inkling is doing on this Mac, in a line: "Serving Inkling 2 Mini · drafter 2.4 tokens/step",
-/// starting, or why it isn't, with what fixes it (install or update Splash, or try again).
-private struct SplashRow: View {
-    let server: MacServer
-    @State private var restarting = false
-    @State private var copied = false
-
-    private var splash: MacServer.Splash? { server.status?.splash }
-
-    var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Circle().fill(color).frame(width: 8, height: 8).alignmentGuide(.firstTextBaseline) { $0[.bottom] - 1 }
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title)
-                if let detail {
-                    Text(detail).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
-                }
-                if let command {
-                    Text(command).font(.callout.monospaced()).textSelection(.enabled)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            if let command {
-                Button(copied ? "Copied" : "Copy") {
-                    UIPasteboard.general.string = command
-                    copied = true
-                }
-            }
-            if splash?.isFailed == true {
-                Button(command == nil ? "Restart" : "Try Again") {
-                    restarting = true
-                    Task {
-                        await server.restartSplash()
-                        restarting = false
-                    }
-                }
-                .disabled(restarting)
-            }
-        }
-        .accessibilityElement(children: .combine)
-    }
-
-    private var model: String { MacLink.displayName(splash?.model ?? "Inkling 2 Mini") }
-
-    private var title: String {
-        switch server.state {
-        case .needsApproval: return "Turned off in Login Items"
-        case .failed(let message): return message
-        case .off, .starting: return "Starting…"
-        case .running: break
-        }
-        guard let splash else { return "Starting…" }
-        if splash.isReady {
-            if let step = splash.drafter?.tokensPerStep, step > 0 {
-                return "Serving \(model) · drafter \(step.formatted(.number.precision(.fractionLength(1)))) tokens/step"
-            }
-            return "Serving \(model)"
-        }
-        if splash.isFailed {
-            if missing { return "Install Splash to serve Inkling" }
-            if outdated { return "Update Splash to serve Inkling" }
-            return "Inkling isn't running"
-        }
-        return "Starting \(model)…"
-    }
-
-    /// Why it failed, or what Splash is doing while it starts (the first start downloads Inkling).
-    private var detail: String? {
-        guard server.state == .running, let splash, !splash.isReady, !missing, !outdated,
-              let message = splash.message, !message.isEmpty, message != "The model is starting." else { return nil }
-        return message
-    }
-
-    private var missing: Bool { splash?.isFailed == true && splash?.message?.localizedCaseInsensitiveContains("isn't installed") == true }
-    private var outdated: Bool { splash?.isFailed == true && splash?.message?.localizedCaseInsensitiveContains("too old") == true }
-
-    private var command: String? {
-        missing ? "brew install incoai/tap/splash" : outdated ? "brew upgrade splash" : nil
-    }
-
-    private var color: Color {
-        guard server.state == .running, let splash else {
-            return server.state == .needsApproval || { if case .failed = server.state { true } else { false } }() ? .orange : .secondary
-        }
-        return splash.isReady ? .green : splash.isFailed ? .orange : .yellow
-    }
-}
-
-/// Away from home: a Tailscale OAuth client the bridge makes a one-time join key with for each
-/// device it pairs, so the device is on the tailnet (as `tag:lantern`) without signing in. The
-/// secret goes to the bridge and is never shown again.
-private struct TailscaleSection: View {
-    let server: MacServer
-    @State private var clientID = ""
-    @State private var secret = ""
-    @State private var saving = false
-    @State private var problem: String?
-    @State private var removing = false
-
-    private var tailscale: MacServer.Tailscale? { server.status?.tailscale }
-
-    var body: some View {
-        Section {
-            if let tailscale, tailscale.configured {
-                LabeledContent("OAuth Client") {
-                    Text(tailscale.clientId ?? "Set Up").textSelection(.enabled)
-                }
-                if let host = tailscale.host, !host.isEmpty {
-                    LabeledContent("This Mac", value: host)
-                }
-                if let error = tailscale.lastError, !error.isEmpty {
-                    Label(error, systemImage: "exclamationmark.triangle.fill")
-                        .symbolRenderingMode(.multicolor)
-                        .font(.callout)
-                }
-                Button("Remove Tailscale Client…", role: .destructive) { removing = true }
-            } else {
-                TextField("OAuth Client ID", text: $clientID)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                SecureField("Client Secret", text: $secret)
-                HStack {
-                    if let problem {
-                        Label(problem, systemImage: "exclamationmark.triangle.fill")
-                            .symbolRenderingMode(.multicolor)
-                            .font(.callout)
-                    }
-                    Spacer()
-                    if saving { ProgressView().controlSize(.small) }
-                    Button("Save", action: save)
-                        .disabled(saving || clientID.trimmingCharacters(in: .whitespaces).isEmpty || secret.isEmpty)
-                }
-            }
-        } header: {
-            Text("Away From Home")
-        } footer: {
-            Text("With a Tailscale OAuth client, each device you pair joins your tailnet by itself and reaches this Mac anywhere. The client needs the Auth Keys scope and the tag:lantern tag, which your tailnet policy must allow to reach this Mac on port \(String(server.status?.port ?? MacPairing.bridgePort)).")
-        }
-        .confirmationDialog("Remove the Tailscale client?", isPresented: $removing, titleVisibility: .visible) {
-            Button("Remove", role: .destructive) { Task { await server.forgetTailscale() } }
-        } message: {
-            Text("Devices already on your tailnet stay on it. Devices you pair from now on work on your home network only.")
-        }
-    }
-
-    private func save() {
-        saving = true
-        problem = nil
-        let id = clientID.trimmingCharacters(in: .whitespaces), key = secret
-        Task {
-            do {
-                try await server.setTailscale(clientID: id, secret: key)
-                clientID = ""
-                secret = ""
-            } catch {
-                problem = error.localizedDescription
-            }
-            saving = false
-        }
     }
 }
 #endif

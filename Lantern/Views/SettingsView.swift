@@ -18,7 +18,7 @@ struct SettingsStack: View {
             SettingsView()
                 .navigationDestination(for: SettingsPage.self) { page in
                     switch page {
-                    case .model: ModelSetupView(style: .page)
+                    case .model: ModelsView()
                     case .mac: ComputersView()
                     case .personalization: PersonalizationView()
                     case .pairDevice:
@@ -33,56 +33,103 @@ struct SettingsStack: View {
     }
 }
 
-/// Settings: the two models (this device's, the Mac's; on a Mac, what it does), the web search
-/// key, the instructions, and which build this is.
+/// Settings: the model that answers every chat, the Mac (on a Mac, what it runs and who it
+/// serves), the web search key, the instructions, and which build this is.
 struct SettingsView: View {
-    @Environment(MacLink.self) private var mac
+    @Environment(Engine.self) private var engine
     @Environment(ModelStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     @AppStorage(Engine.customPromptKey) private var customPrompt = ""
     @AppStorage(Engine.showStatsKey) private var showStats = false
-    /// The Tavily key as typed; saved to the Keychain as it changes.
-    @State private var searchKey = WebSearcher.storedKey ?? ""
+    @State private var selection = ModelSelection.shared
+    /// The stored Tavily key, masked; nil without one.
+    @State private var maskedKey = WebSearcher.maskedKey
+    /// A key being typed (no key yet, or Change Key…): saved on Save.
+    @State private var newKey = ""
+    @State private var changingKey = false
+    @FocusState private var keyFocused: Bool
     /// Whether iCloud is signed in, for the chats' sync (nil until known).
     @State private var iCloud: Bool?
 
     var body: some View {
         Form {
-            #if targetEnvironment(macCatalyst)
-            MacRoleSections()
-            #else
             Section {
                 NavigationLink(value: SettingsPage.model) {
                     LabeledContent {
                         Text(modelStatus).monospacedDigit()
                     } label: {
-                        Label(store.model.name, systemImage: Mode.device.symbol)
+                        Label(selection.title, systemImage: symbol)
                     }
                 }
+                #if !targetEnvironment(macCatalyst)
                 NavigationLink(value: SettingsPage.mac) {
                     LabeledContent {
-                        Text(MacLink.isConfigured ? mac.computerName : "Not Paired")
+                        Text(engine.mac.isConfigured ? engine.mac.computerName : "Not Paired")
                     } label: {
                         Label("Mac", systemImage: "desktopcomputer")
                     }
                 }
+                #endif
             } header: {
-                Text("Models")
+                Text("Model")
             } footer: {
-                Text("Lantern answers on this \(Device.name), with no connection needed. Pair your Mac to use its larger model too.")
+                Text("The model you pick answers every chat on this \(Device.name).")
             }
+
+            #if targetEnvironment(macCatalyst)
+            MacSections()
             #endif
 
             Section {
-                SecureField("Tavily API Key", text: $searchKey)
-                    .textContentType(.password)
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
-                    .onChange(of: searchKey) { _, key in WebSearcher.setKey(key) }
+                if let maskedKey, !changingKey {
+                    LabeledContent {
+                        Menu {
+                            Button("Change Key…", systemImage: "pencil") {
+                                changingKey = true
+                                keyFocused = true
+                            }
+                            Button("Remove Key", systemImage: "trash", role: .destructive) {
+                                WebSearcher.setKey("")
+                                self.maskedKey = nil
+                            }
+                        } label: {
+                            Text(maskedKey)
+                                .font(.body.monospaced())
+                                .foregroundStyle(Color(.secondaryLabel))
+                        }
+                        .menuStyle(.button)
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Tavily API key ending in \(maskedKey.suffix(4))")
+                        .accessibilityHint("Change or remove the key")
+                    } label: {
+                        Label("Tavily API Key", systemImage: "key")
+                    }
+                } else {
+                    HStack(spacing: 10) {
+                        SecureField("Tavily API Key", text: $newKey, prompt: Text(verbatim: "tvly-…"))
+                            .textContentType(.password)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                            .focused($keyFocused)
+                            .submitLabel(.done)
+                            .onSubmit(saveKey)
+                        if changingKey {
+                            Button("Cancel") {
+                                changingKey = false
+                                newKey = ""
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                        Button("Save", action: saveKey)
+                            .buttonStyle(.borderless)
+                            .fontWeight(.semibold)
+                            .disabled(newKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
             } header: {
                 Text("Web Search")
             } footer: {
-                Text("With your own key from [tavily.com](https://tavily.com), a chat can look things up: turn on Search the Web where you pick its model. Searches go from this \(Device.name) straight to Tavily, and the key stays on it.")
+                Text("With your own key from [tavily.com](https://tavily.com), a chat can look things up: turn on Search the Web in the chat's model menu. Searches go from this \(Device.name) straight to Tavily, and the key stays on it.")
             }
 
             Section {
@@ -132,13 +179,41 @@ struct SettingsView: View {
         .task { iCloud = await ChatStore.signedIn() }
     }
 
+    private func saveKey() {
+        let key = newKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return }
+        WebSearcher.setKey(key)
+        maskedKey = WebSearcher.maskedKey
+        newKey = ""
+        changingKey = false
+        keyFocused = false
+    }
+
+    private var symbol: String {
+        switch selection.place {
+        case .device: CatalogModel.deviceSymbol
+        case .pairedMac: "desktopcomputer"
+        case .thisMac: "laptopcomputer"
+        }
+    }
+
+    /// "Ready", "Downloading 42%", "Loading", or what's wrong.
     private var modelStatus: String {
-        if store.isReady, !store.hasUpgrade { return "Ready" }
+        if let link = selection.link {
+            if link.loadingModel != nil { return "Loading" }
+            if let problem = link.problem {
+                if case .notDownloaded = problem { return "Not Downloaded" }
+                if case .downloading(_, let p) = problem { return p.map { "Downloading \(Int($0 * 100))%" } ?? "Waiting" }
+                return problem == .notPaired || problem == .unreachable ? "Not Reachable" : "Needs Attention"
+            }
+            return link.route.host == nil ? "" : "Ready"
+        }
         switch store.state {
+        case .ready: return "Ready"
         case .downloading(let p): return "Downloading \(Int(p * 100))%"
         case .paused: return "Paused"
         case .failed: return "Needs Attention"
-        default: return store.isReady ? "Update Available" : "Not Downloaded"
+        case .missing: return "Not Downloaded"
         }
     }
 

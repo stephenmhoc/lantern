@@ -4,9 +4,14 @@ import Network
 import Observation
 import os
 
-/// Inkling on the serving Mac, through its bridge (Splash behind it). The home network comes first
-/// (it works without the internet); the tailnet is the way in from elsewhere, through Lantern's own
-/// tailnet node or the Tailscale app's VPN, whichever answers first.
+/// A Mac's models, through its bridge (Splash behind it, serving one model at a time). The home
+/// network comes first (it works without the internet); the tailnet is the way in from elsewhere,
+/// through Lantern's own tailnet node (on a Mac, the bridge's) or the Tailscale app's VPN,
+/// whichever answers first.
+///
+/// One per pairing slot (`MacPairing.Slot`): `.paired`, the Mac this device uses, and on a Mac
+/// `.own`, its own bridge on 127.0.0.1 (no tailnet there). The statics (`lanHost`,
+/// `isConfigured`, `computerName`) mean the paired Mac.
 @Observable
 final class MacLink {
     enum Route: Hashable {
@@ -53,10 +58,13 @@ final class MacLink {
     final class Request {
         /// The route it went out on.
         let route: Route
+        /// The model that answered: the one asked for, or the Mac's own if it had switched.
+        let model: String
         fileprivate(set) var timings: Timings
 
-        fileprivate init(route: Route, timings: Timings) {
+        fileprivate init(route: Route, model: String, timings: Timings) {
             self.route = route
+            self.model = model
             self.timings = timings
         }
     }
@@ -84,26 +92,45 @@ final class MacLink {
         return words.joined(separator: " ")
     }
 
-    // Settings, edited with @AppStorage in ComputersView (Settings › On Your Computers).
-    /// `modelKey`: the model a new Mac chat uses: the one the Mac serves.
+    // The paired Mac's settings, edited with @AppStorage in ComputersView (Settings › Mac).
+    /// `modelKey`: the model the Mac served when last checked.
     nonisolated static let lanKey = "mac.lan", tailnetKey = "mac.tailnet", modelKey = "mac.model"
     /// The models the Mac listed last time, so the picker has them before the Mac is checked.
     private static let knownModelsKey = "mac.knownModels"
+
+    /// A slot's settings: its addresses (no tailnet for `.own`), the model it serves, the models it
+    /// listed, its name.
+    struct Keys {
+        let lan: String, tailnet: String?, model: String, knownModels: String, name: String
+
+        static func of(_ slot: MacPairing.Slot) -> Keys {
+            slot == .paired
+                ? Keys(lan: lanKey, tailnet: tailnetKey, model: modelKey, knownModels: knownModelsKey, name: computerNameKey)
+                : Keys(lan: "mac.own.lan", tailnet: nil, model: "mac.own.model", knownModels: "mac.own.knownModels", name: "mac.own.name")
+        }
+    }
     // The Mac Studio by its Bonjour and MagicDNS names, so a fresh install finds it with no setup.
     static let defaultLAN = "Stephens-Mac-Studio.local", defaultTailnet = "stephens-mac-studio.tail7b6e2.ts.net"
     /// A chat's limit when the Mac hasn't said its model's.
     static let defaultContext = 16384
 
-    let tailnet = Tailnet()
+    let slot: MacPairing.Slot
+    let keys: Keys
+    var tailnet: Tailnet { Tailnet.shared }
     private(set) var route: Route = .unknown
-    /// The Mac's models, from the last check (or the one before, until the Mac answers).
-    private(set) var models: [String] = UserDefaults.standard.stringArray(forKey: "mac.knownModels") ?? []
-    /// Why the Mac answered but can't serve yet (the bridge's 503: Splash starting, or its
-    /// failure), from the last check. Nil once it lists its model.
+    /// The models the Mac serves (one: Splash's), from the last check (or the one before, until
+    /// the Mac answers).
+    private(set) var models: [String]
+    /// Why the Mac answered but can't serve yet (a model loading, nothing picked, Splash failed),
+    /// from the last check. Nil once it serves a model.
     private(set) var notServing: String?
+    /// The bridge's catalog, from the last check. Nil until it answers, and from a bridge before
+    /// 0.3.0, which serves its one model and can't switch.
+    private(set) var catalog: BridgeAPI.Catalog?
+    /// The model the Mac serves (its id), kept from the last check.
+    private(set) var modelName: String
 
     private var defaults: UserDefaults { .standard }
-    var modelName: String { defaults.string(forKey: Self.modelKey) ?? "" }
     /// The chat's limit: the model's context, as the Mac listed it.
     var contextLength: Int { contextLengths[modelName] ?? Self.defaultContext }
     @ObservationIgnored private var contextLengths: [String: Int] = [:]
@@ -120,7 +147,11 @@ final class MacLink {
     /// Bumped when the computer's addresses change, so a check begun before doesn't land after.
     @ObservationIgnored fileprivate var configuration = 0
 
-    init() {
+    init(slot: MacPairing.Slot = .paired) {
+        self.slot = slot
+        keys = Keys.of(slot)
+        models = UserDefaults.standard.stringArray(forKey: keys.knownModels) ?? []
+        modelName = UserDefaults.standard.string(forKey: keys.model) ?? ""
         pathMonitor.pathUpdateHandler = { [weak self] path in
             let summary = (path.status, path.availableInterfaces.map(\.type))
             Task { @MainActor in self?.networkChanged(summary) }
@@ -145,22 +176,23 @@ final class MacLink {
     @ObservationIgnored private var recheck: Task<Void, Never>?
 
     /// While Splash starts (or after it failed), asks again every few seconds, so the chat's
-    /// banner goes once Inkling is served.
+    /// banner goes once the model is served.
     private func recheckSoon() {
         guard recheck == nil else { return }
         recheck = Task {
             try? await Task.sleep(for: .seconds(4))
             recheck = nil
-            guard notServing != nil, !Task.isCancelled else { return }
+            let downloading = catalog?.models.contains(where: { $0.state == "downloading" }) == true
+            guard notServing != nil || downloading, !Task.isCancelled else { return }
             routeIsStale = true
             await resolve()
         }
     }
 
     /// Finds the Mac ahead of a question (a chat opened, typing started) if it isn't known or the
-    /// network changed, so sending doesn't wait for it. Splash keeps Inkling loaded: nothing to warm.
+    /// network changed, so sending doesn't wait for it. Splash keeps its model loaded: nothing to warm.
     func prepare() {
-        guard route.host == nil || routeIsStale, resolving == nil, MacLink.isConfigured else { return }
+        guard route.host == nil || routeIsStale, resolving == nil, isConfigured else { return }
         Task { await resolve() }
     }
 
@@ -180,14 +212,15 @@ final class MacLink {
         if route.host == nil { route = .checking }
         routeIsStale = false
         let generation = configuration
-        let lan = Self.normalized(defaults.string(forKey: Self.lanKey) ?? Self.defaultLAN)
-        let tail = Self.normalized(defaults.string(forKey: Self.tailnetKey) ?? Self.defaultTailnet)
+        let lan = Self.normalized(lanHost)
+        let tail = Self.normalized(tailnetHost)
         let tailnet = tailnet
+        let slot = slot
         var tailViaApp = false
         typealias Listing = Served
         enum Probe { case lan(Listing?), tail(Listing?, viaApp: Bool), graceOver }
         let (l, t): (Listing?, Listing?) = await withTaskGroup(of: Probe.self) { group in
-            group.addTask { .lan(await Self.listing(lan)) }
+            group.addTask { .lan(await Self.listing(lan, slot: slot)) }
             group.addTask {
                 // Lantern's own tailnet node starts at launch: give it a moment rather than probing
                 // without it. Only this probe waits, so the home network (which works with the
@@ -240,30 +273,47 @@ final class MacLink {
         }
         // The addresses changed while this check was out: the check that follows has the say.
         guard generation == configuration else { return route }
-        var listing = Served(models: [], notServing: nil)
         if let lan, let l {
             route = .lan(lan)
-            listing = l
+            apply(l)
         } else if let tail, let t {
             route = .tailnet(tail, viaApp: tailViaApp)
-            listing = t
+            apply(t)
         } else {
             route = .unreachable
-        }
-        notServing = listing.notServing
-        if notServing != nil { recheckSoon() }
-        models = listing.models.map(\.name)
-        if !listing.models.isEmpty {
-            capabilityCache = Dictionary(listing.models.map { ($0.name, $0.capabilities) }, uniquingKeysWith: { a, _ in a })
-            for m in listing.models { contextLengths[m.name] = m.contextLength }
-        }
-        if !models.isEmpty { defaults.set(models, forKey: Self.knownModelsKey) }
-        // The Mac serves one model (Splash's): it's the one new chats use.
-        if !models.isEmpty, !models.contains(modelName) {
-            let pick = models.first { $0.localizedCaseInsensitiveContains("inkling") } ?? models[0]
-            defaults.set(pick, forKey: Self.modelKey)
+            apply(Served(models: [], notServing: nil))
         }
         return route
+    }
+
+    /// Takes in what the Mac said: its catalog (or, from an older bridge, its one model), the
+    /// model it serves, and why it serves none.
+    func apply(_ listing: Served) {
+        if listing.catalog != catalog { catalog = listing.catalog }
+        if notServing != listing.notServing { notServing = listing.notServing }
+        if notServing != nil || catalog?.models.contains(where: { $0.state == "downloading" }) == true { recheckSoon() }
+        let served = listing.models.map(\.name)
+        if models != served { models = served }
+        if !listing.models.isEmpty {
+            for m in listing.models {
+                capabilityCache[m.name] = m.capabilities
+                contextLengths[m.name] = m.contextLength
+            }
+        }
+        if !models.isEmpty { defaults.set(models, forKey: keys.knownModels) }
+        // The Mac serves one model (Splash's): it's the one that answers.
+        let current = catalog.map { $0.current ?? "" } ?? models.first
+        if let current, current != modelName, route.host != nil {
+            modelName = current
+            defaults.set(current, forKey: keys.model)
+        }
+        // The Mac signed in to its tailnet since pairing: its address there is the way in from away.
+        if let address = catalog?.tailnetAddress, !address.isEmpty, let key = keys.tailnet,
+           defaults.string(forKey: key) != address {
+            defaults.set(address, forKey: key)
+            routeIsStale = true
+        }
+        ModelSelection.shared.linkChanged()
     }
 
     static func normalized(_ host: String) -> String? {
@@ -275,16 +325,72 @@ final class MacLink {
         return h
     }
 
-    /// The Mac's models and what each can do (the bridge's `/v1/models`); none, with the reason,
-    /// while Splash starts or after it failed (503); nil if the host doesn't answer.
-    static func listing(_ host: String?, session: URLSession = MacPairing.session, timeout: TimeInterval = 2.5) async -> Served? {
-        guard let host, var request = MacPairing.request(host, "/v1/models", timeout: timeout) else { return nil }
+    /// The Mac's catalog (`/lantern/v1/models`): the model it serves and what it can do, or why it
+    /// serves none. A bridge before 0.3.0 has no catalog (404): its `/v1/models` instead, with
+    /// the reason while Splash starts or after it failed (503). Nil if the host doesn't answer.
+    static func listing(
+        _ host: String?, session: URLSession? = nil, timeout: TimeInterval = 2.5, slot: MacPairing.Slot = .paired
+    ) async -> Served? {
+        let session = session ?? MacPairing.session(slot)
+        guard let host, var request = MacPairing.request(host, "/lantern/v1/models", timeout: timeout, slot: slot) else { return nil }
         request.cachePolicy = .reloadIgnoringLocalCacheData
         let answer: (Data, URLResponse)
         do { answer = try await session.data(for: request) } catch {
-            if MacPairing.isUntrusted(error) { refusal.withLock { $0 = .untrusted } }
-            // Not paired: the bridge's own certificate can't be trusted yet, so nothing was sent.
-            else if !MacPairing.isPaired, MacPairing.isCertificateError(error) { refusal.withLock { $0 = .notPaired } }
+            noteRefusal(error, slot: slot)
+            return nil
+        }
+        let code = (answer.1 as? HTTPURLResponse)?.statusCode
+        if code == 401 { refusal.withLock { $0 = .notPaired } }
+        if code == 200, let catalog = try? BridgeAPI.decoder.decode(BridgeAPI.Catalog.self, from: answer.0) {
+            refusal.withLock { $0 = nil }
+            return served(catalog)
+        }
+        guard code == 404 else { return nil }
+        return await oldListing(host, session: session, timeout: timeout, slot: slot)
+    }
+
+    private static func noteRefusal(_ error: Error, slot: MacPairing.Slot) {
+        if MacPairing.isUntrusted(error, slot: slot) { refusal.withLock { $0 = .untrusted } }
+        // Not paired: the bridge's own certificate can't be trusted yet, so nothing was sent.
+        else if !MacPairing.isPaired(slot), MacPairing.isCertificateError(error) { refusal.withLock { $0 = .notPaired } }
+    }
+
+    /// What a catalog says the Mac serves, and why it serves nothing.
+    static func served(_ catalog: BridgeAPI.Catalog) -> Served {
+        let serving = catalog.models.filter { $0.state == "serving" }
+        var why: String?
+        if serving.isEmpty {
+            let name = catalog.name ?? "The Mac"
+            if let current = catalog.currentModel {
+                switch current.state {
+                case "loading": why = "\(current.name) is starting."
+                case "failed": why = current.message ?? "\(current.name) couldn't start."
+                case "downloading", "not_installed": why = "\(current.name) isn't downloaded on \(name) yet."
+                case "unsupported": why = current.message ?? "\(current.name) needs a newer Splash."
+                default: why = "\(current.name) is starting."
+                }
+            } else {
+                switch catalog.splash?.state {
+                case "missing": why = "Splash isn't installed on \(name)."
+                case "outdated": why = "Splash on \(name) needs an update."
+                case "installing": why = "\(name) is installing Splash."
+                case "failed": why = catalog.splash?.message ?? "Splash failed on \(name)."
+                default: why = "\(name) isn't running a model."
+                }
+            }
+        }
+        return Served(
+            models: serving.map { ServedModel(name: $0.id, contextLength: $0.contextLength, capabilities: $0.capabilities) },
+            notServing: why, catalog: catalog)
+    }
+
+    /// A bridge before 0.3.0: the OpenAI list of its one model.
+    private static func oldListing(_ host: String, session: URLSession, timeout: TimeInterval, slot: MacPairing.Slot) async -> Served? {
+        guard var request = MacPairing.request(host, "/v1/models", timeout: timeout, slot: slot) else { return nil }
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        let answer: (Data, URLResponse)
+        do { answer = try await session.data(for: request) } catch {
+            noteRefusal(error, slot: slot)
             return nil
         }
         let code = (answer.1 as? HTTPURLResponse)?.statusCode
@@ -328,11 +434,23 @@ final class MacLink {
             if messages.last?.hasImages == true { throw MacError.noVision(model) }
             messages = messages.map(\.withoutImages)
         }
-        let tools = search && model.isEmpty == false ? await canUseTools(model) : false
+        var model = model
+        var tools = search && model.isEmpty == false ? await canUseTools(model) : false
         let turns = BridgeAPI.messages(messages)
-        let metrics = ConnectMetrics()
-        let (first, _) = try await open(turns, tools: tools, thinking: thinking, model: model, metrics: metrics, retry: true)
-        let request = Request(route: route, timings: timings)  // after `open`, which may have re-resolved
+        var metrics = ConnectMetrics()
+        let first: URLSession.AsyncBytes
+        do {
+            (first, _) = try await open(turns, tools: tools, thinking: thinking, model: model, metrics: metrics, retry: true)
+        } catch MacError.modelChanged {
+            // Another device switched the Mac to another model: that one answers, once.
+            await resolve()
+            guard !modelName.isEmpty, modelName != model else { throw MacError.noModel }
+            model = modelName
+            tools = search ? await canUseTools(model) : false
+            metrics = ConnectMetrics()
+            (first, _) = try await open(turns, tools: tools, thinking: thinking, model: model, metrics: metrics, retry: true)
+        }
+        let request = Request(route: route, model: model, timings: timings)  // after `open`, which may have re-resolved
         let stream = AsyncThrowingStream<Generation, Error> { continuation in
             let task = Task {
                 do {
@@ -412,7 +530,7 @@ final class MacLink {
                         try Task.checkCancellation()
                         sent = .now
                         (bytes, _) = try await self.open(
-                            turns, tools: rounds < Self.searchRounds, thinking: thinking, model: model,
+                            turns, tools: rounds < Self.searchRounds, thinking: thinking, model: request.model,
                             metrics: ConnectMetrics(), retry: true)
                     }
                     continuation.finish()
@@ -434,9 +552,9 @@ final class MacLink {
     nonisolated static let searchRounds = 3
 
     /// Where requests go on the current route: through Lantern's tailnet node when that's the route.
-    fileprivate var session: URLSession {
-        if case .tailnet(_, viaApp: false) = route { return tailnet.session ?? MacPairing.session }
-        return MacPairing.session
+    var session: URLSession {
+        if slot == .paired, case .tailnet(_, viaApp: false) = route { return tailnet.session ?? MacPairing.session(slot) }
+        return MacPairing.session(slot)
     }
 
     /// Whether a model can see images, as the bridge listed it. A model it didn't list counts as without.
@@ -447,7 +565,7 @@ final class MacLink {
     private func open(
         _ turns: [BridgeAPI.Message], tools: Bool, thinking: Thinking, model: String, metrics: ConnectMetrics, retry: Bool
     ) async throws -> (URLSession.AsyncBytes, URLResponse) {
-        guard let host = route.host, var request = MacPairing.request(host, "/v1/chat/completions", timeout: 120) else {  // between bytes, not overall
+        guard let host = route.host, var request = MacPairing.request(host, "/v1/chat/completions", timeout: 120, slot: slot) else {  // between bytes, not overall
             throw Self.refusal.withLock { $0 } ?? MacError.unreachable
         }
         guard !model.isEmpty else { throw MacError.noModel }
@@ -467,7 +585,9 @@ final class MacLink {
                 // The bridge and the model server explain themselves in a small JSON body.
                 var body = Data()
                 for try await byte in bytes.prefix(4096) { body.append(byte) }
-                let message = (try? JSONDecoder().decode(BridgeAPI.ErrorBody.self, from: body))?.message
+                let error = try? JSONDecoder().decode(BridgeAPI.ErrorBody.self, from: body)
+                let message = error?.message
+                if code == 409, error?.code == "model_changed" { throw MacError.modelChanged(error?.detail?.model ?? "") }
                 if code == 400, effort != nil, message?.localizedCaseInsensitiveContains("reason") == true
                     || message?.localizedCaseInsensitiveContains("think") == true {
                     cannotThink.insert(model)  // not a thinking model: ask again without it, once
@@ -476,7 +596,7 @@ final class MacLink {
                 throw MacError.http(code, model: model, message: message)
             }
             return (bytes, response)
-        } catch let error as URLError where MacPairing.isUntrusted(error) {
+        } catch let error as URLError where MacPairing.isUntrusted(error, slot: slot) {
             throw MacError.untrusted  // never retried: it isn't the paired computer
         } catch let error as URLError where error.code != .cancelled && retry {
             await resolve()
@@ -497,10 +617,12 @@ final class MacLink {
         var capabilities: Set<String> = []
     }
 
-    /// What `/v1/models` said: the models, or none and why (`notServing`, the bridge's 503).
+    /// What the Mac said: the models it serves, or none and why (`notServing`), and its catalog
+    /// (nil from a bridge before 0.3.0).
     nonisolated struct Served: Sendable {
         var models: [ServedModel]
         var notServing: String?
+        var catalog: BridgeAPI.Catalog? = nil
     }
 
 }
@@ -516,14 +638,24 @@ extension MacLink {
 
     static var lanHost: String { UserDefaults.standard.string(forKey: lanKey) ?? defaultLAN }
     static var tailnetHost: String { UserDefaults.standard.string(forKey: tailnetKey) ?? defaultTailnet }
-    /// Whether there is a computer at all: "Remove Computer" leaves both addresses empty.
+    /// Whether there is a paired Mac at all: "Unpair" leaves both addresses empty.
     static var isConfigured: Bool { MacPairing.isPaired && (normalized(lanHost) != nil || normalized(tailnetHost) != nil) }
 
     /// "Mac Studio": the stored name, else one from the home-network or tailnet host.
     static var computerName: String {
         computerName(stored: UserDefaults.standard.string(forKey: computerNameKey), lan: lanHost, tailnet: tailnetHost)
     }
-    var computerName: String { Self.computerName }
+
+    /// This slot's addresses and name.
+    var lanHost: String { slot == .paired ? Self.lanHost : defaults.string(forKey: keys.lan) ?? "" }
+    var tailnetHost: String { slot == .paired ? Self.tailnetHost : "" }
+    var isConfigured: Bool {
+        MacPairing.isPaired(slot) && (Self.normalized(lanHost) != nil || Self.normalized(tailnetHost) != nil)
+    }
+    var computerName: String {
+        if slot == .own { return "This Mac" }
+        return catalog?.name.flatMap { $0.isEmpty ? nil : $0 } ?? Self.computerName
+    }
 
     nonisolated static func computerName(stored: String?, lan: String, tailnet: String) -> String {
         if let stored = stored?.trimmingCharacters(in: .whitespaces), !stored.isEmpty { return stored }
@@ -584,39 +716,43 @@ extension MacLink {
 
     /// Saves the computer's addresses and name; the route is checked again before it's next used.
     func configure(name: String?, lan: String, tailnet: String) {
-        defaults.set(lan.trimmingCharacters(in: .whitespaces), forKey: Self.lanKey)
-        defaults.set(tailnet.trimmingCharacters(in: .whitespaces), forKey: Self.tailnetKey)
+        defaults.set(lan.trimmingCharacters(in: .whitespaces), forKey: keys.lan)
+        if let key = keys.tailnet { defaults.set(tailnet.trimmingCharacters(in: .whitespaces), forKey: key) }
         if let name, !name.trimmingCharacters(in: .whitespaces).isEmpty {
-            defaults.set(name.trimmingCharacters(in: .whitespaces), forKey: Self.computerNameKey)
+            defaults.set(name.trimmingCharacters(in: .whitespaces), forKey: keys.name)
         } else {
-            defaults.removeObject(forKey: Self.computerNameKey)
+            defaults.removeObject(forKey: keys.name)
         }
         configuration += 1
         resolving = nil
         route = .unknown
         routeIsStale = true
         notServing = nil
+        catalog = nil
         capabilityCache = [:]
         cannotThink = []
+        ModelSelection.shared.linkChanged()
     }
 
-    /// Forgets the computer: no addresses, no name, no models. Chats already on it keep their model.
+    /// Forgets the computer: no addresses, no name, no models.
     func removeComputer() {
-        MacPairing.forget()
+        MacPairing.forget(slot)
         configure(name: nil, lan: "", tailnet: "")
         models = []
-        defaults.removeObject(forKey: "mac.knownModels")
+        modelName = ""
+        defaults.removeObject(forKey: keys.knownModels)
+        defaults.removeObject(forKey: keys.model)
     }
 
     /// The bridge on the current route and what it serves: "Lantern Bridge 0.2.0 · Splash 1.7.3".
     func bridgeVersion() async -> String? {
         guard let host = route.host else { return nil }
-        return await Self.version(host, session: session)
+        return await Self.version(host, session: session, slot: slot)
     }
 
     /// The bridge's version and Splash's at a host, or nil if nothing answers there.
-    static func version(_ host: String?, session: URLSession = MacPairing.session, timeout: TimeInterval = 2.5) async -> String? {
-        guard let host, var request = MacPairing.request(host, "/lantern/v1/info", timeout: timeout) else { return nil }
+    static func version(_ host: String?, session: URLSession, timeout: TimeInterval = 2.5, slot: MacPairing.Slot = .paired) async -> String? {
+        guard let host, var request = MacPairing.request(host, "/lantern/v1/info", timeout: timeout, slot: slot) else { return nil }
         request.cachePolicy = .reloadIgnoringLocalCacheData
         guard let (data, response) = try? await session.data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200,
@@ -629,7 +765,7 @@ extension MacLink {
     /// asked for again for a model it didn't have.
     func capabilities(of model: String) async -> Set<String>? {
         if let known = capabilityCache[model] { return known }
-        guard let host = route.host, let listing = await Self.listing(host, session: session) else { return nil }
+        guard let host = route.host, let listing = await Self.listing(host, session: session, slot: slot) else { return nil }
         for m in listing.models { capabilityCache[m.name] = m.capabilities }
         return capabilityCache[model]
     }
@@ -637,6 +773,10 @@ extension MacLink {
 
 nonisolated enum MacError: LocalizedError {
     case unreachable, noModel, http(Int, model: String, message: String?), server(String), noVision(String)
+    /// The Mac serves another model now (another device switched it): the one it names.
+    case modelChanged(String)
+    /// The bridge turned a request down, in its own words (switching or downloading a model).
+    case refused(String)
     /// The computer turned down the access key, or answered with a certificate other than the paired one.
     case notPaired, untrusted
     /// The bridge answered but Splash isn't serving: starting (an empty or "starting" message),
@@ -645,8 +785,10 @@ nonisolated enum MacError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .unreachable: "Can't reach the Mac over the home network or the tailnet. Check that it's on and serving Inkling."
-        case .noModel: "The Mac isn't serving a model yet."
+        case .unreachable: "Can't reach the Mac over the home network or the tailnet. Check that it's on and Lantern is running there."
+        case .noModel: "The Mac isn't running a model. Pick one in Settings › Model."
+        case .refused(let message): message
+        case .modelChanged(let model): "The Mac switched to \(MacLink.displayName(model)). Try again."
         case .http(404, let model, _):
             "The Mac doesn't serve \(MacLink.displayName(model)) any more."
         case .http(400, _, let message): "The Mac couldn't use this request: \(message ?? "bad request")."
@@ -673,15 +815,15 @@ nonisolated enum MacError: LocalizedError {
     }
 
     static func notServingText(_ message: String) -> String {
-        isStarting(message) ? "The Mac is starting Inkling. Try again in a moment."
-            : "Inkling isn't running on the Mac: \(message)"
+        isStarting(message) ? (message.isEmpty ? "The Mac is starting the model. Try again in a moment." : "\(message) Try again in a moment.")
+            : "The model isn't running on the Mac: \(message)"
     }
 
     var kind: ReplyErrorKind {
         switch self {
         case .unreachable: .macUnreachable
-        case .noModel, .http(404, _, _): .macNoModel
-        case .http, .server, .noVision, .notPaired, .untrusted, .notServing: .macFailed
+        case .noModel, .http(404, _, _), .modelChanged: .macNoModel
+        case .http, .server, .noVision, .notPaired, .untrusted, .notServing, .refused: .macFailed
         }
     }
 }
