@@ -22,7 +22,7 @@ on:
         description: 'Version number (for example, 2.0.1)'
         required: true
       release_notes:
-        description: 'What changed, for the update window (HTML or plain text)'
+        description: 'What changed, for the update window (Markdown)'
         required: false
 
 permissions:
@@ -282,10 +282,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_NOTES: ${{ github.event.inputs.release_notes }}
         run: |
-          # The update window shows what changed (release-notes/<version>.md), as HTML.
+          # The update window shows what changed (release-notes/<version>.md) as Markdown: Sparkle
+          # can't show HTML notes in a Catalyst app (it shows the tags as text).
           if [ -z "$RELEASE_NOTES" ]; then
-            RELEASE_NOTES=$(scripts/release-notes.sh --changes "$VERSION" \
-              | gh api markdown -F text=@- -f mode=gfm 2>/dev/null || echo "<p>Lantern $VERSION.</p>")
+            RELEASE_NOTES=$(scripts/release-notes.sh --changes "$VERSION")
           fi
           NOTES="$RELEASE_NOTES"
           cat > build/appcast.xml <<EOF
@@ -300,7 +300,7 @@ jobs:
                 <title>Lantern $VERSION</title>
                 <sparkle:version>$BUILD_NUMBER</sparkle:version>
                 <sparkle:shortVersionString>$VERSION</sparkle:shortVersionString>
-                <description><![CDATA[$NOTES]]></description>
+                <description sparkle:format="markdown"><![CDATA[$NOTES]]></description>
                 <pubDate>$(date -u +"%a, %d %b %Y %H:%M:%S +0000")</pubDate>
                 <enclosure url="https://github.com/$RELEASES_REPO/releases/download/$TAG/Lantern-$VERSION.zip" sparkle:edSignature="$SIGNATURE" length="$ZIP_SIZE" type="application/octet-stream" />
                 <sparkle:minimumSystemVersion>$MIN_MACOS</sparkle:minimumSystemVersion>
