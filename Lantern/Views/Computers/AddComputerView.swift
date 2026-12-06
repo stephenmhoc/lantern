@@ -10,7 +10,9 @@ struct AddComputerView: View {
     @Environment(\.openURL) private var openURL
     @Environment(\.colorScheme) private var colorScheme
     @State private var browser = BridgeBrowser()
-    @State private var pairing: PairingSheet.Request?
+    /// Held by `ComputersView`, which presents the sheet: this page is replaced by the paired Mac's
+    /// the moment pairing succeeds, and a sheet presented from here was left with no way to close.
+    @Binding var pairing: PairingSheet.Request?
     @State private var pasteProblem: String?
     @State private var code = ""
     @FocusState private var codeFocused: Bool
@@ -126,12 +128,6 @@ struct AddComputerView: View {
             pairWithCode()
         }
         #endif
-        .sheet(item: $pairing) { request in
-            switch request {
-            case .link(let offer): PairingSheet(offer: offer, mac: mac)
-            case .code(let code, let bridges): PairingSheet(code: code, bridges: bridges, mac: mac)
-            }
-        }
     }
 
     /// Lantern's own tailnet node, for reaching the Mac away from home without the Tailscale app.

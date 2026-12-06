@@ -11,6 +11,7 @@ struct ComputersView: View {
     @AppStorage(MacLink.tailnetKey) private var tailnetHost = MacLink.defaultTailnet
     @AppStorage(MacLink.computerNameKey) private var storedName = ""
     @State private var confirmingRemove = false
+    @State private var pairing: PairingSheet.Request?
 
     /// A Mac is set up once this device is paired with its bridge.
     private var configured: Bool {
@@ -20,7 +21,14 @@ struct ComputersView: View {
 
     var body: some View {
         Group {
-            if configured { page } else { AddComputerView() }
+            if configured { page } else { AddComputerView(pairing: $pairing) }
+        }
+        // Here, not on AddComputerView: that page goes as soon as pairing succeeds.
+        .sheet(item: $pairing) { request in
+            switch request {
+            case .link(let offer): PairingSheet(offer: offer, mac: mac)
+            case .code(let code, let bridges): PairingSheet(code: code, bridges: bridges, mac: mac)
+            }
         }
         .navigationTitle(Device.isMac ? "Another Mac" : "Connections")
         .navigationBarTitleDisplayMode(.inline)

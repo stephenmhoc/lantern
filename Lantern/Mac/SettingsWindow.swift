@@ -114,20 +114,14 @@ struct SettingsWindowView: View {
                 .contentMargins(.top, 18, for: .scrollContent)  // clear of the header's rule
                 .toolbar(.hidden, for: .navigationBar)  // the tab names it, in the window's title
                 .navigationDestination(for: SettingsPage.self) { page in
-                    // A pushed page: its title, and a back button that says where it goes.
+                    // A pushed page: our own header row, back button and title, spaced clear of
+                    // the rule (the system bar sat flush against it).
                     page.view
-                        .contentMargins(.top, 18, for: .scrollContent)
-                        .navigationBarBackButtonHidden()
-                        .toolbar {
-                            ToolbarItem(placement: .topBarLeading) {
-                                Button { if !path.wrappedValue.isEmpty { path.wrappedValue.removeLast() } } label: {
-                                    // One text with the chevron in it: a toolbar shows a Label's or a
-                                    // stack's icon alone.
-                                    Text("\(Image(systemName: "chevron.left")) \(tab.title)")
-                                }
-                                .help("Back to \(tab.title)")
-                                .accessibilityLabel("Back to \(tab.title)")
-                                .keyboardShortcut("[", modifiers: .command)
+                        .toolbar(.hidden, for: .navigationBar)
+                        .contentMargins(.top, 8, for: .scrollContent)
+                        .safeAreaInset(edge: .top, spacing: 0) {
+                            PushedHeader(title: page.title, back: tab.title) {
+                                if !path.wrappedValue.isEmpty { path.wrappedValue.removeLast() }
                             }
                         }
                 }
@@ -135,6 +129,34 @@ struct SettingsWindowView: View {
         .id(tab)  // a stack of its own per tab
         .overlay(alignment: .top) { HeaderBand() }
         .background(SceneReader { window.attach($0) })
+    }
+}
+
+/// A pushed page's header: "‹ General" (or the tab it's in) on the left, the page's title in the
+/// middle, with room above it under the window's rule.
+private struct PushedHeader: View {
+    let title: String
+    let back: String
+    let action: () -> Void
+
+    var body: some View {
+        ZStack {
+            Text(title).font(.headline)
+            HStack {
+                Button(action: action) {
+                    Label(back, systemImage: "chevron.left").labelStyle(.titleAndIcon)
+                }
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+                .help("Back to \(back)")
+                .accessibilityLabel("Back to \(back)")
+                .keyboardShortcut("[", modifiers: .command)
+                Spacer()
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 14)
+        .padding(.bottom, 6)
     }
 }
 

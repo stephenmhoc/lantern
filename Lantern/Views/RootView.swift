@@ -815,11 +815,13 @@ struct DoneButton: View {
 
     var body: some View {
         Button(action: action) {
-            if #available(iOS 26, *) {
-                Text(title).modifier(ProminentLabel())
-            } else {
-                Text(title)
-            }
+            // Black only on the Mac, where the confirm button is filled amber. On iPhone and iPad
+            // it's clear glass, where black was unreadable in dark mode (2.1.6).
+            #if targetEnvironment(macCatalyst)
+            Text(title).modifier(ProminentLabel())
+            #else
+            Text(title)
+            #endif
         }
     }
 }
