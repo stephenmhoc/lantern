@@ -10,8 +10,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
+	"time"
 )
 
 // Downloads: the only way a model gets onto this Mac (serving never downloads: it starts with
@@ -20,7 +22,12 @@ import (
 //	python3 -u install/models.py --model <id> [--draft-model <d>] prepare --json-progress
 //
 // which prints {"event": "download", "repo", "done", "total"} per repository as it goes, then
-// {"event": "prepared"} or {"event": "error", "message"}. It runs beside the serving Splash.
+// {"event": "prepared"} or {"event": "error", "message"}. It runs beside the serving Splash: it
+// fetches files and asks the engine only for its light checks (model-check of the configuration,
+// vision-check of the vision tower), never loading the model. Should an installer ever start the
+// engine for anything else (loading the model to convert or warm it), the job is frozen (SIGSTOP),
+// the Splash serving stops, and the job goes on (SIGCONT): two models are never in memory at
+// once. Serving starts again when the job ends.
 type downloadJob struct {
 	id          string
 	done, total int64 // over every repository so far
@@ -150,8 +157,10 @@ func (s *splash) runDownload(job *downloadJob, libexec string) {
 	s.mu.Lock()
 	life := s.life
 	s.mu.Unlock()
+	defer s.unpause(job.id) // after stop is closed: the guard pauses nothing once it is
 	stop := make(chan struct{})
 	defer close(stop)
+	go s.guardDownload(job.id, cmd.Process.Pid, stop)
 	go func() {
 		select {
 		case <-life.Done(): // the bridge is stopping
@@ -230,4 +239,81 @@ func (s *splash) finishDownload(job *downloadJob, failure string) {
 	d.mu.Unlock()
 	s.noteUnsupported(job.id, failure)
 	s.poke()
+}
+
+// The engine's checks an installer may run beside the serving Splash: none loads the model.
+var lightEngineCommands = []string{"model-check", "vision-check", "families", "device-check", "--version", "version"}
+
+// heavyEngine says whether a command line runs Splash's engine (…/engine/splash) for anything but
+// its light checks.
+func heavyEngine(command string) bool {
+	f := strings.Fields(command)
+	for i, a := range f {
+		if strings.HasSuffix(a, "/engine/splash") {
+			return i+1 >= len(f) || !slices.Contains(lightEngineCommands, f[i+1])
+		}
+	}
+	return false
+}
+
+// guardDownload watches a download's processes (group pgid) until stop: an engine that would
+// load a model pauses serving first (above).
+func (s *splash) guardDownload(id string, pgid int, stop <-chan struct{}) {
+	tick := time.NewTicker(300 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-tick.C:
+		}
+		procs := listProcs()
+		heavy := false
+		for _, pid := range tree(procs, []int{pgid}, []int{pgid}) {
+			for _, p := range procs {
+				if p.pid == pid && heavyEngine(p.command) {
+					heavy = true
+				}
+			}
+		}
+		if !heavy {
+			continue
+		}
+		_ = syscall.Kill(-pgid, syscall.SIGSTOP)
+		s.mu.Lock()
+		select {
+		case <-stop: // it ended meanwhile
+			s.mu.Unlock()
+			return
+		default:
+		}
+		s.pausedFor = id
+		s.stopServingLocked()
+		s.mu.Unlock()
+		log.Printf("download: %s loads a model: serving paused until it's done", id)
+		s.waitServeStopped()
+		_ = syscall.Kill(-pgid, syscall.SIGCONT)
+		return
+	}
+}
+
+// unpause lets the run loop serve again once id's download, which paused it, has ended.
+func (s *splash) unpause(id string) {
+	s.mu.Lock()
+	paused := s.pausedFor == id
+	if paused {
+		s.pausedFor = ""
+	}
+	s.mu.Unlock()
+	if paused {
+		log.Printf("download: %s done: serving again", id)
+		s.poke()
+	}
+}
+
+// pausedForDownload is the download that paused serving, or "".
+func (s *splash) pausedForDownload() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pausedFor
 }

@@ -43,7 +43,7 @@ extension MacLink {
                 bytes: m.downloadBytes, isCurrent: m.current ?? (m.id == catalog.current),
                 isDownloaded: m.installed ?? ["serving", "loading", "installed"].contains(m.state))
             row.updatesSplash = updates
-            if m.state == "downloading", let message = m.message, !message.isEmpty { row.note = message }
+            if m.state == "downloading" || m.phase != nil, let message = m.message, !message.isEmpty { row.note = message }
             return row
         }
     }
@@ -176,6 +176,14 @@ extension MacLink {
     var loadingModel: String? {
         guard let current = catalog?.currentModel, current.state == "loading" else { return nil }
         return current.name
+    }
+
+    /// What the Mac is doing while it starts the model: "Unloading Inkling 2 Mini…", then
+    /// "Loading Qwen 4 35B-A3B…" (a bridge before 0.3.2: "Loading <name>…").
+    var loadingText: String? {
+        guard let current = catalog?.currentModel, current.state == "loading" else { return nil }
+        if let message = current.message, !message.isEmpty { return message }
+        return "Loading \(current.name)…"
     }
 
     var canSwitch: Bool { catalog?.canSwitch ?? false }

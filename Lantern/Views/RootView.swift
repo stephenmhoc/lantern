@@ -10,6 +10,8 @@ struct RootView: View {
     @Environment(ModelStore.self) private var store
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.displayScale) private var displayScale
     @Environment(\.openWindow) private var openWindow
     @Query(sort: \Conversation.lastActive, order: .reverse) private var conversations: [Conversation]
     @State private var selection: Conversation?
@@ -74,7 +76,7 @@ struct RootView: View {
             if shown != nil { UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil) }
         }
         .sheet(item: $sheet) { content(for: $0) }
-        .sheet(item: $pairing) { PairingSheet(offer: $0) }
+        .sheet(item: $pairing) { PairingSheet(offer: $0, mac: engine.mac) }
         .alert("Rename Chat", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
             TextField("Title", text: $renameText)
             Button("Rename") { rename() }
@@ -251,20 +253,30 @@ struct RootView: View {
                     }
                 }
 
+                // Darker in dark mode, where the chat behind is already near black.
                 Color.black
-                    .opacity(0.3 * shown / width)
+                    .opacity((colorScheme == .dark ? 0.5 : 0.3) * shown / width)
                     .ignoresSafeArea()
                     .allowsHitTesting(drawerOpen)
                     .onTapGesture { setDrawer(false) }
                     .gesture(drawerGesture(width: width))
                     .accessibilityHidden(true)
 
+                // A surface of its own over the chat, as the system's sheets are: the elevated
+                // background (dark grey in dark mode, not the chat's black), a hairline edge, and a
+                // shadow that reads on both.
                 sidebar
-                    .background(Color(.systemBackground).ignoresSafeArea())
+                    .background(Color(.drawerBackground).ignoresSafeArea())
                     .frame(width: width)
                     // Rounded at the right, out to the screen's top and bottom edges.
                     .mask { UnevenRoundedRectangle(bottomTrailingRadius: 24, topTrailingRadius: 24).ignoresSafeArea() }
-                    .shadow(color: .black.opacity(shown > 0 ? 0.15 : 0), radius: 12)
+                    .overlay {
+                        UnevenRoundedRectangle(bottomTrailingRadius: 24, topTrailingRadius: 24)
+                            .strokeBorder(Color(.separator), lineWidth: 1 / displayScale)
+                            .ignoresSafeArea()
+                            .allowsHitTesting(false)
+                    }
+                    .shadow(color: .black.opacity(shown > 0 ? (colorScheme == .dark ? 0.6 : 0.18) : 0), radius: 18, x: 4)
                     .offset(x: shown - width)
                     .accessibilityHidden(!drawerOpen)
                     .accessibilityAddTraits(.isModal)
@@ -815,5 +827,13 @@ private struct InWindow: UIViewRepresentable {
             super.didMoveToWindow()
             changed?(window != nil)
         }
+    }
+}
+
+extension UIColor {
+    /// The iPhone's side panel: white in light mode (over the dimmed chat), the elevated grey in
+    /// dark mode, where the chat behind is black.
+    static let drawerBackground = UIColor { traits in
+        traits.userInterfaceStyle == .dark ? .secondarySystemBackground : .systemBackground
     }
 }

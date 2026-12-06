@@ -15,7 +15,8 @@ import UIKit
 ///   `answermenu` also opens and closes the last answer's ⋯ menu, printing `MENU` lines;
 ///   `composer` types in the message box, `composerstop` shows its Stop.
 ///   `settings` is the root on iPhone and iPad (the General tab on the Mac), `modelpage` Models,
-///   `mac` Connections; the Mac also takes `othermac` (Connections › Another Mac).
+///   `mac` Connections; the Mac also takes `othermac` (Connections › Another Mac), and
+///   `pairsheet` (the same, then the pairing sheet for a typed code, as Pair does: the 2.1.4 crash).
 ///   `sidebarhidden` opens with the sidebar hidden; `sidebarstress` hides and shows it 40 times,
 ///   resizing the window and changing chats, printing `STRESS` lines and `STRESS done` (the AppKit toolbar crash);
 ///   `sidebarframes` hides and shows it once, printing the sidebar buttons every 5 ms (`FRAME` lines).
@@ -103,7 +104,7 @@ enum DebugLaunch {
             case "settings": hooks.settings(nil)
             case "general": hooks.settings(.general)
             case "mac": hooks.settings(.connections)
-            case "othermac": hooks.settings(.otherMac)
+            case "othermac", "pairsheet": hooks.settings(.otherMac)  // pairsheet: AddComputerView presents it
             case "modelpage": hooks.settings(.models)
             case "personalization": hooks.settings(.personalization)
             case "sidebar": hooks.sidebar()

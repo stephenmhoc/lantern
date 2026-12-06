@@ -69,24 +69,46 @@ splash serve --model <id> --draft-model <drafter> --offline
              --host 127.0.0.1 --port 11480 --idle-release off --no-webui
 ```
 
-(`splashArgs`). A current model that isn't installed leaves Splash idle. Picking another model
-stops the Splash serving (SIGINT, then SIGKILL after 15 s) and starts the new one at once; until
-it's ready, chats get 503 "Qwen 4 35B-A3B is starting." The bridge waits for `/ready`, and
-restarts Splash when it exits: after 2 s, doubling to 5 minutes; when Splash gives up (exit 69)
-straight to 5 minutes, with its `error:` line as the status message. A Splash left running by a
-bridge that crashed (`splash.pid`) is stopped before a new one starts. Splash refuses to start
-while another Splash serves the same port, so the bridge has its own (11480).
+(`splashArgs`). A current model that isn't installed leaves Splash idle. Until the model is
+ready, chats get 503 "Qwen 4 35B-A3B is starting." The bridge waits for `/ready`, and restarts
+Splash when it exits: after 2 s, doubling to 5 minutes; when Splash gives up (exit 69) straight to
+5 minutes, with its `error:` line as the status message. Splash refuses to start while another
+Splash serves the same port, so the bridge has its own (11480).
+
+**One Splash, ever, and never two models in memory** (`procs.go`). `splash serve` is a Python
+launcher that holds the port and starts the native engine as its child (`libexec/engine/splash
+serve-native <model>`, no `--port`), which holds the model's memory. The bridge starts it in a
+process group of its own, with `SPLASH_APP_PID` set to the bridge's pid (Splash stops itself if
+the bridge dies), and stops it as a tree: SIGINT to the group once, up to 20 s (longer than the
+15 s Splash gives its engine), then SIGKILL, and it's stopped only when the launcher, the engine
+and every other descendant have exited. Only the run loop starts Splash, one start at a time:
+picking another model, Stop Serving and an install each stop the Splash serving and the loop
+starts the next only after that. While it stops, the current model is `loading` with
+`phase: "unloading"` ("Unloading Inkling 2 Mini…"), then `"loading"` ("Loading Qwen 4
+35B-A3B…"). Before any start, and when the bridge starts, any Splash on its port it isn't running
+is stopped the same way: the one in `splash.pid` (JSON: the bridge, port, model, process group
+and the tree's pids, rewritten every few seconds; a bridge removes it only while it's its own),
+its engine even if its launcher has gone (by pid or process group), any `splash … --port
+<ours>`, and a Splash holding the port. A Splash on another port (the user's own on :8000) is
+never touched. On SIGTERM (launchd) the bridge stops Splash before it exits; the agent's
+`ExitTimeOut` is 60 s for that.
 
 **Downloads** are explicit, one at a time in the order asked, beside the serving Splash:
 `models.py --model <id> --draft-model <d> prepare --json-progress`, whose `download` events
 (`repo`, `done`, `total`) are summed into the model's progress; `prepared` ends it, `error` keeps
 its message on the model. Cancelling sends SIGINT; what was fetched stays in the Hub's cache.
 A finished download never switches the Mac, but a current model that wasn't installed starts.
+The installer fetches files and asks the engine only for light checks (`model-check`,
+`vision-check`, `families`: Splash 1.7.3 and 1.7.7 load no model). Should one ever start the
+engine for anything else, the bridge freezes the download (SIGSTOP), stops the Splash serving,
+lets it go on (SIGCONT), and serves again when it's done: the downloading model shows
+`phase: "preparing"` ("Preparing Qwen 4 35B-A3B… (Inkling 2 Mini is paused)"), the current one
+`phase: "paused"`.
 
 **Installing Splash**: `brew update`, then `brew install incoai/tap/splash` (missing) or `brew
 upgrade incoai/tap/splash` (installed: the newest, for models an older Splash can't serve), from
 `/opt/homebrew/bin/brew` or `/usr/local/bin/brew`, with `NONINTERACTIVE=1`. The Splash serving
-stops for it and starts again after. Its output goes to `install.log`; its last line is
+stops for it (all of it has exited before Homebrew runs) and starts again after. Its output goes to `install.log`; its last line is
 `splash.message` while it works, and a failure stays in `splash.install_error` until an install
 works.
 
@@ -104,7 +126,7 @@ install goes on. A Mac without the memory a model needs is never offered this: n
 `GET /lantern/v1/models` (and the admin `GET /models`, and `catalog` in the admin status):
 
 ```json
-{"name": "Mac Studio", "bridge": "0.3.1", "can_switch": true,
+{"name": "Mac Studio", "bridge": "0.3.2", "can_switch": true,
  "current": "unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M",
  "tailnet_address": "lantern-mac-studio.tail1234.ts.net:11443",
  "splash": {"state": "ready", "message": "", "version": "1.7.3", "homebrew": true},
@@ -131,7 +153,10 @@ install goes on. A Mac without the memory a model needs is never offered this: n
   `unsupported`: "Needs a Mac with 24 GB of memory (this one has 16 GB)."). `update_splash`
   (0.3.1 on; omitted when false): Splash is missing or too old for the model and Homebrew is
   here, so a download with `update_splash` installs or updates Splash first (above); a model
-  waiting for that is `downloading` with its message.
+  waiting for that is `downloading` with its message. `phase` (0.3.2 on; omitted otherwise):
+  `unloading` or `loading` on a `loading` model (the last Splash still exiting, then this one
+  starting), `preparing` on a download that paused serving, `paused` on the current model then,
+  `unloading` on the model whose Splash is stopping; `message` says it for people.
 - `current` is the picked model, even while it isn't installed (Splash idle), and `""` after
   Stop Serving. `can_switch` is false for an adopted Splash, whose catalog is just the model it
   lists. `tailnet_address` is omitted when the Mac is on no tailnet.

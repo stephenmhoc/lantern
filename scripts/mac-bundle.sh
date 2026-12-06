@@ -44,6 +44,10 @@ cat >"$plist" <<EOF
 	<true/>
 	<key>KeepAlive</key>
 	<true/>
+	<!-- Stopping, the bridge stops Splash and waits until it (its engine too) has exited: up to
+	     20 s, then SIGKILL and the wait for its memory. launchd's default 20 s would cut that short. -->
+	<key>ExitTimeOut</key>
+	<integer>60</integer>
 </dict>
 </plist>
 EOF

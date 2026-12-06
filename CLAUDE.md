@@ -66,7 +66,9 @@ Apple Intelligence only names chats (`ChatTitler`).
 - `Lantern/Mac` (Catalyst only): `MacServer`, `MacSettings`, `SettingsWindow` (a tab per part in a preference-style toolbar, the native one: on macOS 26+ AppKit puts each tab in its own glass platter; a band and rule under it; pushed pages get "‹ General" back), `MacUpdater`. `MacSupport/` is a bundle loaded at launch for AppKit and Sparkle (`MacSupportAPI`).
 - `Bridge/` (Go): runs Splash (one model at a time from its catalog, loopback only) and serves it
   to paired devices on :11443: switching models, explicit downloads, installing Splash with
-  Homebrew, and a tsnet node for the tailnet. `scripts/mac-bundle.sh` builds it into the Mac app with its LaunchAgent.
+  Homebrew, and a tsnet node for the tailnet. At most one Splash ever runs on its port, and a
+  switch starts the next only once the last (launcher and engine, its whole process group) has
+  exited (`procs.go`, Bridge/README.md "One Splash, ever"); `bridge-e2e.sh --fake` proves it. `scripts/mac-bundle.sh` builds it into the Mac app with its LaunchAgent.
 
 ## Commands
 
@@ -100,8 +102,8 @@ scripts/e2e.sh --mac    # the paired Mac, if the simulator is paired
 ```
 
 Debug launch arguments (`DebugLaunch.swift`): `-model e2b|e4b`, `-seedChats`,
-`-ui welcome|modelpage|settings|general|mac|othermac|personalization|sidebar|sidebarhidden|sidebarstress|sidebarframes|search:<text>|chat|picker|compare|comparepicker|answermenu|composer|composerstop`
-(`modelpage` is Models, `mac` Connections; `sidebarstress` hides and shows the sidebar 40 times, resizing and changing chats, and prints `STRESS done`;
+`-ui welcome|modelpage|settings|general|mac|othermac|pairsheet|personalization|sidebar|sidebarhidden|sidebarstress|sidebarframes|search:<text>|chat|picker|compare|comparepicker|answermenu|composer|composerstop`
+(`modelpage` is Models, `mac` Connections; `pairsheet` (the Mac) opens Connections › Another Mac and presents the pairing sheet for a typed code; `sidebarstress` hides and shows the sidebar 40 times, resizing and changing chats, and prints `STRESS done`;
 `sidebarframes` hides and shows it once, printing the sidebar buttons every 5 ms as `FRAME` lines;
 `answermenu` opens and closes the last answer's ⋯ menu and prints `MENU` lines; `composer` types in the message box, `composerstop` shows its Stop),
 `-testflight`, `-e2e [-mac]` (`-mac` picks the Mac for the run), `-pairCode <code> [-pairAt host:port@fingerprint]`.

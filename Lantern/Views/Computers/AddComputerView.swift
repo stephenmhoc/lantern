@@ -53,6 +53,12 @@ struct AddComputerView: View {
                         .font(.title3.monospaced())
                         .textInputAutocapitalization(.characters)
                         .autocorrectionDisabled()
+                        // Shown in capitals as typed: a Mac's keyboard ignores autocapitalization.
+                        // (Matching was never case-sensitive: `normalizedCode`.)
+                        .onChange(of: code) { _, typed in
+                            let upper = typed.uppercased()
+                            if upper != typed { code = upper }
+                        }
                         .focused($codeFocused)
                         .submitLabel(.go)
                         .onSubmit(pairWithCode)
@@ -109,10 +115,21 @@ struct AddComputerView: View {
         .onChange(of: Tailnet.shared.state) { _, state in
             if case .needsLogin(let url) = state { openURL(url) }
         }
+        #if DEBUG
+        .task {
+            // `-ui pairsheet`: a code typed in lower case (shown in capitals), then Pair: the
+            // pairing sheet for a typed code, as the 2.1.4 crash had it.
+            guard DebugLaunch.ui == "pairsheet", pairing == nil else { return }
+            try? await Task.sleep(for: .seconds(1))
+            code = "abcd-efgh"
+            try? await Task.sleep(for: .seconds(1))
+            pairWithCode()
+        }
+        #endif
         .sheet(item: $pairing) { request in
             switch request {
-            case .link(let offer): PairingSheet(offer: offer)
-            case .code(let code, let bridges): PairingSheet(code: code, bridges: bridges)
+            case .link(let offer): PairingSheet(offer: offer, mac: mac)
+            case .code(let code, let bridges): PairingSheet(code: code, bridges: bridges, mac: mac)
             }
         }
     }

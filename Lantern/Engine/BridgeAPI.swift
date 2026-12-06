@@ -74,6 +74,9 @@ nonisolated enum BridgeAPI {
             var installed: Bool?
             var current: Bool?
             var message: String?
+            /// What a loading or paused model waits for (bridge 0.3.2 on): unloading, loading,
+            /// preparing or paused; `message` says it ("Unloading Inkling 2 Mini…").
+            var phase: String?
             var progress: Double?
             var bytesDone: Int64?
             var bytesTotal: Int64?

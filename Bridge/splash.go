@@ -31,6 +31,10 @@ const (
 // once won't help, so the bridge waits longest before trying again.
 const splashGaveUp = 69
 
+// How long a Splash asked to stop (SIGINT) has before it's killed: longer than the 15 s Splash
+// itself gives its engine after SIGTERM, so it can stop its engine itself.
+const splashStopGrace = 20 * time.Second
+
 type splashState string
 
 const (
@@ -90,6 +94,13 @@ type splash struct {
 	unsupported map[string]string  // "<version> <model id>" → why that Splash can't serve it
 	installing  bool
 	installErr  string // how the last install failed, until one works
+	// A Splash being stopped (a switch, Stop Serving, an install, or one left running), and its
+	// model when known: the catalog says "Unloading Inkling 2 Mini…" until it has exited.
+	unloading      bool
+	unloadingModel string
+	// A download whose installer loads a model (download.go) pauses serving until it's done, so
+	// two models are never in memory at once: its id while it does.
+	pausedFor string
 	// Models to download once the install running now is done (a download asked for with
 	// update_splash: install.go), in the order asked.
 	afterInstall []string
@@ -188,7 +199,7 @@ func (s *splash) switchTo(id string) error {
 	defer s.poke()
 	defer s.mu.Unlock()
 	if s.cancelServe != nil && s.serving != id {
-		s.cancelServe() // whatever was stored, the Splash running serves another
+		s.stopServingLocked() // whatever was stored, the Splash running serves another
 	}
 	if s.status.Model == id {
 		return nil // the run loop looks again: one that failed tries now
@@ -204,6 +215,16 @@ func (s *splash) switchTo(id string) error {
 		s.setLocked(splashStarting, "")
 	}
 	return nil
+}
+
+// stopServingLocked stops the Splash serving: the run loop's serveOnce stops it, all of it, and
+// returns. Until then the catalog says it's unloading.
+func (s *splash) stopServingLocked() {
+	if s.cancelServe == nil {
+		return
+	}
+	s.unloading, s.unloadingModel = true, s.serving
+	s.cancelServe()
 }
 
 // locate finds `splash` (LANTERN_SPLASH_BIN, else the PATH and where Homebrew puts it), its
@@ -311,11 +332,14 @@ func (s *splash) run(ctx context.Context) {
 		s.watchAdopted(ctx)
 		return
 	}
+	// A Splash left on this port (a bridge that died, or the one this replaces) goes first, even
+	// when this bridge has nothing to serve: it holds a model's memory.
+	s.clearLeftovers()
 	backoff := 2 * time.Second
 	for ctx.Err() == nil {
 		var wait time.Duration // 0: until something changes
 		s.mu.Lock()
-		installing := s.installing
+		installing, paused := s.installing, s.pausedFor
 		s.mu.Unlock()
 		err := s.locate()
 		bin, _, _ := s.where()
@@ -340,11 +364,15 @@ func (s *splash) run(ctx context.Context) {
 				s.set(splashIdle, current.Name+" isn't downloaded.")
 				break
 			}
+			if paused != "" {
+				s.set(splashIdle, current.Name+" is paused while "+displayName(paused)+" is prepared.")
+				break
+			}
 			serveCtx, cancel := context.WithCancel(ctx)
 			s.mu.Lock()
 			// A switch, Stop Serving or an install since current was read had no Splash to
 			// cancel: look again rather than start the old model.
-			stale := s.installing || s.status.Model != current.ID
+			stale := s.installing || s.pausedFor != "" || s.status.Model != current.ID
 			if !stale {
 				s.cancelServe, s.serving = cancel, current.ID
 			}
@@ -359,6 +387,7 @@ func (s *splash) run(ctx context.Context) {
 			cancel()
 			s.mu.Lock()
 			s.cancelServe, s.serving = nil, ""
+			s.unloading, s.unloadingModel = false, "" // all of it has exited
 			s.mu.Unlock()
 			if ctx.Err() != nil {
 				return
@@ -396,8 +425,15 @@ func (s *splash) run(ctx context.Context) {
 }
 
 // serveOnce runs one `splash serve` of m until it exits or ctx ends, and says why it stopped.
+//
+// It's the only place Splash starts, called only from the run loop, so two never overlap: any
+// Splash left on the port is stopped first, and it returns only once the whole tree it started
+// (the launcher, its engine, anything else in its process group) has exited.
 func (s *splash) serveOnce(ctx context.Context, bin string, m catalogModel) (int, string) {
-	s.killLeftover()
+	s.clearLeftovers()
+	if ctx.Err() != nil {
+		return 0, "" // switched or stopped while the last one stopped
+	}
 	s.mu.Lock()
 	offline := s.libexec != "" // the installer says it's installed: never ask the Hub
 	if s.status.Model == m.ID {
@@ -414,22 +450,27 @@ func (s *splash) serveOnce(ctx context.Context, bin string, m catalogModel) (int
 	cmd := exec.Command(bin, args...)
 	cmd.Stdout = io.MultiWriter(logFile, tail)
 	cmd.Stderr = cmd.Stdout
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} // its workers stop with it
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} // a group of its own: its engine stops with it
+	// Splash stops itself when this process ends (as it does for its own app), so a bridge that
+	// dies without stopping it (SIGKILL, a crash) doesn't leave a model in memory.
+	cmd.Env = append(os.Environ(), "SPLASH_APP_PID="+strconv.Itoa(os.Getpid()))
 	if err := cmd.Start(); err != nil {
 		return 1, "Splash didn't start: " + err.Error()
 	}
-	pidPath := filepath.Join(s.dir, "splash.pid")
-	_ = writePrivate(pidPath, []byte(strconv.Itoa(cmd.Process.Pid)))
-	defer os.Remove(pidPath)
-	log.Printf("splash: started %s %s (pid %d)", bin, strings.Join(args, " "), cmd.Process.Pid)
+	pid := cmd.Process.Pid
+	s.writePidRecord(pid, m.ID)
+	defer s.removePidRecord(pid)
+	log.Printf("splash: started %s %s (pid %d)", bin, strings.Join(args, " "), pid)
 
 	exited := make(chan error, 1)
 	go func() { exited <- cmd.Wait() }()
 	ready := time.NewTicker(time.Second)
 	defer ready.Stop()
-	for {
+	for tick := 0; ; tick++ {
 		select {
 		case err := <-exited:
+			// The launcher has gone; anything it left (its engine) goes too, before a restart.
+			stopTree([]int{pid}, []int{pid}, splashStopGrace)
 			code := cmd.ProcessState.ExitCode()
 			message := tail.reason()
 			if message == "" && err != nil {
@@ -442,16 +483,17 @@ func (s *splash) serveOnce(ctx context.Context, bin string, m catalogModel) (int
 		case <-ready.C:
 			if st := s.snapshot(); st.State != splashReady && ctx.Err() == nil && s.probe(ctx) {
 				s.becameReady(ctx, m.ID)
+				s.writePidRecord(pid, m.ID) // its engine is running by now
+			} else if tick%5 == 0 {
+				s.writePidRecord(pid, m.ID)
 			}
 		case <-ctx.Done():
-			// As Ctrl+C would; then for good if it hasn't stopped in time.
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGINT)
-			select {
-			case <-exited:
-			case <-time.After(15 * time.Second):
-				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-				<-exited
-			}
+			// As Ctrl+C would; then for good if it hasn't stopped in time. Done only when the
+			// whole tree has exited and its memory is free.
+			s.setUnloading(m.ID, true)
+			stopTree([]int{pid}, []int{pid}, splashStopGrace)
+			<-exited
+			s.setUnloading("", false)
 			log.Printf("splash: stopped %s", m.ID)
 			return 0, ""
 		}
@@ -471,34 +513,6 @@ func (s *splash) becameReady(ctx context.Context, id string) {
 	if err == nil {
 		s.served = models
 	}
-}
-
-// killLeftover stops a Splash a bridge that died without stopping left behind, which would
-// otherwise hold the port.
-func (s *splash) killLeftover() {
-	data, err := os.ReadFile(filepath.Join(s.dir, "splash.pid"))
-	if err != nil {
-		return
-	}
-	pid, _ := strconv.Atoi(strings.TrimSpace(string(data)))
-	if pid <= 1 {
-		return
-	}
-	out, _ := exec.Command("/bin/ps", "-o", "command=", "-p", strconv.Itoa(pid)).Output()
-	if !strings.Contains(string(out), "splash") || !strings.Contains(string(out), "--port "+strconv.Itoa(s.port)) {
-		return
-	}
-	log.Printf("splash: stopping one left running (pid %d)", pid)
-	_ = syscall.Kill(-pid, syscall.SIGINT)
-	_ = syscall.Kill(pid, syscall.SIGINT)
-	for range 30 {
-		if syscall.Kill(pid, 0) != nil {
-			return
-		}
-		time.Sleep(500 * time.Millisecond)
-	}
-	_ = syscall.Kill(-pid, syscall.SIGKILL)
-	_ = syscall.Kill(pid, syscall.SIGKILL)
 }
 
 func (s *splash) watchAdopted(ctx context.Context) {

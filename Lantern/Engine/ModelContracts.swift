@@ -47,8 +47,10 @@ struct AvailableModel: Identifiable, Hashable, Sendable {
         case .ready:
             if place == .device { return [size, "Downloaded"].compactMap(\.self).joined(separator: " · ") }
             return "Running"
-        case .installed: return [size, "Downloaded"].compactMap(\.self).joined(separator: " · ")
-        case .loading: return "Loading…"
+        case .installed:
+            if let note { return note }  // "Paused while Qwen 4 35B-A3B is prepared."
+            return [size, "Downloaded"].compactMap(\.self).joined(separator: " · ")
+        case .loading: return note ?? "Loading…"  // "Unloading Inkling 2 Mini…", "Loading Qwen 4 35B-A3B…"
         case .notDownloaded:
             if updatesSplash { return [size, "Updates Splash first"].compactMap(\.self).joined(separator: " · ") }
             return size ?? "Not downloaded"

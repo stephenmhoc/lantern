@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 )
 
 // Installing Splash, from the Mac app's Install Splash or Update Splash: Homebrew, by its absolute
@@ -60,9 +61,7 @@ func (s *splash) install() error {
 	}
 	s.installing, s.installErr = true, ""
 	s.setLocked(splashInstalling, "Updating Homebrew…")
-	if s.cancelServe != nil {
-		s.cancelServe()
-	}
+	s.stopServingLocked()
 	go s.runInstall(brew, verb)
 	return nil
 }
@@ -102,6 +101,9 @@ func (s *splash) dropAfterInstall(id string) bool {
 }
 
 func (s *splash) runInstall(brew, verb string) {
+	// The Splash serving stops first, all of it, so Homebrew never replaces it under a running
+	// engine (and the run loop starts nothing until the install is done).
+	s.waitServeStopped()
 	failure := ""
 	logFile, err := os.OpenFile(filepath.Join(s.dir, "install.log"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
@@ -188,4 +190,17 @@ func (s *splash) brew(brew string, logFile io.Writer, args ...string) error {
 		return err
 	}
 	return nil
+}
+
+// waitServeStopped waits (up to a minute) until no Splash this bridge started is running.
+func (s *splash) waitServeStopped() {
+	for range 600 {
+		s.mu.Lock()
+		running := s.cancelServe != nil || s.unloading
+		s.mu.Unlock()
+		if !running {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }

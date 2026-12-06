@@ -5,13 +5,15 @@ import SwiftUI
 /// home (with Sign in with Tailscale when the Mac is on a tailnet and this device isn't).
 struct PairingSheet: View {
     let request: Request
-    @Environment(MacLink.self) private var mac
+    /// Passed in, not read from the environment: a sheet from the Mac's Settings window crashed
+    /// looking for it there (2.1.4).
+    let mac: MacLink
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @State private var phase: Phase = .pairing
 
-    init(offer: PairOffer) { request = .link(offer) }
-    init(code: String, bridges: [MacPairing.Advertised]) { request = .code(code, bridges) }
+    init(offer: PairOffer, mac: MacLink) { request = .link(offer); self.mac = mac }
+    init(code: String, bridges: [MacPairing.Advertised], mac: MacLink) { request = .code(code, bridges); self.mac = mac }
 
     enum Request: Identifiable {
         case link(PairOffer)

@@ -111,10 +111,12 @@ struct SettingsWindowView: View {
         let path = Binding(get: { window.paths[tab] ?? [] }, set: { window.paths[tab] = $0 })
         NavigationStack(path: path) {
             tab.view
+                .contentMargins(.top, 18, for: .scrollContent)  // clear of the header's rule
                 .toolbar(.hidden, for: .navigationBar)  // the tab names it, in the window's title
                 .navigationDestination(for: SettingsPage.self) { page in
                     // A pushed page: its title, and a back button that says where it goes.
                     page.view
+                        .contentMargins(.top, 18, for: .scrollContent)
                         .navigationBarBackButtonHidden()
                         .toolbar {
                             ToolbarItem(placement: .topBarLeading) {

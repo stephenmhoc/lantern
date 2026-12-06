@@ -186,17 +186,21 @@ const (
 )
 
 type catalogStatus struct {
-	ID            string     `json:"id"`
-	Name          string     `json:"name"`
-	State         modelState `json:"state"`
-	Installed     bool       `json:"installed"`
-	Current       bool       `json:"current"`
-	Message       string     `json:"message"`
-	Progress      *float64   `json:"progress,omitempty"`
-	BytesDone     int64      `json:"bytes_done,omitempty"`
-	BytesTotal    int64      `json:"bytes_total,omitempty"`
-	DownloadBytes int64      `json:"download_bytes,omitempty"`
-	MinMemoryGB   int        `json:"min_memory_gb,omitempty"`
+	ID        string     `json:"id"`
+	Name      string     `json:"name"`
+	State     modelState `json:"state"`
+	Installed bool       `json:"installed"`
+	Current   bool       `json:"current"`
+	Message   string     `json:"message"`
+	// What a loading or paused model is waiting for (0.3.2 on; omitted otherwise): "unloading"
+	// (the last model's Splash is still exiting), "loading", "preparing" (a download that paused
+	// serving) or "paused" (the current model, while one is prepared). Message says it for people.
+	Phase         string   `json:"phase,omitempty"`
+	Progress      *float64 `json:"progress,omitempty"`
+	BytesDone     int64    `json:"bytes_done,omitempty"`
+	BytesTotal    int64    `json:"bytes_total,omitempty"`
+	DownloadBytes int64    `json:"download_bytes,omitempty"`
+	MinMemoryGB   int      `json:"min_memory_gb,omitempty"`
 	// A download of it installs or updates Splash first, when asked with update_splash: Splash
 	// is missing or too old for it, and Homebrew is here.
 	UpdateSplash bool `json:"update_splash,omitempty"`
@@ -218,6 +222,8 @@ func (b *bridge) catalog() catalog {
 		Models:         []catalogStatus{},
 	}
 	served := s.servedModels()
+	unloading, unloadingModel := s.unloadingNow()
+	paused := s.pausedForDownload()
 	if s.adopted {
 		// Just what it lists: the bridge can't switch a Splash it didn't start.
 		for _, m := range served {
@@ -276,6 +282,21 @@ func (b *bridge) catalog() catalog {
 			if bin, _, _ := s.where(); bin == "" {
 				e.UpdateSplash = brewPath() != "" // no Splash yet: a download installs it first
 			}
+		}
+		switch {
+		case e.State == modelLoading && unloading:
+			e.Phase, e.Message = "unloading", unloadingText(unloadingModel)
+		case e.State == modelLoading:
+			e.Phase, e.Message = "loading", "Loading "+m.Name+"…"
+		case e.State == modelDownloading && m.ID == paused:
+			e.Phase, e.Message = "preparing", "Preparing "+m.Name+"…"
+			if st.Model != "" && st.Model != m.ID {
+				e.Message = "Preparing " + m.Name + "… (" + displayName(st.Model) + " is paused)"
+			}
+		case e.Current && paused != "" && m.ID != paused && e.State == modelInstalled:
+			e.Phase, e.Message = "paused", "Paused while "+displayName(paused)+" is prepared."
+		case unloading && m.ID == unloadingModel && e.State == modelInstalled:
+			e.Phase, e.Message = "unloading", unloadingText(m.ID)
 		}
 		c.Models = append(c.Models, e)
 	}

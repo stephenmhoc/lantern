@@ -11,8 +11,13 @@
 #      a model downloaded with progress, served, a model this Splash can't serve downloaded in one
 #      request (update_splash: Splash updated first; still too old; cancelled while it updates),
 #      Splash updated, a newer model downloaded (and a download cancelled), the Mac switched to
-#      it, the old model's id refused as model_changed, serving stopped; one Splash at a time
-#      throughout. Then a Mac with 16 GB: Qwen 4 refused for its memory, which no update fixes.
+#      it, the old model's id refused as model_changed, serving stopped. The stand-in is shaped
+#      like the real one (a launcher and its engine child, which ignores SIGINT for 2.5 s):
+#      switching shows Unloading then Loading, rapid switches, a switch during an update, a
+#      download whose installer loads a model (serving paused), the bridge SIGKILLed and started
+#      again, and an engine orphaned by its launcher; after each, exactly one Splash tree, and
+#      never one starting while any of another is alive. Then a Mac with 16 GB: Qwen 4 refused
+#      for its memory, which no update fixes.
 #
 #   scripts/bridge-e2e.sh            against Splash at BRIDGE_E2E_UPSTREAM (http://127.0.0.1:8000)
 #   scripts/bridge-e2e.sh --fake     only the stand-in run (2)
@@ -286,24 +291,36 @@ for repo, total in [(model.split(":")[0], 8000), (draft or "draft", 2000)]:
     for i in range(11):
         print(json.dumps({"event": "download", "repo": repo, "done": total * i // 10, "total": total}), flush=True)
         time.sleep(0.15)
+if os.path.exists("$FAKE/prepare-loads"):  # an installer that loads the model after downloading it
+    import subprocess; subprocess.run([sys.executable, "-I", "$FAKE/engine/splash", "serve-native", model, "--prepare"])
 os.makedirs(link, exist_ok=True)
 open(os.path.join(link, "model.json"), "w").write("{}")
 print(json.dumps({"event": "prepared", "outcome": "updated"}), flush=True)
 EOF
 
 cat >"$WORK/fake_splash.py" <<EOF
-# splash serve --model <id> ... --port <p>: ready after a moment; one at a time, or it says so.
-import json, os, signal, sys, time
+# splash serve --model <id> ... --port <p>: shaped like the real one, a launcher (which holds the
+# port) and its engine child (libexec/engine/splash serve-native, no --port, holding the "model").
+# Ready after a moment. On SIGINT or SIGTERM the launcher passes SIGTERM to the engine and exits at
+# once, without waiting for it (the worst a launcher can do), and the engine takes a few seconds
+# to go: a bridge that waits only for the launcher starts the next beside it. Any Splash process
+# still alive when another launcher starts is an overlap, written to overlap.
+import json, os, signal, subprocess, sys, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 args = sys.argv[1:]
 model, port = args[args.index("--model") + 1], int(args[args.index("--port") + 1])
 procs = "$FAKE/procs"
 for other in os.listdir(procs):
-    try: os.kill(int(other), 0); open("$FAKE/overlap", "a").write(f"{os.getpid()} started while {other} ran\n")
+    try: os.kill(int(other), 0); open("$FAKE/overlap", "a").write(f"{os.getpid()} started while {other} ({open(os.path.join(procs, other)).read()}) ran\n")
     except (OSError, ValueError): pass
-mine = os.path.join(procs, str(os.getpid())); open(mine, "w").write(model)
+mine = os.path.join(procs, str(os.getpid())); open(mine, "w").write("launcher " + model)
 open("$FAKE/serves.log", "a").write(" ".join(args) + "\n")
+# Its own pipes, as the real launcher gives it: it holds none of the bridge's.
+engine = subprocess.Popen([sys.executable, "-I", "$FAKE/engine/splash", "serve-native", model],
+                          stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 def bye(*a):
+    try: engine.send_signal(signal.SIGTERM)
+    except OSError: pass
     try: os.remove(mine)
     except OSError: pass
     os._exit(0)
@@ -328,9 +345,36 @@ class H(BaseHTTPRequestHandler):
 ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
 EOF
 
+# The engine: serve-native <model> [--prepare]. Ignores SIGINT and SIGTERM, then exits 2.5 s after
+# the first, as an engine giving its memory back does. With --prepare (an installer that loads the
+# model), it checks after a moment that no Splash is serving beside it, then exits.
+mkdir -p "$FAKE/engine"
+cat >"$FAKE/engine/splash" <<EOF
+import os, signal, sys, threading, time
+procs = "$FAKE/procs"
+mine = os.path.join(procs, str(os.getpid()))
+def leave(*a):
+    try: os.remove(mine)
+    except OSError: pass
+    os._exit(0)
+if "--prepare" in sys.argv:
+    time.sleep(1.5)  # the bridge freezes it here, stops serving, and lets it go on
+    for other in os.listdir(procs):
+        try: os.kill(int(other), 0); open("$FAKE/overlap", "a").write(f"a model loaded by a download while {other} ({open(os.path.join(procs, other)).read()}) ran\n")
+        except (OSError, ValueError): pass
+    time.sleep(0.5); sys.exit(0)
+open(mine, "w").write("engine " + sys.argv[2])
+going = []
+def slowly(*a):
+    if not going:
+        going.append(1); threading.Timer(2.5, leave).start()
+signal.signal(signal.SIGINT, slowly); signal.signal(signal.SIGTERM, slowly)
+while True: time.sleep(1)
+EOF
+
 cat >"$WORK/fake_client.py" <<'EOF'
-import glob, hashlib, http.client, json, os, shutil, socket, ssl, sys, time, urllib.parse
-DIR, PORT, FAKE = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+import glob, hashlib, http.client, json, os, shutil, signal, socket, ssl, subprocess, sys, time, urllib.parse
+DIR, PORT, FAKE, RESTART = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
 INK, Q4 = "unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M", "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M"
 failures = []
 def check(ok, what):
@@ -363,6 +407,34 @@ def wait(what, cond, seconds=30):
         time.sleep(0.1)
     check(False, f"{what} (last: splash {c['splash']}, models {[(m['name'], m['state'], m['message']) for m in c['models']]})")
     return c, seen
+def splash_procs():
+    """The stand-in Splash's processes now: (launchers, engines), each [(pid, ppid, pgid, model)]."""
+    out = subprocess.run(["ps", "-axww", "-o", "pid=,ppid=,pgid=,stat=,command="], capture_output=True, text=True).stdout
+    launchers, engines = [], []
+    for line in out.splitlines():
+        f = line.split()
+        if len(f) < 5 or f[3].startswith("Z") or FAKE not in line and "fake_splash.py" not in line: continue
+        cmd = f[4:]
+        if any(a.endswith("fake_splash.py") for a in cmd):
+            launchers.append((int(f[0]), int(f[1]), int(f[2]), cmd[cmd.index("--model") + 1]))
+        elif any(a.endswith("/engine/splash") for a in cmd) and "--prepare" not in cmd:
+            engines.append((int(f[0]), int(f[1]), int(f[2]), cmd[-1]))
+    return launchers, engines
+def one_tree(what, model):
+    """Exactly one stand-in Splash, launcher and engine in its process group, serving model."""
+    launchers, engines = splash_procs()
+    ok = (len(launchers) == 1 and len(engines) == 1 and launchers[0][3] == model and engines[0][3] == model
+          and launchers[0][2] == launchers[0][0] and engines[0][2] == launchers[0][0] and engines[0][1] == launchers[0][0])
+    check(ok and not os.path.exists(os.path.join(FAKE, "overlap")),
+          f"{what}: one Splash tree ({len(launchers)} launcher, {len(engines)} engine{'' if ok else f': {launchers} {engines}'})"
+          + (f", overlap: {open(os.path.join(FAKE, 'overlap')).read().strip()}" if os.path.exists(os.path.join(FAKE, "overlap")) else ""))
+def bridge_pid():
+    return int(open(os.path.join(FAKE, "bridge.pid")).read())
+def restart_bridge():
+    subprocess.run([RESTART], check=True)
+    for _ in range(100):
+        try: admin("GET", "/status"); return
+        except OSError: time.sleep(0.1)
 def states(seen, id): return [s for i, s in enumerate(entry(c, id)["state"] for c in seen) if i == 0 or s != entry(seen[i - 1], id)["state"]]
 
 for _ in range(100):
@@ -487,13 +559,83 @@ code, e = https("POST", "/v1/chat/completions", {"model": INK, "messages": [{"ro
 err = (e or {}).get("error", {})
 check(code == 409 and err.get("code") == "model_changed" and err.get("model") == Q4, f"the old model's id: {code} {err.get('code')} {err.get('message')!r}")
 
+one_tree("Qwen 4 serving after the switch", Q4)
+
+# Switching stops the whole Splash tree first: the catalog says so, and the next starts only once
+# the old engine (which takes 2.5 s) has gone.
+code, c = admin("POST", "/models/select", {"id": INK})
+c, seen = wait("Inkling serving again", lambda c: entry(c, INK)["state"] == "serving")
+phases = []
+for x in seen:
+    m = entry(x, INK).get("message", "")
+    if entry(x, INK)["state"] == "loading" and m and (not phases or phases[-1] != m): phases.append(m)
+check(phases[:1] == ["Unloading Qwen 4 35B-A3B…"] and phases[-1:] == ["Loading Inkling 2 Mini…"]
+      and all(entry(x, INK).get("phase") in ("unloading", "loading") for x in seen if entry(x, INK)["state"] == "loading"),
+      f"switching: {' → '.join(phases)}")
+one_tree("switched back to Inkling", INK)
+
+# Rapid switches: A → B → A, each before the last has loaded.
+for id in (Q4, INK, Q4, INK):
+    code, _ = admin("POST", "/models/select", {"id": id})
+    time.sleep(0.3)
+c, _ = wait("Inkling serving after rapid switches", lambda c: entry(c, INK)["state"] == "serving", 60)
+time.sleep(1)
+one_tree("rapid switches Qwen 4 → Inkling → Qwen 4 → Inkling", INK)
+
+# A switch while Splash is being updated: it waits for the install, then starts once.
+code, _ = admin("POST", "/splash/install")
+time.sleep(0.2)
+code, _ = admin("POST", "/models/select", {"id": Q4})
+c, _ = wait("Qwen 4 serving after a switch during an update", lambda c: c["splash"]["state"] == "ready" and entry(c, Q4)["state"] == "serving", 60)
+time.sleep(1)
+one_tree("a switch during an update", Q4)
+
+# A download whose installer loads the model: serving pauses (the job frozen until the Splash
+# serving has gone), then starts again.
+for d in glob.glob(os.path.join(FAKE, "models", "unsloth_Inkling*")): shutil.rmtree(d)
+open(os.path.join(FAKE, "prepare-loads"), "w").close()
+code, _ = admin("POST", "/models/download", {"id": INK})
+c, seen = wait("Inkling downloaded, Qwen 4 serving again", lambda c: entry(c, INK)["state"] == "installed" and entry(c, Q4)["state"] == "serving", 60)
+os.remove(os.path.join(FAKE, "prepare-loads"))
+paused = [entry(x, Q4).get("message") for x in seen if entry(x, Q4).get("phase") == "paused"]
+preparing = [entry(x, INK).get("message") for x in seen if entry(x, INK).get("phase") == "preparing"]
+check(paused[:1] == ["Paused while Inkling 2 Mini is prepared."] and preparing[:1] == ["Preparing Inkling 2 Mini… (Qwen 4 35B-A3B is paused)"],
+      f"a download that loads a model pauses serving: {paused[:1]} {preparing[:1]}")
+time.sleep(1)
+one_tree("serving again after that download", Q4)
+
+# The bridge killed (SIGKILL: no chance to stop Splash) and started again: the Splash it left is
+# found (splash.pid, and its --port) and stopped, all of it, before one starts.
+os.kill(bridge_pid(), signal.SIGKILL)
+time.sleep(0.5)
+restart_bridge()
+c, seen = wait("Qwen 4 serving after the bridge was killed", lambda c: entry(c, Q4)["state"] == "serving", 60)
+check(any(entry(x, Q4).get("message") == "Unloading Qwen 4 35B-A3B…" for x in seen), "the Splash left running shown unloading")
+time.sleep(1)
+one_tree("the bridge killed and started again", Q4)
+
+# Worse: the bridge and the launcher both killed, leaving the engine alone (its parent launchd).
+# It has no --port: it's found by splash.pid (its pid and process group) and stopped.
+launchers, engines = splash_procs()
+os.kill(bridge_pid(), signal.SIGKILL)
+os.kill(launchers[0][0], signal.SIGKILL)
+time.sleep(0.5)
+orphan = engines[0][0]
+_, engines = splash_procs()
+check(any(e[0] == orphan and e[1] == 1 for e in engines), f"an orphaned engine (pid {orphan}, parent launchd)")
+restart_bridge()
+c, _ = wait("Qwen 4 serving after its launcher was killed", lambda c: entry(c, Q4)["state"] == "serving", 60)
+time.sleep(1)
+one_tree("an orphaned engine stopped before the next start", Q4)
+check(all(e[0] != orphan for e in splash_procs()[1]), "the orphaned engine has gone")
+
 code, c = admin("POST", "/models/select", {"id": ""})
 check(code == 202 and c["current"] == "" and c["splash"]["state"] == "idle", "Stop Serving: nothing current, idle")
 code, e = https("GET", "/v1/models", token=token)
 check(code == 503, f"nothing served: 503 {e['error']['message']!r}")
 check(json.load(open(os.path.join(DIR, "settings.json"))).get("model") == "", "settings.json keeps it")
-time.sleep(1)
-check(not os.listdir(os.path.join(FAKE, "procs")), "Splash stopped")
+c, _ = wait("Splash stopped", lambda c: not any(splash_procs()))
+check(splash_procs() == ([], []), "Splash stopped, its engine too")
 check(not os.path.exists(os.path.join(FAKE, "overlap")), f"one Splash at a time ({len(open(os.path.join(FAKE, 'serves.log')).read().splitlines())} started)")
 print("bridge e2e (stand-in Splash):", "ok" if not failures else f"{len(failures)} failed")
 sys.exit(1 if failures else 0)
@@ -501,13 +643,26 @@ EOF
 
 echo "== bridge on :$FAKE_PORT with a stand-in Splash and Homebrew"
 mkdir -p "$WORK/fakebridge"
-env LANTERN_BRIDGE_DIR="$WORK/fakebridge" LANTERN_BRIDGE_PORT="$FAKE_PORT" LANTERN_BRIDGE_BONJOUR=off \
-  LANTERN_SPLASH_PORT="$FAKE_SPLASH_PORT" LANTERN_SPLASH_BIN="$FAKE/bin/splash" LANTERN_BREW_BIN="$FAKE/brew" \
-  "$WORK/lantern-bridge" serve >"$WORK/fakebridge/bridge.log" 2>&1 &
-BRIDGE_PID=$!
-PIDS+=($BRIDGE_PID)
-"$PY" -I "$WORK/fake_client.py" "$WORK/fakebridge" "$FAKE_PORT" "$FAKE" || { tail -30 "$WORK/fakebridge/bridge.log"; exit 1; }
-kill "$BRIDGE_PID"; wait "$BRIDGE_PID" 2>/dev/null || true
+# Starts the bridge (again, after the client kills it), its pid in fake/bridge.pid.
+cat >"$WORK/start-fake-bridge.sh" <<EOF
+#!/bin/bash
+env LANTERN_BRIDGE_DIR="$WORK/fakebridge" LANTERN_BRIDGE_PORT="$FAKE_PORT" LANTERN_BRIDGE_BONJOUR=off \\
+  LANTERN_SPLASH_PORT="$FAKE_SPLASH_PORT" LANTERN_SPLASH_BIN="$FAKE/bin/splash" LANTERN_BREW_BIN="$FAKE/brew" \\
+  "$WORK/lantern-bridge" serve >>"$WORK/fakebridge/bridge.log" 2>&1 </dev/null &
+echo \$! >"$FAKE/bridge.pid"
+EOF
+chmod +x "$WORK/start-fake-bridge.sh"
+"$WORK/start-fake-bridge.sh"
+fake_cleanup() { # whatever the fake run left, if it failed: the last bridge, then any stand-in Splash
+  kill "$(cat "$FAKE/bridge.pid" 2>/dev/null)" 2>/dev/null || true
+  sleep 4
+  pkill -9 -f "$FAKE/engine/splash" 2>/dev/null || true
+  pkill -9 -f "$WORK/fake_splash.py" 2>/dev/null || true
+}
+"$PY" -I "$WORK/fake_client.py" "$WORK/fakebridge" "$FAKE_PORT" "$FAKE" "$WORK/start-fake-bridge.sh" \
+  || { tail -40 "$WORK/fakebridge/bridge.log"; fake_cleanup; exit 1; }
+BRIDGE_PID=$(cat "$FAKE/bridge.pid")
+kill "$BRIDGE_PID"; while kill -0 "$BRIDGE_PID" 2>/dev/null; do sleep 0.2; done
 
 echo "== the same on a Mac with 16 GB: Qwen 4 can't be downloaded, and no update helps"
 mkdir -p "$WORK/smallbridge"

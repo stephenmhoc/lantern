@@ -1075,10 +1075,12 @@ private struct ChatBanner: View {
                 Button("Stop") { engine.stop() }.buttonStyle(.bordered).controlSize(.small)
             }
         } else if let link = selection.link {
-            if let loading = link.loadingModel {
+            if let loading = link.loadingText {
                 row {
                     ProgressView().controlSize(.small)
-                    Text("Loading \(loading)\(selection.place == .thisMac ? "" : " on \(link.computerName)")…")
+                    // "Unloading Inkling 2 Mini…", then "Loading Qwen 4 35B-A3B on Mac Studio…".
+                    Text(selection.place == .thisMac ? loading
+                         : "\(loading.hasSuffix("…") ? String(loading.dropLast()) : loading) on \(link.computerName)…")
                     Spacer(minLength: 8)
                 }
             } else if let problem = link.problem {

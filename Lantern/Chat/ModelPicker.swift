@@ -84,7 +84,7 @@ struct ModelPicker: View {
     /// Where it runs, or why it can't answer yet.
     private var note: String {
         if let link = selection.link {
-            if let loading = link.loadingModel { return "Loading \(loading)…" }
+            if let loading = link.loadingText { return loading }
             if let problem = link.problem { return problem.title }
             return selection.place == .thisMac ? "On this Mac" : "On \(link.computerName)"
         }
