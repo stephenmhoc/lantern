@@ -47,7 +47,10 @@ Apple Intelligence only names chats (`ChatTitler`).
   Tavily; `ChatTitler` titles.
 - `Lantern/Chat`: the chat screen, in UIKit (`ChatViewController`; `ChatScreen` at its end is the
   SwiftUI wrapper with the title and `ChatBanner`). `ComposerView` (Send and Stop one filled
-  circle, 26 pt on the Mac and 30 on iPhone, pale amber with a deep amber glyph, grey with nothing to send),
+  circle, 26 pt on the Mac and 30 on iPhone, pale amber with a deep amber glyph, grey with nothing to send;
+  its glass `Chrome.sideInset` from the sides, where the header's outer items end: 20 pt on the Mac
+  and iPad, 16 on iPhone; at least that from the bottom; its text and the transcript's 12 pt further
+  in, `columnInsets`, centred at `maxTextWidth` 720 when there's room),
   `MessageCells` (the ⋯ menu is iPad-style on the Mac: an AppKit pull-down lost its symbol), `Markdown`,
   `Attachments`, `ModelPicker` (the model's row, Think First, Search the Web), `EmptyChatView`.
 - `Lantern/Data`: `Conversation` (the one stored model) and `ChatStore` (its container).
@@ -105,7 +108,7 @@ scripts/e2e.sh --mac    # the paired Mac, if the simulator is paired
 ```
 
 Debug launch arguments (`DebugLaunch.swift`): `-model e2b|e4b`, `-seedChats`,
-`-ui welcome|modelpage|settings|general|mac|othermac|pairsheet|personalization|sidebar|sidebarhidden|sidebarstress|sidebarframes|search:<text>|chat|picker|compare|comparepicker|answermenu|composer|composerstop`
+`-ui welcome|modelpage|settings|general|mac|othermac|pairsheet|personalization|sidebar|sidebarhidden|sidebarstress|sidebarframes|search:<text>|chat|chathidden|picker|compare|comparepicker|answermenu|composer|composerstop`
 (`modelpage` is Models, `mac` Connections; `pairsheet` (the Mac) opens Connections › Another Mac and presents the pairing sheet for a typed code; `sidebarstress` hides and shows the sidebar 40 times, resizing and changing chats, and prints `STRESS done`;
 `sidebarframes` hides and shows it once, printing the sidebar buttons every 5 ms as `FRAME` lines;
 `answermenu` opens and closes the last answer's ⋯ menu and prints `MENU` lines; `composer` types in the message box, `composerstop` shows its Stop),
@@ -139,7 +142,10 @@ DEVELOPER_ID_CERT_PASSWORD and SPARKLE_PRIVATE_KEY.
   the sidebar column has left the window (`sidebarGone`, `InWindow`), when UIKit drops Hide Sidebar, so
   the two never show together mid-animation (`-ui sidebarframes`). New Chat is the
   chat's one trailing item, at the window's far right whether the sidebar shows or not; both
-  buttons plain glass. The window's title is set but not drawn (AppKit puts
+  buttons plain glass. The chat's edges are `Chrome.sideInset` (20 pt) from the window's: the window's
+  buttons are there already; the title, first in the chat's part, is padded to it; New Chat is ours
+  (`TitleBarButton`, a 36 pt glass circle dimmed in an inactive window, with 12 pt of room to its right),
+  as AppKit puts its own last platter 8 pt from the edge and any spacer item takes 44. The window's title is set but not drawn (AppKit puts
   every item after it); the title is a text item. **No toolbar item may turn disabled or enabled**
   (New Chat isn't disabled on the Mac): AppKit swaps its button for an image view and throws
   laying out a constraint to the old one ("Unable to install constraint on view",

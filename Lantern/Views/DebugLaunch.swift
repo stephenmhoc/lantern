@@ -10,14 +10,14 @@ import UIKit
 /// - `-model e2b|e4b`: that Gemma answers for the run (`CatalogModel.launchModel`, not stored); the
 ///   simulator reports the Mac's memory and runs llama.cpp on the CPU, so E2B is the one to use there.
 /// - `-seedChats`: sample chats, once, the newest holding a comparison and a web search.
-/// - `-ui welcome|settings|general|modelpage|mac|personalization|sidebar|sidebarhidden|sidebarstress|sidebarframes|search:<text>|chat|picker|compare|comparepicker|answermenu|composer|composerstop`:
+/// - `-ui welcome|settings|general|modelpage|mac|personalization|sidebar|sidebarhidden|sidebarstress|sidebarframes|search:<text>|chat|chathidden|picker|compare|comparepicker|answermenu|composer|composerstop`:
 ///   opens that a second after launch (`chat` and the last three open the seeded chat first);
 ///   `answermenu` also opens and closes the last answer's ⋯ menu, printing `MENU` lines;
 ///   `composer` types in the message box, `composerstop` shows its Stop.
 ///   `settings` is the root on iPhone and iPad (the General tab on the Mac), `modelpage` Models,
 ///   `mac` Connections; the Mac also takes `othermac` (Connections › Another Mac), and
 ///   `pairsheet` (the same, then the pairing sheet for a typed code, as Pair does: the 2.1.4 crash).
-///   `sidebarhidden` opens with the sidebar hidden; `sidebarstress` hides and shows it 40 times,
+///   `sidebarhidden` opens with the sidebar hidden (`chathidden`: on the sample chat); `sidebarstress` hides and shows it 40 times,
 ///   resizing the window and changing chats, printing `STRESS` lines and `STRESS done` (the AppKit toolbar crash);
 ///   `sidebarframes` hides and shows it once, printing the sidebar buttons every 5 ms (`FRAME` lines).
 /// - `-testflight`: show the build's expiry date in Settings.
@@ -112,6 +112,7 @@ enum DebugLaunch {
             case "sidebarstress": await stressSidebar(hooks)
             case "sidebarframes": await sidebarFrames(hooks)
             case "chat", "picker", "compare", "comparepicker": hooks.open(sampleTitle)
+            case "chathidden": hooks.open(sampleTitle); hooks.toggleSidebar()
             case "composer", "composerstop":
                 // The message box with something to send, or showing Stop (as while answering).
                 hooks.open(sampleTitle)

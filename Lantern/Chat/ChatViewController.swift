@@ -6,6 +6,20 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
+/// The chat's one side inset, shared by its header and its message box: the title bar's or
+/// navigation bar's outer items end this far from the window's edges (`RootView`'s
+/// `TitleBarButton` on the Mac), and so does the composer's glass. Also the composer's least
+/// distance from the bottom where nothing else (the home indicator, the keyboard) is there.
+enum Chrome {
+    static var sideInset: CGFloat {
+        #if targetEnvironment(macCatalyst)
+        20
+        #else
+        UIDevice.current.userInterfaceIdiom == .pad ? 20 : 16
+        #endif
+    }
+}
+
 /// The chat: a UIKit transcript and message box, hosted in SwiftUI's split view. UIKit because this
 /// is where the work is: streaming text into a cell without reloading it, selectable answers with
 /// tappable phone numbers, keeping to the bottom only while you're there, and hardware-keyboard
@@ -59,15 +73,16 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
     required init?(coder: NSCoder) { fatalError() }
 
     /// The widest the transcript's text gets.
-    static let maxTextWidth: CGFloat = 688
+    static let maxTextWidth: CGFloat = 720
 
-    /// The text column's distance from each side of a view this wide: the standard margin, where
-    /// the header's buttons start, or centered at `maxTextWidth` when there's room. The transcript
-    /// and the composer's field and controls share it.
+    /// The text column's distance from each side of a view this wide: the composer's text inside
+    /// its glass, whose edges are `Chrome.sideInset` from the window's, where the header's items
+    /// end; or centered at `maxTextWidth` when there's room. The transcript and the composer's
+    /// field and controls share it.
     func columnInsets(width: CGFloat) -> (leading: CGFloat, trailing: CGFloat) {
-        let margin = systemMinimumLayoutMargins
+        let side = Chrome.sideInset + ComposerView.sidePadding
         let safe = view.safeAreaInsets
-        let leading = safe.left + margin.leading, trailing = safe.right + margin.trailing
+        let leading = safe.left + side, trailing = safe.right + side
         let extra = max(0, (width - leading - trailing - Self.maxTextWidth) / 2)
         return ((leading + extra).rounded(), (trailing + extra).rounded())
     }
@@ -139,6 +154,9 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
 
         // The transcript runs under the composer (glass or blur); `viewDidLayoutSubviews` insets it.
         view.keyboardLayoutGuide.followsUndockedKeyboard = true
+        let onKeyboard = composer.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor)
+        onKeyboard.priority = .defaultHigh
+        onKeyboard.isActive = true
         NSLayoutConstraint.activate([
             collectionView.topAnchor.constraint(equalTo: view.topAnchor),
             collectionView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
@@ -146,7 +164,10 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
             collectionView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             composer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             composer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            composer.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
+            // On the keyboard, or the home indicator's safe area, or `Chrome.sideInset` from the
+            // bottom where there's neither (the Mac, an iPad with a Home button).
+            composer.bottomAnchor.constraint(lessThanOrEqualTo: view.keyboardLayoutGuide.topAnchor),
+            composer.bottomAnchor.constraint(lessThanOrEqualTo: view.bottomAnchor, constant: -(Chrome.sideInset - ComposerView.bottomPadding)),
             jumpButton.trailingAnchor.constraint(equalTo: composer.columnGuide.trailingAnchor),
             jumpButton.bottomAnchor.constraint(equalTo: composer.topAnchor, constant: -12),
             jumpButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 44),
@@ -1150,7 +1171,7 @@ private struct ChatBanner: View {
     private func row(@ViewBuilder _ content: () -> some View) -> some View {
         HStack(spacing: 10, content: content)
             .font(.footnote)
-            .padding(.horizontal)
+            .padding(.horizontal, Chrome.sideInset)
             .padding(.vertical, 8)
             .frame(minHeight: 44)
             .background(.bar)

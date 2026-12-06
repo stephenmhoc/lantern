@@ -50,6 +50,11 @@ final class ComposerView: UIView, UITextViewDelegate {
     }
     /// How far the glass panel reaches past the column on each side.
     private static let glassPadding: CGFloat = 12
+    /// The column's distance from the composer's outer edge: the glass's padding (no glass before
+    /// iOS 26, where the field is its own bubble on the column's edge).
+    static var sidePadding: CGFloat { if #available(iOS 26, *) { glassPadding } else { 0 } }
+    /// The space under the glass (or the field before iOS 26) inside the composer.
+    static let bottomPadding: CGFloat = 8
 
     var onSend: (() -> Void)?
     var onStop: (() -> Void)?
@@ -240,7 +245,7 @@ final class ComposerView: UIView, UITextViewDelegate {
             stackBottom = stack.bottomAnchor.constraint(equalTo: glass.contentView.bottomAnchor, constant: -insets.bottom)
             NSLayoutConstraint.activate([
                 glass.topAnchor.constraint(equalTo: topAnchor, constant: 4),
-                glass.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
+                glass.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -Self.bottomPadding),
                 glass.leadingAnchor.constraint(equalTo: columnGuide.leadingAnchor, constant: -pad),
                 glass.trailingAnchor.constraint(equalTo: columnGuide.trailingAnchor, constant: pad),
                 stackTop, stackBottom,
