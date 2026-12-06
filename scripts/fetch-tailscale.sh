@@ -1,10 +1,13 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Builds TailscaleKit.xcframework (device + simulator) from a pinned libtailscale into Vendor/.
 # Needs Go (brew install go). Afterwards: xcodegen generate.
 set -eu
 COMMIT=dacde75057ff350e146505829beff446e6823966
+# The stamp names the build too: -trimpath (no home paths in the binary) rebuilds an older one.
+STAMP="$COMMIT trimpath"
 cd "$(dirname "$0")/.."
-[ -d Vendor/TailscaleKit.xcframework ] && [ "$(cat Vendor/.tailscale 2>/dev/null)" = "$COMMIT" ] && exit 0
+[ -d Vendor/TailscaleKit.xcframework ] && [ "$(cat Vendor/.tailscale 2>/dev/null)" = "$STAMP" ] && exit 0
 command -v go >/dev/null || { echo "Go is required: brew install go" >&2; exit 1; }
 WORK=$(mktemp -d)
 # A clone, retried, and never prompting; then GitHub's archive of the commit (CI's git was once
@@ -25,9 +28,9 @@ if [ "$fetched" = 0 ]; then
   curl -fsSL --retry 5 --retry-all-errors "https://codeload.github.com/tailscale/libtailscale/tar.gz/$COMMIT" \
     | tar -xz -C "$WORK/libtailscale" --strip-components 1
 fi
-make -C "$WORK/libtailscale/swift" ios-fat
+GOFLAGS=-trimpath make -C "$WORK/libtailscale/swift" ios-fat
 mkdir -p Vendor && rm -rf Vendor/TailscaleKit.xcframework
 cp -R "$WORK/libtailscale/swift/build/Build/Products/Release-iphonefat/TailscaleKit.xcframework" Vendor/
-echo "$COMMIT" > Vendor/.tailscale
+echo "$STAMP" > Vendor/.tailscale
 rm -rf "$WORK"
 echo "Vendor/TailscaleKit.xcframework ready"

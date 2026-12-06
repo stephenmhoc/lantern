@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 import Foundation
 import LlamaKit
 
@@ -102,6 +104,48 @@ nonisolated enum BridgeAPI {
             }
         }
 
+        /// The Mac's library: the ZIM archives in the folder picked in its Settings › Library, which
+        /// its models search through `search_library` and `read_article` (bridge 0.4.0 on; nil from
+        /// an older bridge, and the app then shows no library).
+        struct Library: Decodable, Sendable, Equatable {
+            /// none, starting, ready, empty, folder_missing, no_access or failed.
+            var state: String
+            /// What the state means now, in a line: why it failed, which files are still copying.
+            var message: String?
+            /// The folder's name ("Offline"); never a path for a device.
+            var folder: String?
+            /// The admin status only: the folder's path.
+            var path: String?
+            /// ZIM files in the folder not opened yet because they're still being copied.
+            var waiting: Int?
+            /// In search order (specialist first).
+            var sources: [Source]?
+
+            struct Source: Decodable, Sendable, Equatable, Identifiable {
+                /// The archive's `Name` ("wikipedia_en_all"): the start of its articles' ids.
+                var id: String
+                var title: String
+                var description: String?
+                var language: String?
+                var pages: Int?
+                var bytes: Int64?
+                /// "2026-08-01".
+                var date: String?
+                /// "full" (full text), "titles" (titles only) or "none" (unreadable).
+                var search: String?
+                /// False for an older copy of another source (`duplicate`) or one that can't be read.
+                var searched: Bool?
+                var duplicate: Bool?
+                /// The admin status only: the file's name.
+                var file: String?
+            }
+
+            /// Whether its models can look things up now.
+            var isReady: Bool { state == "ready" }
+            /// The sources searched, in search order.
+            var searchedSources: [Source] { (sources ?? []).filter { $0.searched ?? true } }
+        }
+
         var name: String?
         var bridge: String?
         var canSwitch: Bool?
@@ -109,6 +153,7 @@ nonisolated enum BridgeAPI {
         var tailnetAddress: String?
         var splash: Splash?
         var models: [Model]
+        var library: Library?
 
         var currentModel: Model? {
             guard let current, !current.isEmpty else { return nil }
@@ -154,6 +199,9 @@ nonisolated enum BridgeAPI {
         /// "high" or "none" (which the bridge makes Splash's "minimal"); left out for a model that doesn't think.
         var reasoning_effort: String?
         var tools: [Tool]?
+        /// "none" for the last round of a reply that looked things up: the tools stay declared, so
+        /// the prompt is the one the chat is sent with next, but the model answers.
+        var tool_choice: String?
         var max_tokens: Int?
     }
 
@@ -215,6 +263,76 @@ nonisolated enum BridgeAPI {
                     "topic": .init(type: "string", enum: WebSearch.topics, description: WebSearch.topicDescription),
                 ],
                 required: ["query"])))
+
+        /// `search_library`, naming the sources it searches (titles, in search order).
+        static func searchLibrary(sources: [String]) -> Tool {
+            Tool(function: .init(
+                name: LibraryLookup.searchToolName, description: LibraryLookup.searchDescription(sources: sources),
+                parameters: .init(
+                    properties: ["query": .init(type: "string", description: LibraryLookup.queryDescription)],
+                    required: ["query"])))
+        }
+
+        static let readArticle = Tool(function: .init(
+            name: LibraryLookup.readToolName, description: LibraryLookup.readDescription,
+            parameters: .init(
+                properties: [
+                    "id": .init(type: "string", description: LibraryLookup.idDescription),
+                    "section": .init(type: "string", description: LibraryLookup.sectionDescription),
+                ],
+                required: ["id"])))
+    }
+
+    #if DEBUG
+    /// `-dumpTools ["Source A|Source B|…"]` (Debug): prints every tool a Mac's model can be offered,
+    /// exactly as requests send them, as one `TOOLS <json>` line, and quits. `scripts/library-eval.py`
+    /// asks the models with these, so the eval can't drift from the app. The sources are the
+    /// library's titles in search order (the planner's library when none are given).
+    static func dumpToolsIfAsked() {
+        let args = ProcessInfo.processInfo.arguments
+        guard let at = args.firstIndex(of: "-dumpTools") else { return }
+        let given = args.indices.contains(at + 1) && !args[at + 1].hasPrefix("-") ? args[at + 1] : nil
+        let sources = given.map { $0.split(separator: "|").map(String.init) } ?? [
+            "Military Medicine", "Medical Library", "Canadian Prepper", "Canadian Prepper Bugout", "Urban Prepper",
+            "WikiVet", "MDN Web Docs", "MDWiki Medical Encyclopedia", "WikiMed Medical Encyclopedia",
+            "Project Gutenberg Library", "Wikipedia", "Stack Overflow",
+        ]
+        let tools = [Tool.webSearch, .searchLibrary(sources: sources), .readArticle]
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        guard let data = try? encoder.encode(tools) else { exit(1) }
+        print("TOOLS " + String(decoding: data, as: UTF8.self))
+        fflush(stdout)
+        exit(0)
+    }
+    #endif
+
+    // MARK: The library (bridge 0.4.0 on)
+
+    struct LibrarySearchRequest: Encodable {
+        let query: String
+        var limit = LibraryLookup.resultLimit
+        var excerpt = LibraryLookup.excerptLimit
+    }
+
+    struct LibrarySearchAnswer: Decodable {
+        struct Result: Decodable { let id: String; let title: String; let source: String?; let excerpt: String? }
+        let results: [Result]
+    }
+
+    struct LibraryReadRequest: Encodable {
+        let id: String
+        var section: String?
+        var length = LibraryLookup.readLength
+    }
+
+    struct LibraryReadAnswer: Decodable {
+        let id: String?
+        let title: String?
+        let source: String?
+        let text: String?
+        let sections: [String]?
+        let total: Int?
     }
 
     // MARK: Its stream
@@ -250,6 +368,20 @@ nonisolated enum BridgeAPI {
         var name = ""
         var arguments = ""
 
+        /// The library lookup it asks for, or nil if it isn't a usable `search_library` or
+        /// `read_article` call. Arguments are kept as written (trimmed), absent ones nil.
+        var lookup: LibraryLookup? {
+            guard name == LibraryLookup.searchToolName || name == LibraryLookup.readToolName,
+                  let object = try? JSONSerialization.jsonObject(with: Data(arguments.utf8)) as? [String: Any]
+            else { return nil }
+            func text(_ key: String) -> String? {
+                let t = (object[key] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                return t?.isEmpty == false ? t : nil
+            }
+            if name == LibraryLookup.searchToolName { return text("query").map { LibraryLookup.search($0) } }
+            return text("id").map { LibraryLookup.read($0, section: text("section")) }
+        }
+
         /// The search it asks for, or nil if it isn't a usable `web_search` call.
         var search: WebSearch? {
             guard name == WebSearch.toolName,
@@ -263,15 +395,38 @@ nonisolated enum BridgeAPI {
 
     // MARK: History
 
-    /// The chat as the API's messages: a reply that searched first has each search as a call and
-    /// its result, then its answer. Rendered from the stored fields alone, so it's the same each time.
+    /// The chat as the API's messages, exactly as `MacLink.stream` sent them live: a reply that
+    /// searched or looked things up has a turn for each round of calls (its web searches, then its
+    /// library lookups, each in order) with their results, then its answer. Calls are numbered
+    /// through the chat (`call_1`, `call_2`…), as the live loop numbers them. Rendered from the
+    /// stored fields alone, so it's the same each time. (Lookups and searches from before rounds
+    /// were kept are one round.)
     static func messages(_ history: [ChatMessage]) -> [Message] {
         var calls = 0
         return history.flatMap { m -> [Message] in
-            guard m.role == .assistant, let searches = m.searches, !searches.isEmpty else { return [message(m)] }
-            let ids = searches.map { _ in calls += 1; return "call_\(calls)" }
-            return searchMessages(searches, ids: ids, said: "") + [Message(role: "assistant", content: .text(m.content))]
+            let searches = m.searches ?? [], lookups = m.lookups ?? []
+            guard m.role == .assistant, !searches.isEmpty || !lookups.isEmpty else { return [message(m)] }
+            let rounds = Set(searches.map { $0.round ?? 0 } + lookups.map { $0.round ?? 0 }).sorted()
+            return rounds.flatMap { round in
+                let searches = searches.filter { ($0.round ?? 0) == round }
+                let lookups = lookups.filter { ($0.round ?? 0) == round }
+                let ids = callIDs(after: calls, count: searches.count + lookups.count)
+                calls += ids.count
+                return toolMessages(
+                    searches: searches, searchIDs: Array(ids.prefix(searches.count)),
+                    lookups: lookups, lookupIDs: Array(ids.dropFirst(searches.count)))
+            } + [Message(role: "assistant", content: .text(m.content))]
         }
+    }
+
+    /// The calls `messages` numbers in a history: where a new reply's calls carry on from.
+    static func callCount(_ history: [ChatMessage]) -> Int {
+        history.reduce(0) { $0 + ($1.role == .assistant ? ($1.searches?.count ?? 0) + ($1.lookups?.count ?? 0) : 0) }
+    }
+
+    /// `count` call ids after the first `after`: call_<after + 1>….
+    static func callIDs(after: Int, count: Int) -> [String] {
+        (0..<count).map { "call_\(after + $0 + 1)" }
     }
 
     static func message(_ m: ChatMessage) -> Message {
@@ -282,16 +437,27 @@ nonisolated enum BridgeAPI {
         return Message(role: m.role.rawValue, content: .parts(parts))
     }
 
-    /// The model's turn that called (anything it said, then its calls), then each result.
-    static func searchMessages(_ searches: [WebSearch], ids: [String], said: String) -> [Message] {
-        guard !searches.isEmpty else { return [] }
-        let calls = zip(searches, ids).map { search, id in
+    /// The model's turn that called (its web searches, then its library lookups), then each
+    /// result in the same order. Anything the model wrote before calling isn't sent here: it's
+    /// part of the reply's text, which goes back as its answer.
+    static func toolMessages(
+        searches: [WebSearch], searchIDs: [String], lookups: [LibraryLookup], lookupIDs: [String]
+    ) -> [Message] {
+        guard !searches.isEmpty || !lookups.isEmpty else { return [] }
+        let calls = zip(searches, searchIDs).map { search, id in
             var arguments = ["query": search.query]
             arguments["topic"] = search.topic
-            let json = (try? JSONSerialization.data(withJSONObject: arguments, options: [.sortedKeys])).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
-            return Call(id: id, function: .init(name: WebSearch.toolName, arguments: json))
+            return Call(id: id, function: .init(name: WebSearch.toolName, arguments: json(arguments)))
+        } + zip(lookups, lookupIDs).map { lookup, id in
+            Call(id: id, function: .init(name: lookup.tool, arguments: json(lookup.arguments)))
         }
-        return [Message(role: "assistant", content: said.isEmpty ? nil : .text(said), tool_calls: calls)]
-            + zip(searches, ids).map { Message(role: "tool", content: .text($0.modelText), tool_call_id: $1) }
+        return [Message(role: "assistant", content: nil, tool_calls: calls)]
+            + zip(searches, searchIDs).map { Message(role: "tool", content: .text($0.modelText), tool_call_id: $1) }
+            + zip(lookups, lookupIDs).map { Message(role: "tool", content: .text($0.modelText), tool_call_id: $1) }
+    }
+
+    /// A call's arguments as JSON, keys sorted, so a call renders the same each time.
+    private static func json(_ arguments: [String: String]) -> String {
+        (try? JSONSerialization.data(withJSONObject: arguments, options: [.sortedKeys])).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
     }
 }

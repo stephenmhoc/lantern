@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #if DEBUG
 import Foundation
 import LlamaKit
@@ -23,9 +25,17 @@ import UIKit
 ///   buttons every 5 ms (`FRAME` lines); on the Mac it clicks the title bar's sidebar button, prints its
 ///   view, x and opacity and the chat's x, ends with `FRAME check PASS|FAIL`, and with
 ///   `-frameshots <path>` saves the window as drawn mid-animation.
+/// - `-ui library` opens Settings › Library; `-ui librarychat` the seeded chat whose answer looked
+///   things up (`librarymenu`: with its sources' menu open, iPhone and iPad). `-libraryState none|starting|ready|empty|folder_missing|no_access|failed`
+///   (`-libraryWaiting <n>`: that many files still copying)
+///   stands a fake library in for the Mac's everywhere the UI reads one (Settings, the picker, the
+///   menu bar), so each state can be seen without causing it (`DebugLibrary`).
+/// - The Mac: `-libraryFolder <path>` hands this Mac's bridge that folder at launch (as Choose
+///   Folder… does; `""` stops using it).
 /// - `-testflight`: show the build's expiry date in Settings.
-/// - `-e2e [-mac]`: the app's end-to-end check (`scripts/e2e.sh`): a chat through `Engine`; `-mac`
-///   picks the paired Mac (on a Mac with none, this Mac) for the run.
+/// - `-e2e [-mac] [-library]`: the app's end-to-end check (`scripts/e2e.sh`): a chat through `Engine`; `-mac`
+///   picks the paired Mac (on a Mac with none, this Mac) for the run; `-library` also asks a
+///   question the Mac's library answers, and passes when the reply looked it up.
 /// - `-pairCode <code>`: pairs by a typed code (`DebugPairing`).
 /// - The Mac: `-ui pair` opens Pair a Device; `-freshMac` (Debug) unregisters the helper and forgets
 ///   both pairings, as on a first launch; `-snapshot`, below.
@@ -98,10 +108,31 @@ enum DebugLaunch {
         #if targetEnvironment(macCatalyst)
         snapshot()
         #endif
+        #if targetEnvironment(macCatalyst)
+        if let folder = value(after: "-libraryFolder") {
+            Task {
+                for _ in 0..<40 where MacServer.shared.status == nil { try? await Task.sleep(for: .milliseconds(500)) }
+                do {
+                    try await MacServer.shared.setLibraryFolder(folder)
+                    print("LIBRARY folder: \(folder.isEmpty ? "none" : folder)")
+                } catch {
+                    print("LIBRARY folder failed: \(error.localizedDescription)")
+                }
+            }
+        }
+        #endif
         guard let ui else { return }
         Task {
             try? await Task.sleep(for: .seconds(1))
             switch ui {
+            case "library": hooks.settings(.library)
+            case "librarychat": hooks.open(libraryTitle)
+            case "librarymenu":
+                // The line under the answer, its menu open (UIKit's: on the Mac it's AppKit's,
+                // which a snapshot doesn't draw).
+                hooks.open(libraryTitle)
+                try? await Task.sleep(for: .seconds(2))
+                await openMenu { $0.accessibilityHint == "Shows the sources" }
             case "welcome": hooks.sheet(.welcome)
             case "pair": hooks.settings(.pairDevice)
             case "settings": hooks.settings(nil)
@@ -295,6 +326,24 @@ enum DebugLaunch {
         print("FRAME done")
     }
 
+    /// Opens the lowest button `matching` finds as a tap does, and leaves it open.
+    private static func openMenu(matching: (UIButton) -> Bool) async {
+        let windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
+        var queue: [UIView] = windows
+        var found: [UIButton] = []
+        while !queue.isEmpty {
+            let view = queue.removeFirst()
+            queue += view.subviews
+            if let button = view as? UIButton, matching(button), button.window != nil, !button.isHidden { found.append(button) }
+        }
+        guard let button = found.max(by: { $0.convert($0.bounds, to: nil).maxY < $1.convert($1.bounds, to: nil).maxY }),
+              let interaction = button.contextMenuInteraction else { return print("MENU no button") }
+        let present = NSSelectorFromString("_presentMenuAtLocation:")
+        guard interaction.responds(to: present) else { return print("MENU can't present") }
+        typealias Present = @convention(c) (AnyObject, Selector, CGPoint) -> Void
+        unsafeBitCast(interaction.method(for: present), to: Present.self)(interaction, present, CGPoint(x: button.bounds.midX, y: button.bounds.midY))
+    }
+
     /// `-ui answermenu`: opens the last answer's ⋯ menu as a click does, closes it, and prints
     /// `MENU` lines saying whether the button still shows its symbol (it vanished on the Mac).
     private static func openAnswerMenu() async {
@@ -334,8 +383,10 @@ enum DebugLaunch {
     }
 
     static let sampleTitle = "Keeping bread fresh"
+    static let libraryTitle = "Treating frostbite"
 
     static func seed(_ context: ModelContext) {
+        seedLibraryChat(context)
         let sample = sampleTitle
         guard arguments.contains("-seedChats"),
               (try? context.fetchCount(FetchDescriptor<Conversation>(predicate: #Predicate { $0.title == sample }))) == 0 else { return }
@@ -434,6 +485,89 @@ enum DebugLaunch {
         context.insert(chat)
         try? context.save()
     }
+}
+
+extension DebugLaunch {
+    /// A chat answered by a Mac's model that searched the library, read an article's section, and
+    /// searched again: the line under the answer and its menu. Seeded once, beside the others.
+    static func seedLibraryChat(_ context: ModelContext) {
+        let title = libraryTitle
+        guard arguments.contains("-seedChats"),
+              (try? context.fetchCount(FetchDescriptor<Conversation>(predicate: #Predicate { $0.title == title }))) == 0 else { return }
+        let chat = Conversation(mode: .mac)
+        chat.title = title
+        chat.macModel = "inkling-2-mini:latest"
+        chat.librarySearch = true
+        chat.lastActive = Date(timeIntervalSinceNow: -60)
+        var reply = StoredMessage(isUser: false)
+        reply.lookups = [
+            LibraryLookup(tool: LibraryLookup.searchToolName, query: "frostbite treatment", results: [
+                .init(id: "mdwiki_en_all/Frostbite", title: "Frostbite", source: "MDWiki Medical Encyclopedia",
+                      excerpt: "Frostbite is skin damage due to freezing. Treatment is by rewarming in warm water…"),
+                .init(id: "wikipedia_en_medicine/Hypothermia", title: "Hypothermia", source: "WikiMed Medical Encyclopedia",
+                      excerpt: "Hypothermia is a core body temperature below 35 °C…"),
+                .init(id: "wikipedia_en_all/Trench_foot", title: "Trench foot", source: "Wikipedia",
+                      excerpt: "Trench foot is a medical condition caused by prolonged exposure of the feet to damp…"),
+            ]),
+            LibraryLookup(tool: LibraryLookup.readToolName, id: "mdwiki_en_all/Frostbite", section: "Treatment",
+                          title: "Frostbite", sourceTitle: "MDWiki Medical Encyclopedia",
+                          text: "Rewarming should be done in water at 37–39 °C for 15–30 minutes…",
+                          sections: ["Signs and symptoms", "Causes", "Diagnosis", "Prevention", "Treatment", "Prognosis"],
+                          total: 26_782),
+            LibraryLookup(tool: LibraryLookup.searchToolName, query: "rewarming frostbite blisters", results: [
+                .init(id: "wikivet_en_all/Frostbite", title: "Frostbite", source: "WikiVet",
+                      excerpt: "Clear blisters may be drained; haemorrhagic blisters are left intact…"),
+            ]),
+        ]
+        reply.content = """
+        Get somewhere warm first, and only rewarm once the skin won't freeze again.
+
+        1. **Rewarm in warm water**, 37–39 °C, for 15–30 minutes, until the skin is soft and red or purple.
+        2. **Don't rub it** or use direct heat such as a fire or heater: numb skin burns easily.
+        3. **Leave blisters alone**, and wrap the area loosely in dry, sterile dressings.
+
+        Get medical care for anything beyond numb, pale skin. (From MDWiki's article on frostbite.)
+        """
+        reply.footnote = "Inkling 2 Mini"
+        reply.metrics = ReplyMetrics(modeRaw: Mode.mac.rawValue, macModel: chat.macModel, modelTitle: "Inkling 2 Mini")
+        chat.messages = [StoredMessage(isUser: true, content: "How do I treat frostbite?"), reply]
+        context.insert(chat)
+        try? context.save()
+    }
+}
+
+/// `-libraryState <state>`: a fake library standing in for the answering Mac's (and this Mac's),
+/// so Settings › Library, the picker's row and the menu bar can be seen in each state: the
+/// sources are the library Lantern was planned against.
+enum DebugLibrary {
+    static let fake: LibraryInfo? = {
+        guard let raw = DebugLaunch.value(after: "-libraryState") else { return nil }
+        let state = LibraryInfo.State(rawValue: raw) ?? .ready
+        let waiting = DebugLaunch.value(after: "-libraryWaiting").flatMap(Int.init) ?? 0
+        let message: String = switch state {
+        case .failed: "Cannot read chars. Input/output error"
+        case .empty where waiting > 0: waiting == 1 ? "1 file in “Offline” is still copying." : "\(waiting) files in “Offline” are still copying."
+        default: ""
+        }
+        let gb: Int64 = 1_000_000_000
+        typealias Source = LibraryInfo.Source
+        let sources: [Source] = [
+            Source(id: "wikivet_en_all", title: "WikiVet", pages: 7_012, bytes: 54_000_000, date: "2026-02-01", search: "full", searched: true, duplicate: false),
+            Source(id: "mdn_en_all", title: "MDN Web Docs", pages: 25_034, bytes: 560_000_000, date: "2026-10-01", search: "full", searched: true, duplicate: false),
+            Source(id: "mdwiki_en_all", title: "MDWiki Medical Encyclopedia", pages: 71_701, bytes: 10 * gb, date: "2025-11-14", search: "full", searched: true, duplicate: false),
+            Source(id: "wikipedia_en_medicine", title: "WikiMed Medical Encyclopedia", pages: 104_212, bytes: 1_700_000_000, date: "2026-10-03", search: "full", searched: true, duplicate: false),
+            Source(id: "gutenberg_mul_all", title: "Project Gutenberg Library", pages: 286_102, bytes: 184 * gb, date: "2026-05-01", search: "titles", searched: true, duplicate: false),
+            Source(id: "wikipedia_en_all", title: "Wikipedia", pages: 10_912_334, bytes: 119 * gb, date: "2026-08-01", search: "full", searched: true, duplicate: false),
+            Source(id: "wikipedia_en_all_nopic", title: "Wikipedia", pages: 8_516_991, bytes: 49 * gb, date: "2026-06-17", search: "full", searched: false, duplicate: true),
+            Source(id: "stackoverflow.com_en_all", title: "Stack Overflow", pages: 31_500_120, bytes: 107 * gb, date: "2026-07-01", search: "full", searched: true, duplicate: false),
+            Source(id: "irp.fas.org_en_medicine", title: "Military Medicine", pages: 2, bytes: 62_000_000, date: "2025-03-01", search: "full", searched: true, duplicate: false),
+        ]
+        let listed = state == .ready || state == .failed || state == .starting
+        // Devices never get the folder's path: only this Mac's admin status has it.
+        return LibraryInfo(state: state, message: message, folder: state == .none ? "" : "Offline",
+                           path: state == .none || !Device.isMac ? nil : NSHomeDirectory() + "/Offline",
+                           sources: listed ? sources : [], waiting: waiting)
+    }()
 }
 
 /// `-pairCode <code>`: pairs with the Mac showing that code, as Settings › Connections' Enter Code does
@@ -536,6 +670,40 @@ enum EndToEnd {
         await idle()
         check("the reopened chat answers a follow-up", answered() && chat.messages.count == 4)
         engine.forgetState(for: chat)
+
+        if mac, DebugLaunch.arguments.contains("-library") { await library(engine, container: container, check: check) }
+    }
+
+    /// `-library`: a question the Mac's library covers, in a chat with Search Your Library on. The
+    /// reply has to have looked it up and found something.
+    private static func library(_ engine: Engine, container: ModelContainer, check: (String, Bool) -> Void) async {
+        let link = engine.answeringLink
+        await link.refreshCatalog()
+        let library = link.library
+        print("E2E library: \(library?.state ?? "none, an older bridge") (\(library?.searchedSources.count ?? 0) sources searched)")
+        check("the Mac's library is ready", link.hasLibrary)
+        let chat = Conversation(mode: .mac)
+        chat.thinking = .off
+        chat.webSearch = false
+        chat.librarySearch = true
+        container.mainContext.insert(chat)
+        try? container.mainContext.save()
+        engine.send("Using my library: what's the first aid for frostbite?", in: chat)
+        repeat { try? await Task.sleep(for: .milliseconds(200)) } while engine.isBusy
+        let reply = chat.messages.last
+        let lookups = reply?.lookups ?? []
+        print("E2E library lookups: \(lookups.map { $0.isSearch ? "search “\($0.query ?? "")” → \($0.results.count)\($0.error.map { " (\($0))" } ?? "")" : "read \($0.id ?? "")\($0.error.map { " (\($0))" } ?? "")" })")
+        check("the library question gets an answer", reply.map { !$0.isUser && $0.finished && $0.error == nil && !$0.content.isEmpty } ?? false)
+        check("the reply looked in the library and found something",
+              lookups.contains { $0.error == nil && (!$0.results.isEmpty || $0.text != nil) })
+        // What goes back to the Mac with the next question: byte for byte the same each time.
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        let render = { try? encoder.encode(BridgeAPI.messages(chat.messages.compactMap(\.chatMessage))) }
+        let first = render()
+        check("the reply's history renders the same twice", first != nil && first == render())
+        engine.forgetState(for: chat)
     }
 }
 #endif
+

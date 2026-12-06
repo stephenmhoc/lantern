@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // lantern-bridge connects Lantern on an iPhone or iPad to the model on this Mac, served by Splash
 // (which it starts, keeps running and stops), on the home network or over Tailscale, encrypted
 // from the device to the Mac: TLS with the bridge's own certificate, which devices pin when they
@@ -10,6 +12,11 @@
 //	lantern-bridge revoke <id>           unpair a device
 //	lantern-bridge models                what this Mac can serve, and what it's doing
 //	lantern-bridge serve-model <id>|none switch Splash to a model (or stop serving)
+//	lantern-bridge library               the library: its folder, state and sources
+//	lantern-bridge library folder <path> use a folder of ZIM files ("" forgets it)
+//	lantern-bridge library search <q>    search it, as a device does
+//	lantern-bridge library read <id> [section]
+//	lantern-bridge library restart
 //	lantern-bridge tailscale login       sign in to Tailscale (prints the URL to open)
 //	lantern-bridge tailscale logout      sign out and forget the tailnet
 //
@@ -73,10 +80,12 @@ func main() {
 			id = ""
 		}
 		err = admin(dir, http.MethodPost, "/models/select", map[string]string{"id": id}, nil)
+	case "library":
+		err = libraryCommand(dir, os.Args[2:])
 	case "version":
 		fmt.Println(version)
 	default:
-		err = fmt.Errorf("usage: lantern-bridge [serve | pair [--link|--code] | status | models | serve-model <id>|none | revoke <id> | tailscale login|logout | version]")
+		err = fmt.Errorf("usage: lantern-bridge [serve | pair [--link|--code] | status | models | serve-model <id>|none | library [folder <path> | search <query> | read <id> [section] | restart] | revoke <id> | tailscale login|logout | version]")
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -101,6 +110,11 @@ func serve(dir string) error {
 		defer close(splashDone)
 		b.splash.run(ctx)
 	}()
+	libraryDone := make(chan struct{})
+	go func() {
+		defer close(libraryDone)
+		b.library.run(ctx)
+	}()
 	go b.advertise(ctx)
 	go b.tailnet.resume(ctx)
 	go func() {
@@ -111,7 +125,8 @@ func serve(dir string) error {
 	log.Printf("lantern-bridge %s on :%d, certificate %s, Splash at %s", version, b.port(), b.identity.fingerprint, b.splash.url)
 	err = (&server{b: b}).serve(ctx, ln)
 	stop()
-	<-splashDone // Splash stops with the bridge
+	<-splashDone  // Splash stops with the bridge
+	<-libraryDone // and the library's server
 	return err
 }
 
@@ -292,4 +307,75 @@ func printStatus(dir string) error {
 		fmt.Printf("device %s %q paired %s, last seen %s\n", d.ID, d.Name, d.Paired.Local().Format(time.DateOnly), seen)
 	}
 	return nil
+}
+
+func libraryCommand(dir string, args []string) error {
+	verb := ""
+	if len(args) > 0 {
+		verb = args[0]
+	}
+	switch verb {
+	case "":
+		var l libraryStatus
+		if err := admin(dir, http.MethodGet, "/library", nil, &l); err != nil {
+			return err
+		}
+		fmt.Printf("library %s %s (server %s)\nfolder %s\n", l.State, l.Message, l.Server, l.Path)
+		for _, s := range l.Sources {
+			note := ""
+			switch {
+			case s.Duplicate:
+				note = "older copy, not searched"
+			case s.Search == "titles":
+				note = "titles only"
+			case s.Search == "none":
+				note = "can't be read"
+			}
+			fmt.Printf("  %-28s %-38s %9d pages %6.1f GB %s %s\n", s.ID, s.Title, s.Pages, float64(s.Bytes)/gb, s.Date, note)
+		}
+		return nil
+	case "folder":
+		if len(args) < 2 {
+			return fmt.Errorf("usage: lantern-bridge library folder <path>   (\"\" forgets it)")
+		}
+		path := args[1]
+		if path != "" {
+			if abs, err := filepath.Abs(path); err == nil {
+				path = abs
+			}
+		}
+		return admin(dir, http.MethodPut, "/library/folder", map[string]string{"path": path}, nil)
+	case "restart":
+		return admin(dir, http.MethodPost, "/library/restart", nil, nil)
+	case "search":
+		var r searchResult
+		if err := admin(dir, http.MethodPost, "/library/search", map[string]any{"query": strings.Join(args[1:], " ")}, &r); err != nil {
+			return err
+		}
+		for i, h := range r.Results {
+			fmt.Printf("[%d] %s — %s\nid: %s\n%s\n\n", i+1, h.Title, h.Source, h.ID, h.Excerpt)
+		}
+		fmt.Printf("%d sources searched\n", r.Searched)
+		return nil
+	case "read":
+		if len(args) < 2 {
+			return fmt.Errorf("usage: lantern-bridge library read <id> [section]")
+		}
+		body := map[string]any{"id": args[1]}
+		if len(args) > 2 {
+			body["section"] = strings.Join(args[2:], " ")
+		}
+		var r readResult
+		if err := admin(dir, http.MethodPost, "/library/read", body, &r); err != nil {
+			return err
+		}
+		fmt.Printf("%s — %s\n%s\n", r.Title, r.Source, r.Text)
+		if r.Total > 0 {
+			fmt.Printf("(Cut at %d of %d characters.)\n", len([]rune(r.Text)), r.Total)
+		}
+		fmt.Printf("Sections: %s\n", strings.Join(r.Sections, ", "))
+		return nil
+	default:
+		return fmt.Errorf("usage: lantern-bridge library [folder <path> | search <query> | read <id> [section] | restart]")
+	}
 }

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 import SwiftUI
 
 /// Settings › Connections on iPhone and iPad (on a Mac, Connections › Another Mac): the paired Mac, whose models this device can use through Lantern's bridge. What

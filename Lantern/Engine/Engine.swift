@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 import UIKit
 import Foundation
 import LlamaKit
@@ -40,6 +42,9 @@ final class Engine {
     @ObservationIgnored private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
 
     init() {
+        #if DEBUG
+        BridgeAPI.dumpToolsIfAsked()
+        #endif
         #if targetEnvironment(macCatalyst)
         MacServer.moveOwnPairing()  // before the links read their slots
         #endif
@@ -204,8 +209,26 @@ final class Engine {
                     live.macModel = macModel
                     if macModel.isEmpty, let why = link.notServing { throw MacError.notServing(why) }
                     let search = conversation.webSearch && WebSearcher.hasKey
+                    // Asked to drop the oldest turns (after the chat filled up): as many as the
+                    // model's context needs.
+                    if trim, let start = macFittingStart(for: conversation, system: system, limit: link.contextLength) {
+                        conversation.historyStart = start
+                        history = [system] + conversation.history(before: conversation.messages.count - 1)
+                        live.trimmed = true
+                    }
                     let request: MacLink.Request
-                    (stream, request) = try await link.stream(history, thinking: thinking, model: macModel, search: search)
+                    do {
+                        (stream, request) = try await link.stream(
+                            history, thinking: thinking, model: macModel, search: search, library: conversation.librarySearch)
+                    } catch MacError.contextFull where !live.trimmed && UserDefaults.standard.bool(forKey: Self.autoTrimKey) {
+                        guard let start = macFittingStart(for: conversation, system: system, limit: link.contextLength)
+                        else { throw MacError.contextFull(macModel) }
+                        conversation.historyStart = start
+                        history = [system] + conversation.history(before: conversation.messages.count - 1)
+                        live.trimmed = true
+                        (stream, request) = try await link.stream(
+                            history, thinking: thinking, model: macModel, search: search, library: conversation.librarySearch)
+                    }
                     if request.model != macModel { live.macModel = request.model }
                     live.modelTitle = selection.title(of: choice)
                     if conversation.modelContext != nil, !conversation.isDeleted { conversation.macModel = live.macModel }
@@ -249,6 +272,10 @@ final class Engine {
                     case .searched(let s):
                         live.add(search: s)
                         write(live, to: conversation, finished: false)  // the sources show as soon as they're in
+                    case .looking(let what): live.phase = .looking(what)
+                    case .looked(let l):
+                        live.add(lookup: l)
+                        write(live, to: conversation, finished: false)
                     case .done(let s): stats = s
                     }
                     if Date().timeIntervalSince(lastSave) > 5 {  // so a crash keeps most of the answer
@@ -361,6 +388,7 @@ final class Engine {
         conversation.messages[i].content = live.text
         conversation.messages[i].thinking = live.thinking
         conversation.messages[i].searches = live.searches.isEmpty ? nil : live.searches
+        conversation.messages[i].lookups = live.lookups.isEmpty ? nil : live.lookups
         conversation.messages[i].finished = finished
         extra(&conversation.messages[i])
         conversation.lastActive = .now
@@ -451,6 +479,7 @@ final class Engine {
         let next = Conversation(mode: conversation.mode)
         next.thinking = conversation.thinking
         next.webSearch = conversation.webSearch
+        next.librarySearch = conversation.librarySearch
         next.title = conversation.title
         // The last question and its answer, if they're short enough to be worth carrying over.
         let usable = conversation.messages.filter { $0.error == nil && !$0.content.isEmpty && $0.finished }
@@ -477,6 +506,24 @@ final class Engine {
             if tokens <= budget || (n == starts.count - 1 && tokens <= llama.promptLimit) { return start }
         }
         return nil
+    }
+
+    /// `fittingStart` for a Mac's model, whose tokens can't be counted here: the first question
+    /// from which the chat, at about 3 characters a token (fewer than English has, so it errs
+    /// short), takes at most two thirds of the model's context. Nil if nothing can be left out.
+    private func macFittingStart(for conversation: Conversation, system: ChatMessage, limit: Int) -> Int? {
+        let end = conversation.messages.count - 1  // the reply being written
+        let starts = conversation.messages[..<end].indices.filter { $0 > conversation.historyStart && conversation.messages[$0].isUser }
+        guard !starts.isEmpty else { return nil }
+        func tokens(_ m: ChatMessage) -> Int {
+            let text = m.content.count + (m.searches ?? []).reduce(0) { $0 + $1.modelText.count }
+                + (m.lookups ?? []).reduce(0) { $0 + $1.modelText.count }
+            return text / 3 + (m.images?.count ?? 0) * 1_024
+        }
+        let budget = limit * 2 / 3
+        return starts.first { start in
+            tokens(system) + conversation.messages[start..<end].compactMap(\.chatMessage).reduce(0) { $0 + tokens($1) } <= budget
+        } ?? starts.last
     }
 
     /// The most a chat can hold with the model that answers, in tokens.
@@ -771,6 +818,9 @@ final class LiveReply {
         case loading(Double), waiting, reading(Double), thinking, answering
         /// Waiting for a web search the model asked for.
         case searching(String)
+        /// Waiting for a library lookup a Mac's model asked for: the words to show
+        /// ("Searching your library for “frostbite”", "Reading “Frostbite”"), from `Generation.looking`.
+        case looking(String)
 
         /// The same for every progress value of a phase.
         fileprivate var step: Int {
@@ -781,6 +831,7 @@ final class LiveReply {
             case .thinking: 3
             case .answering: 4
             case .searching: 5
+            case .looking: 6
             }
         }
     }
@@ -800,6 +851,8 @@ final class LiveReply {
     private(set) var text = ""
     /// Web searches run so far, in order.
     private(set) var searches: [WebSearch] = []
+    /// Library lookups made so far, in order.
+    private(set) var lookups: [LibraryLookup] = []
     private(set) var revision = 0
     /// Why it stopped, if it was stopped for the user rather than by them.
     var stopNote: String?
@@ -829,6 +882,11 @@ final class LiveReply {
 
     func add(search: WebSearch) {
         searches.append(search)
+        revision += 1
+    }
+
+    func add(lookup: LibraryLookup) {
+        lookups.append(lookup)
         revision += 1
     }
 }

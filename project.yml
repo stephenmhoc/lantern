@@ -28,6 +28,11 @@ targets:
     supportedDestinations: [iOS, macCatalyst]
     sources:
       - Lantern
+      # The GPL and the third-party notices, shown in Settings (SettingsAbout › Acknowledgements).
+      - path: LICENSE
+        buildPhase: resources
+      - path: THIRD_PARTY_NOTICES.md
+        buildPhase: resources
     dependencies:
       - package: LlamaKit  # on the Mac its llama binary is left out by the package itself
       - framework: Vendor/TailscaleKit.xcframework  # scripts/fetch-tailscale.sh; iOS only

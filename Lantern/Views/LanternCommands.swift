@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 import StoreKit
 import SwiftUI
 
@@ -13,6 +15,10 @@ struct SceneActions {
     var webSearch: Bool?
     var setThinking: (Bool) -> Void
     var setWebSearch: (Bool) -> Void
+    /// The open chat's Search Your Library; nil while it can't change, or the answering model has
+    /// no library to look in.
+    var librarySearch: Bool? = nil
+    var setLibrarySearch: (Bool) -> Void = { _ in }
 }
 
 /// Opens something in the window (Settings, the model's page). Set by `RootView`, for views deep
@@ -37,6 +43,8 @@ extension EnvironmentValues {
     /// Opens the page that downloads this device's model.
     @Entry var showModel = OpenSheetAction()
     @Entry var showSettings = OpenSheetAction()
+    /// Settings › Library.
+    @Entry var showLibrary = OpenSheetAction()
     @Entry var openChat = OpenChatAction()
 }
 
@@ -99,6 +107,9 @@ struct LanternCommands: Commands {
             Toggle("Search the Web", isOn: Binding(
                 get: { actions?.webSearch ?? false }, set: { actions?.setWebSearch($0) }))
                 .disabled(actions?.webSearch == nil || !WebSearcher.hasKey)
+            Toggle("Search Your Library", isOn: Binding(
+                get: { actions?.librarySearch ?? false }, set: { actions?.setLibrarySearch($0) }))
+                .disabled(actions?.librarySearch == nil)
         }
     }
 }

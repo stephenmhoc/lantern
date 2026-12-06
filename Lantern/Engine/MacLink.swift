@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 import Foundation
 import LlamaKit
 import Network
@@ -110,7 +112,7 @@ final class MacLink {
         }
     }
     // The Mac Studio by its Bonjour and MagicDNS names, so a fresh install finds it with no setup.
-    static let defaultLAN = "Stephens-Mac-Studio.local", defaultTailnet = "stephens-mac-studio.tail7b6e2.ts.net"
+    static let defaultLAN = "", defaultTailnet = ""  // set by pairing; no Mac is assumed
     /// A chat's limit when the Mac hasn't said its model's.
     static let defaultContext = 16384
 
@@ -419,10 +421,19 @@ final class MacLink {
     ///
     /// With `search`, a model the bridge lists with `tools` is offered `web_search`. When it calls it,
     /// this device runs the search (`WebSearcher`), the call and its results go back as a tool turn and
-    /// the model carries on: up to `searchRounds` times, after which it's asked without the tool so
-    /// it answers. Each search is reported as `.searching` and `.searched`, for the reply to keep.
+    /// the model carries on: up to `searchRounds` times, after which it's asked to answer (the
+    /// tools still declared, so the prompt stays what the chat is sent with next, but `tool_choice`
+    /// none). Calls are numbered and shaped as `BridgeAPI.messages` renders the reply back later. Each search is reported as `.searching` and `.searched`, for the reply to keep.
+    ///
+    /// With `library`, and this Mac's library ready (`hasLibrary`), such a model is also offered
+    /// `search_library` and `read_article`, run through this link (`/lantern/v1/library/…`): at most
+    /// `LibraryLookup.lookupLimit` lookups a reply, over `libraryRounds` rounds. Each is reported as
+    /// `.looking` and `.looked`.
+    ///
+    /// A chat too long for the model fails with `MacError.contextFull`; a reply that fills the
+    /// context ends with `stopReason` `.contextFull`.
     func stream(
-        _ messages: [ChatMessage], thinking: Thinking, model: String, search: Bool = false
+        _ messages: [ChatMessage], thinking: Thinking, model: String, search: Bool = false, library: Bool = false
     ) async throws -> (stream: AsyncThrowingStream<Generation, Error>, request: Request) {
         var timings = Timings()
         let started = ContinuousClock.now
@@ -437,8 +448,11 @@ final class MacLink {
             messages = messages.map(\.withoutImages)
         }
         var model = model
-        var tools = search && model.isEmpty == false ? await canUseTools(model) : false
+        var tools = await offeredTools(model: model, search: search, library: library)
         let turns = BridgeAPI.messages(messages)
+        // This reply's calls are numbered on from the history's, as `BridgeAPI.messages` will
+        // number them when the chat is sent again: the turns stay byte for byte what was streamed.
+        let callsBefore = BridgeAPI.callCount(messages)
         var metrics = ConnectMetrics()
         let first: URLSession.AsyncBytes
         do {
@@ -448,10 +462,11 @@ final class MacLink {
             await resolve()
             guard !modelName.isEmpty, modelName != model else { throw MacError.noModel }
             model = modelName
-            tools = search ? await canUseTools(model) : false
+            tools = await offeredTools(model: model, search: search, library: library)
             metrics = ConnectMetrics()
             (first, _) = try await open(turns, tools: tools, thinking: thinking, model: model, metrics: metrics, retry: true)
         }
+        let maxRounds = tools.contains { $0.function.name == LibraryLookup.searchToolName } ? Self.libraryRounds : Self.searchRounds
         let request = Request(route: route, model: model, timings: timings)  // after `open`, which may have re-resolved
         let stream = AsyncThrowingStream<Generation, Error> { continuation in
             let task = Task {
@@ -459,11 +474,13 @@ final class MacLink {
                     var bytes = first
                     var turns = turns
                     var rounds = 0
+                    var lookupsMade = 0
+                    var callsMade = callsBefore
+                    var answerNow = false
                     var total = GenerationStats()
                     var sent = ContinuousClock.now
                     while true {
                         var pending: [Int: BridgeAPI.PendingCall] = [:]  // tool calls, by index
-                        var said = ""
                         var finished = false
                         var firstToken: ContinuousClock.Instant?
                         lines: for try await line in bytes.lines {
@@ -485,7 +502,6 @@ final class MacLink {
                                 }
                                 if let t = delta.content, !t.isEmpty {
                                     if firstToken == nil { firstToken = .now }
-                                    said += t
                                     continuation.yield(.text(t))
                                 }
                                 for call in delta.tool_calls ?? [] {
@@ -497,7 +513,11 @@ final class MacLink {
                                     pending[i] = p
                                 }
                             }
-                            if choice.finish_reason != nil { finished = true }  // the usage chunk may follow
+                            if let reason = choice.finish_reason {
+                                finished = true  // the usage chunk may follow
+                                // No `max_tokens` is sent: a reply cut for length ran out of context.
+                                if reason == "length" { total.stopReason = .contextFull }
+                            }
                         }
                         // Ended without finishing: the connection closed (Stop, or the computer went away).
                         guard finished else { break }
@@ -509,30 +529,53 @@ final class MacLink {
                         // The wait for the first token (loading and reading) and the writing, over the rounds.
                         total.promptSeconds += ((firstToken ?? end) - sent).seconds
                         total.generateSeconds += firstToken.map { (end - $0).seconds } ?? 0
-                        let calls = pending.sorted { $0.key < $1.key }.map(\.value)
-                        let asked = calls.compactMap(\.search)
-                        guard tools, !asked.isEmpty else {
+                        // Only the tools offered are run: a call to another is left out, and so are
+                        // lookups past the reply's limit (the model is then asked to answer).
+                        let names = answerNow ? [] : Set(tools.map(\.function.name))
+                        let calls = pending.sorted { $0.key < $1.key }.map(\.value).filter { names.contains($0.name) }
+                        let searchCalls = calls.filter { $0.search != nil }
+                        let lookupCalls = Array(calls.filter { $0.lookup != nil }.prefix(LibraryLookup.lookupLimit - lookupsMade))
+                        guard total.stopReason != .contextFull, rounds < maxRounds, !searchCalls.isEmpty || !lookupCalls.isEmpty else {
                             request.timings = timings
                             continuation.yield(.done(total))
                             break
                         }
                         rounds += 1
                         var searches: [WebSearch] = []
-                        for search in asked {
+                        for call in searchCalls {
+                            guard let search = call.search else { continue }
                             try Task.checkCancellation()
                             continuation.yield(.searching(search.query))
-                            let result = await WebSearcher.search(search.query, topic: search.topic)
+                            var result = await WebSearcher.search(search.query, topic: search.topic)
+                            result.round = rounds
                             searches.append(result)
                             continuation.yield(.searched(result))
                         }
-                        let ids = calls.filter { $0.search != nil }.enumerated().map { i, call in
-                            call.id.isEmpty ? "call_r\(rounds)_\(i)" : call.id
+                        var lookups: [LibraryLookup] = []
+                        for call in lookupCalls {
+                            guard var asked = call.lookup else { continue }
+                            asked.round = rounds
+                            lookupsMade += 1
+                            try Task.checkCancellation()
+                            continuation.yield(.looking(Self.lookingText(asked)))
+                            let result = await self.lookUp(asked)
+                            try Task.checkCancellation()
+                            lookups.append(result)
+                            continuation.yield(.looked(result))
                         }
-                        turns += BridgeAPI.searchMessages(searches, ids: ids, said: said)
+                        // Numbered and shaped as `BridgeAPI.messages` sends the reply back later.
+                        let ids = BridgeAPI.callIDs(after: callsMade, count: searches.count + lookups.count)
+                        callsMade += ids.count
+                        turns += BridgeAPI.toolMessages(
+                            searches: searches, searchIDs: Array(ids.prefix(searches.count)),
+                            lookups: lookups, lookupIDs: Array(ids.dropFirst(searches.count)))
+                        // Out of rounds or lookups: the same tools, so the prompt stays the one the
+                        // chat is sent with again, but none may be called (`tool_choice` none).
+                        answerNow = rounds >= maxRounds || lookupsMade >= LibraryLookup.lookupLimit
                         try Task.checkCancellation()
                         sent = .now
                         (bytes, _) = try await self.open(
-                            turns, tools: rounds < Self.searchRounds, thinking: thinking, model: request.model,
+                            turns, tools: tools, answerNow: answerNow, thinking: thinking, model: request.model,
                             metrics: ConnectMetrics(), retry: true)
                     }
                     continuation.finish()
@@ -552,6 +595,21 @@ final class MacLink {
 
     /// Searches a reply may run before it has to answer.
     nonisolated static let searchRounds = 3
+    /// Rounds of calls when the library is offered: search, read, maybe a second search or a
+    /// section, then the answer.
+    nonisolated static let libraryRounds = 4
+
+    /// The tools a request offers: web search with `search`, the library's two with `library` and
+    /// this Mac's library ready, and none for a model the bridge doesn't list with `tools`.
+    private func offeredTools(model: String, search: Bool, library: Bool) async -> [BridgeAPI.Tool] {
+        guard search || library, !model.isEmpty, await canUseTools(model) else { return [] }
+        var tools: [BridgeAPI.Tool] = []
+        if search { tools.append(.webSearch) }
+        if library, hasLibrary, let sources = self.library?.searchedSources.map(\.title) {
+            tools += [.searchLibrary(sources: sources), .readArticle]
+        }
+        return tools
+    }
 
     /// Where requests go on the current route: through Lantern's tailnet node when that's the route.
     var session: URLSession {
@@ -564,8 +622,11 @@ final class MacLink {
         await capabilities(of: model)?.contains("vision") == true
     }
 
+    /// Sends the chat. With `answerNow`, the tools are still declared (they're part of the
+    /// prompt) but none may be called.
     private func open(
-        _ turns: [BridgeAPI.Message], tools: Bool, thinking: Thinking, model: String, metrics: ConnectMetrics, retry: Bool
+        _ turns: [BridgeAPI.Message], tools: [BridgeAPI.Tool], answerNow: Bool = false, thinking: Thinking, model: String,
+        metrics: ConnectMetrics, retry: Bool
     ) async throws -> (URLSession.AsyncBytes, URLResponse) {
         guard let host = route.host, var request = MacPairing.request(host, "/v1/chat/completions", timeout: 120, slot: slot) else {  // between bytes, not overall
             throw Self.refusal.withLock { $0 } ?? MacError.unreachable
@@ -579,7 +640,7 @@ final class MacLink {
         let effort: String? = !thinks || cannotThink.contains(model) ? nil : thinking != .off ? "high" : "none"
         request.httpBody = try JSONEncoder().encode(BridgeAPI.Request(
             model: model, messages: turns, reasoning_effort: effort,
-            tools: tools ? [BridgeAPI.Tool.webSearch] : nil))
+            tools: tools.isEmpty ? nil : tools, tool_choice: answerNow && !tools.isEmpty ? "none" : nil))
         do {
             let (bytes, response) = try await session.bytes(for: request, delegate: metrics)
             guard let code = (response as? HTTPURLResponse)?.statusCode, code == 200 else {
@@ -590,10 +651,17 @@ final class MacLink {
                 let error = try? JSONDecoder().decode(BridgeAPI.ErrorBody.self, from: body)
                 let message = error?.message
                 if code == 409, error?.code == "model_changed" { throw MacError.modelChanged(error?.detail?.model ?? "") }
+                if code == 400, error?.code == "context_length_exceeded" || message?.contains("exceeds the context window") == true {
+                    throw MacError.contextFull(model)
+                }
+                if code == 400, answerNow, message?.localizedCaseInsensitiveContains("tool_choice") == true {
+                    // A server that can't keep the tools from being called: asked without them.
+                    return try await open(turns, tools: [], thinking: thinking, model: model, metrics: metrics, retry: retry)
+                }
                 if code == 400, effort != nil, message?.localizedCaseInsensitiveContains("reason") == true
                     || message?.localizedCaseInsensitiveContains("think") == true {
                     cannotThink.insert(model)  // not a thinking model: ask again without it, once
-                    return try await open(turns, tools: tools, thinking: thinking, model: model, metrics: metrics, retry: retry)
+                    return try await open(turns, tools: tools, answerNow: answerNow, thinking: thinking, model: model, metrics: metrics, retry: retry)
                 }
                 throw MacError.http(code, model: model, message: message)
             }
@@ -602,7 +670,7 @@ final class MacLink {
             throw MacError.untrusted  // never retried: it isn't the paired computer
         } catch let error as URLError where error.code != .cancelled && retry {
             await resolve()
-            return try await open(turns, tools: tools, thinking: thinking, model: model, metrics: metrics, retry: false)
+            return try await open(turns, tools: tools, answerNow: answerNow, thinking: thinking, model: model, metrics: metrics, retry: false)
         }
     }
 
@@ -665,7 +733,7 @@ extension MacLink {
         return derivedName(fromHost: lan) ?? derivedName(fromHost: tailnet) ?? "Computer"
     }
 
-    /// "Stephens-Mac-Studio.local" → "Mac Studio", "stephens-mac-studio.tail7b6e2.ts.net:11434" →
+    /// "Annes-Mac-Studio.local" → "Mac Studio", "annes-mac-studio.tail1234.ts.net:11434" →
     /// "Mac Studio", "devbox" → "Devbox". Nil for an IP address or nothing.
     nonisolated static func derivedName(fromHost host: String) -> String? {
         let label = shortName(host)
@@ -673,7 +741,7 @@ extension MacLink {
         return prettyName(label)
     }
 
-    /// "Stephen’s Mac Studio" or "Stephens-Mac-Studio" → "Mac Studio": the owner's name in front
+    /// "Anne’s Mac Studio" or "Annes-Mac-Studio" → "Mac Studio": the owner's name in front
     /// goes, from the product on stays. Anything else is just capitalized.
     nonisolated static func prettyName(_ raw: String) -> String {
         var words = raw.split(whereSeparator: { $0 == "-" || $0 == "_" || $0 == " " }).map(String.init)
@@ -687,8 +755,8 @@ extension MacLink {
         return words.map { spelled[$0.lowercased()] ?? $0.prefix(1).uppercased() + $0.dropFirst() }.joined(separator: " ")
     }
 
-    /// A host's first label, without scheme or port: "stephens-mac-studio.tail7b6e2.ts.net:11434"
-    /// → "stephens-mac-studio". An IP address stays whole.
+    /// A host's first label, without scheme or port: "annes-mac-studio.tail1234.ts.net:11434"
+    /// → "annes-mac-studio". An IP address stays whole.
     nonisolated static func shortName(_ host: String) -> String {
         var h = host.trimmingCharacters(in: .whitespaces)
         if let r = h.range(of: "://") { h = String(h[r.upperBound...]) }
@@ -698,8 +766,8 @@ extension MacLink {
         return h.split(separator: ".").first.map(String.init) ?? h
     }
 
-    /// The same computer's names, compared: "Stephen’s Mac Studio" (its Bonjour name),
-    /// "Stephens-Mac-Studio.local" and "stephens-mac-studio.tail….ts.net" all give "stephens-mac-studio".
+    /// The same computer's names, compared: "Anne’s Mac Studio" (its Bonjour name),
+    /// "Annes-Mac-Studio.local" and "annes-mac-studio.tail….ts.net" all give "annes-mac-studio".
     nonisolated static func slug(_ name: String) -> String {
         let base = name.contains(" ") ? name : shortName(name)
         return base.lowercased()
@@ -785,6 +853,8 @@ nonisolated enum MacError: LocalizedError {
     /// The bridge answered but Splash isn't serving: starting (an empty or "starting" message),
     /// or why it failed.
     case notServing(String)
+    /// The chat no longer fits the model's context (Splash's `context_length_exceeded`).
+    case contextFull(String)
 
     var errorDescription: String? {
         switch self {
@@ -809,6 +879,7 @@ nonisolated enum MacError: LocalizedError {
         case .http(let code, _, let message): "The Mac answered with HTTP \(code)\(message.map { ": \($0)" } ?? "")."
         case .server(let message): "Splash on the Mac: \(message)"
         case .noVision(let model): "\(MacLink.displayName(model)) on the Mac can't see images."
+        case .contextFull(let model): "This chat is too long for \(MacLink.displayName(model)) to read in one go."
         }
     }
 
@@ -826,6 +897,7 @@ nonisolated enum MacError: LocalizedError {
         switch self {
         case .unreachable: .macUnreachable
         case .noModel, .http(404, _, _), .modelChanged: .macNoModel
+        case .contextFull: .contextFull
         case .http, .server, .noVision, .notPaired, .untrusted, .notServing, .refused: .macFailed
         }
     }

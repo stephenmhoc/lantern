@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 import LlamaKit
 import UIKit
 
@@ -247,9 +249,10 @@ final class AssistantCell: UICollectionViewCell, UITextViewDelegate {
     private let thinkingText = makeTextView(style: .callout, color: .secondaryLabel)
     /// The thought process, set off from the answer by a bar down its leading edge.
     private let thinkingBox = UIView()
-    /// "Searched for “…”": its menu lists each search's sources, which open in the browser.
+    /// "Searched for “…”", "Searched your library for “…”": its menu lists each search's sources
+    /// (web pages open in the browser) and each library lookup's articles.
     private let searchButton = UIButton(configuration: .plain())
-    private var renderedSearches: [WebSearch]?
+    private var renderedSearches: ([WebSearch], [LibraryLookup])?
     private let answer = styled(AnswerTextView(), style: .body, color: .label)
     private let errorLabel = UILabel()
     private let errorRow = UIStackView()
@@ -573,7 +576,7 @@ final class AssistantCell: UICollectionViewCell, UITextViewDelegate {
         thoughtTail.isHidden = !(thinkingNow && !thinking.isEmpty && !content.thinkingExpanded)
         if !thoughtTail.isHidden { thoughtTail.text = Self.tail(of: thinking) }
 
-        showSearches(live?.searches ?? message.searches ?? [])
+        showSearches(live?.searches ?? message.searches ?? [], lookups: live?.lookups ?? message.lookups ?? [])
 
         answer.isHidden = text.isEmpty
         let before = renderedKey
@@ -625,24 +628,30 @@ final class AssistantCell: UICollectionViewCell, UITextViewDelegate {
         placeFootnote(width: body.bounds.width)
     }
 
-    /// One line for the searches the model ran, with their sources in its menu: a section per
-    /// search, a row per page (its site underneath), or why the search failed.
-    private func showSearches(_ searches: [WebSearch]) {
-        searchButton.isHidden = searches.isEmpty
-        guard searches != renderedSearches else { return }
-        renderedSearches = searches
-        guard !searches.isEmpty else { return }
-        let failed = searches.allSatisfy { $0.error != nil }
-        let title = failed ? "Couldn't search the web"
-            : searches.count == 1 ? "Searched for “\(searches[0].query)”"
-            : "Searched the web \(searches.count) times"
+    /// One line for the searches and library lookups the model ran, with their sources in its
+    /// menu: a section per search or lookup, a row per page or article (its site or source
+    /// underneath), or why it failed.
+    private func showSearches(_ searches: [WebSearch], lookups: [LibraryLookup]) {
+        searchButton.isHidden = searches.isEmpty && lookups.isEmpty
+        if let rendered = renderedSearches, rendered.0 == searches, rendered.1 == lookups { return }
+        renderedSearches = (searches, lookups)
+        guard !searchButton.isHidden else { return }
+        let title = Self.searchTitle(searches, lookups: lookups)
+        let failed = searches.allSatisfy { $0.error != nil } && lookups.allSatisfy { $0.error != nil }
+        let library = searches.isEmpty
         searchButton.configuration?.title = title
-        searchButton.configuration?.image = UIImage(systemName: failed ? "exclamationmark.magnifyingglass" : "magnifyingglass")
-        let sources = searches.reduce(0) { $0 + $1.results.count }
+        searchButton.configuration?.image = UIImage(systemName: library
+            ? "books.vertical"
+            : failed ? "exclamationmark.magnifyingglass" : "magnifyingglass")
+        let pages = searches.reduce(0) { $0 + $1.results.count }
+        let articles = lookups.reduce(0) { $0 + ($1.isRead ? ($1.error == nil ? 1 : 0) : $1.results.count) }
+        var counts: [String] = []
+        if pages > 0 { counts.append(pages == 1 ? "1 web page" : "\(pages) web pages") }
+        if articles > 0 { counts.append(articles == 1 ? "1 article" : "\(articles) articles") }
         searchButton.accessibilityLabel = title
-        searchButton.accessibilityValue = failed ? nil : "\(sources) sources"
+        searchButton.accessibilityValue = failed ? nil : counts.joined(separator: ", ")
         searchButton.accessibilityHint = "Shows the sources"
-        searchButton.menu = UIMenu(children: searches.map { search in
+        let web: [UIMenuElement] = searches.map { search in
             let rows: [UIMenuElement] = if let error = search.error {
                 [UIAction(title: error, attributes: .disabled) { _ in }]
             } else if search.results.isEmpty {
@@ -657,7 +666,78 @@ final class AssistantCell: UICollectionViewCell, UITextViewDelegate {
                 }
             }
             return UIMenu(title: "“\(search.query)”", options: .displayInline, children: rows)
-        })
+        }
+        searchButton.menu = UIMenu(children: web + Self.libraryMenu(lookups))
+    }
+
+    /// The line's words. The web: "Searched for “…”", "Searched the web 3 times". The library: the
+    /// article read, "Read “Frostbite” in MDWiki Medical Encyclopedia", or "Read 2 articles"; with
+    /// nothing read, "Searched your library for “…”". Both: "Searched the web and your library".
+    /// Or that it couldn't.
+    static func searchTitle(_ searches: [WebSearch], lookups: [LibraryLookup]) -> String {
+        let failed = searches.allSatisfy { $0.error != nil } && lookups.allSatisfy { $0.error != nil }
+        if lookups.isEmpty {
+            return failed ? "Couldn't search the web"
+                : searches.count == 1 ? "Searched for “\(searches[0].query)”"
+                : "Searched the web \(searches.count) times"
+        }
+        guard searches.isEmpty else { return failed ? "Couldn't search" : "Searched the web and your library" }
+        if failed { return "Couldn't search your library" }
+        let read = articlesRead(lookups)
+        if read.count == 1, let article = read.first {
+            let title = article.title ?? article.id ?? "an article"
+            return article.sourceTitle.map { "Read “\(title)” in \($0)" } ?? "Read “\(title)”"
+        }
+        if read.count > 1 { return "Read \(read.count) articles" }
+        let searched = lookups.filter(\.isSearch)
+        switch searched.count {
+        case 1: return "Searched your library for “\(searched[0].query ?? "")”"
+        case 2: return "Searched your library twice"
+        default: return "Searched your library \(searched.count) times"
+        }
+    }
+
+    /// The articles a reply read, each once (two sections of one article are one article).
+    private static func articlesRead(_ lookups: [LibraryLookup]) -> [LibraryLookup] {
+        var seen: Set<String> = []
+        return lookups.filter { $0.isRead && $0.error == nil && seen.insert(($0.title ?? $0.id ?? "").lowercased()).inserted }
+    }
+
+    /// The library's part of the menu: what was read, then what the searches also found (each
+    /// article once), with each one's source under it. Plain rows: an article opens nowhere.
+    private static func libraryMenu(_ lookups: [LibraryLookup]) -> [UIMenuElement] {
+        guard !lookups.isEmpty else { return [] }
+        let book = UIImage(systemName: "book.closed")
+        func row(_ title: String, _ subtitle: String?, image: UIImage? = book) -> UIAction {
+            UIAction(title: title, subtitle: subtitle, image: image, attributes: .disabled) { _ in }
+        }
+        var read: [UIMenuElement] = []
+        var shown: Set<String> = []
+        for lookup in lookups where lookup.isRead {
+            let name = lookup.title ?? lookup.id ?? "Article"
+            if let error = lookup.error {
+                read.append(row(name, error, image: UIImage(systemName: "exclamationmark.triangle")))
+            } else if shown.insert(name.lowercased()).inserted {
+                read.append(row(name, lookup.sourceTitle))
+            }
+        }
+        var found: [UIMenuElement] = []
+        for lookup in lookups where lookup.isSearch {
+            if let error = lookup.error {
+                found.append(row("Couldn't search for “\(lookup.query ?? "")”", error, image: UIImage(systemName: "exclamationmark.triangle")))
+                continue
+            }
+            for result in lookup.results where shown.insert(result.title.lowercased()).inserted {
+                found.append(row(result.title, result.source))
+            }
+        }
+        if read.isEmpty && found.isEmpty { found = [row("Nothing matched", nil, image: nil)] }
+        var sections: [UIMenuElement] = []
+        if !read.isEmpty { sections.append(UIMenu(title: "Read", options: .displayInline, children: read)) }
+        if !found.isEmpty {
+            sections.append(UIMenu(title: read.isEmpty ? "Found in Your Library" : "Also Found", options: .displayInline, children: found))
+        }
+        return sections
     }
 
     /// The last line or two of the thought stream, for under the status while it thinks.

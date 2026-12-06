@@ -1,4 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 import Foundation
+import LlamaKit
 
 /// A Mac's models as Settings › Models lists them, and what can be done with them: switch the Mac
 /// to another (`select`), download one (`download`), stop a download. All through the bridge's
@@ -205,6 +208,87 @@ extension MacLink {
     }
 
     var canSwitch: Bool { catalog?.canSwitch ?? false }
+
+    // MARK: The library
+
+    /// The Mac's library, as its catalog last said (nil before it answered, from a bridge before
+    /// 0.4.0, and for a Mac whose bridge has none).
+    var library: BridgeAPI.Catalog.Library? { catalog?.library }
+
+    /// Whether this Mac's models can look things up in its library now: it's ready and has a
+    /// source to search. Whether a reply does also needs the chat's switch and a model with tools.
+    var hasLibrary: Bool { library.map { $0.isReady && !$0.searchedSources.isEmpty } ?? false }
+
+    /// What a reply's status says while a lookup runs: "Searching your library for “frostbite”",
+    /// "Reading “Frostbite”" (the title guessed from the id's path), "Reading “Treatment” in “Frostbite”".
+    nonisolated static func lookingText(_ lookup: LibraryLookup) -> String {
+        if lookup.isSearch { return "Searching your library for “\(lookup.query ?? "")”" }
+        let id = lookup.id ?? ""
+        let path = id.split(separator: "/", maxSplits: 1).last.map(String.init) ?? id
+        let last = path.split(separator: "/").last.map(String.init) ?? path
+        let name = (last.removingPercentEncoding ?? last).replacingOccurrences(of: "_", with: " ")
+        if let section = lookup.section { return "Reading “\(section)” in “\(name)”" }
+        return "Reading “\(name)”"
+    }
+
+    /// Runs a lookup a model asked for in this Mac's library (`POST /lantern/v1/library/search` or
+    /// `/read`, on this link's route and session) and returns it with what came back, or why it
+    /// failed. Never throws: a failed lookup is told to the model, which answers anyway.
+    func lookUp(_ asked: LibraryLookup) async -> LibraryLookup {
+        var lookup = asked
+        let path = asked.isSearch ? "/lantern/v1/library/search" : "/lantern/v1/library/read"
+        // The bridge's own deadlines are 6 s for a search and 10 s for a read; the rest is the trip.
+        guard let host = route.host, var request = MacPairing.request(host, path, timeout: asked.isSearch ? 15 : 20, slot: slot) else {
+            lookup.error = "\(computerName) can't be reached."
+            return lookup
+        }
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        do {
+            request.httpBody = asked.isSearch
+                ? try JSONEncoder().encode(BridgeAPI.LibrarySearchRequest(query: asked.query ?? ""))
+                : try JSONEncoder().encode(BridgeAPI.LibraryReadRequest(id: asked.id ?? "", section: asked.section))
+            let (data, response) = try await session.data(for: request)
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard code == 200 else {
+                let body = try? JSONDecoder().decode(BridgeAPI.ErrorBody.self, from: data)
+                lookup.error = switch code {
+                case 404 where asked.isRead: body?.message ?? "There's no such article in the library."
+                case 504: body?.message ?? "The library took too long to answer."
+                case 401: "This device isn't paired with \(computerName) any more."
+                default: body?.message.flatMap { $0.isEmpty ? nil : $0 } ?? "The library answered with HTTP \(code)."
+                }
+                if code == 404, asked.isRead { lookup.sections = Self.sections(inError: data) }
+                return lookup
+            }
+            if asked.isSearch {
+                let answer = try JSONDecoder().decode(BridgeAPI.LibrarySearchAnswer.self, from: data)
+                lookup.results = answer.results.map {
+                    LibraryLookup.Result(id: $0.id, title: $0.title, source: $0.source ?? "", excerpt: $0.excerpt ?? "")
+                }
+            } else {
+                let answer = try JSONDecoder().decode(BridgeAPI.LibraryReadAnswer.self, from: data)
+                lookup.title = answer.title
+                lookup.sourceTitle = answer.source
+                lookup.text = answer.text ?? ""
+                lookup.sections = answer.sections.flatMap { $0.isEmpty ? nil : $0 }
+                lookup.total = answer.total
+            }
+        } catch is DecodingError {
+            lookup.error = "The library's answer couldn't be read."
+        } catch {
+            lookup.error = "\(computerName) couldn't be reached."
+        }
+        return lookup
+    }
+
+    /// The sections a 404 for a missing section lists, so the model can pick again: in the error
+    /// object or beside it.
+    private nonisolated static func sections(inError data: Data) -> [String]? {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        let list = ((object["error"] as? [String: Any])?["sections"] as? [String]) ?? (object["sections"] as? [String])
+        return list?.isEmpty == false ? list : nil
+    }
 
     /// Asks the Mac for its catalog now (finding it first, if need be).
     func refreshCatalog() async {

@@ -6,3 +6,6 @@ Vendor/
 Lantern.xcodeproj/
 .build/
 .swiftpm/
+# Local only: agent plans and worktrees, and the bridge built by `go build` in Bridge/.
+.claude/
+Bridge/bridge

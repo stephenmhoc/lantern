@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 package main
 
 import (
@@ -24,6 +26,9 @@ import (
 //	POST /lantern/v1/models/select           {id}: switch Splash to it, for every device
 //	POST /lantern/v1/models/download         {id}: download it (one at a time, in order)
 //	POST /lantern/v1/models/cancel-download  {id}
+//	GET  /lantern/v1/library      the library (also in the catalog, as `library`)
+//	POST /lantern/v1/library/search          {query, limit?, excerpt?}: search it (libraryapi.go)
+//	POST /lantern/v1/library/read            {id, section?, length?}: read an article
 //	GET  /v1/models               Splash's model, with `lantern` details
 //	POST /v1/chat/completions     passed to Splash, streamed back as it comes
 //
@@ -41,6 +46,9 @@ func (s *server) handler() http.Handler {
 	mux.Handle("POST /lantern/v1/models/select", s.authed(func(w http.ResponseWriter, r *http.Request) { s.b.selectModel(w, r, false) }))
 	mux.Handle("POST /lantern/v1/models/download", s.authed(s.b.downloadModel))
 	mux.Handle("POST /lantern/v1/models/cancel-download", s.authed(s.b.cancelDownload))
+	mux.Handle("GET /lantern/v1/library", s.authed(func(w http.ResponseWriter, r *http.Request) { writeJSON(w, s.b.library.snapshot(false)) }))
+	mux.Handle("POST /lantern/v1/library/search", s.authed(s.b.librarySearch))
+	mux.Handle("POST /lantern/v1/library/read", s.authed(s.b.libraryRead))
 	mux.Handle("GET /v1/models", s.authed(s.models))
 	mux.Handle("POST /v1/chat/completions", s.authed(s.complete))
 	return mux

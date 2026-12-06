@@ -97,6 +97,17 @@ jobs:
           scripts/fetch-tailscale.sh
           xcodegen generate
 
+      # libzim with Xapian and ICU for the library's helper (lantern-zim), built from pinned,
+      # checksummed sources. Cached on the script: a no-op until its pins change.
+      - name: Cache libzim
+        uses: actions/cache@v4
+        with:
+          path: Vendor/libzim
+          key: libzim-${{ runner.os }}-${{ hashFiles('scripts/fetch-libzim.sh') }}
+
+      - name: Build libzim
+        run: scripts/fetch-libzim.sh macos
+
       - name: Compute Version
         env:
           GH_TOKEN: ${{ github.token }}

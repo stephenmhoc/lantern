@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 import SwiftUI
 
 /// The first row of a Mac's section in Settings › Models: nothing when its models can answer, else

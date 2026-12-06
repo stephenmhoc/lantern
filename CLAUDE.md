@@ -63,9 +63,11 @@ Apple Intelligence only names chats (`ChatTitler`).
   On This Mac is never blank: built-in rows until the bridge answers; Splash is a section of its
   own under it, its version and its one fix; a model Splash is missing or too old for has a
   Download that updates Splash first, in the bridge: `update_splash`),
-  `ModelSetupView` (the welcome only), `SettingsView` (`SettingsPage`; three parts: General, the
-  masked Tavily key, Personalization, Show Reply Stats, iCloud; Models; Connections, the Mac and
-  Tailscale; the sheet's root lists them with their values, then the build and its expiry),
+  `ModelSetupView` (the welcome only), `SettingsView` (`SettingsPage`; four parts: General, the
+  masked Tavily key, Personalization, Show Reply Stats, iCloud; Models; Library (`LibraryView`, the
+  Mac's ZIM folder; also on a device paired to a Mac with one); Connections, the Mac and
+  Tailscale; the sheet's root lists them with their values, then the build and its expiry, then
+  the GPL line, Source Code and Acknowledgements),
   `PersonalizationView`, `Computers/` (Settings › Connections: the paired Mac, or pairing;
   `MacSectionStatus`, a Mac's problem with its one fix),
   `LanternCommands` (the iPad menu bar, `BuildExpiry`), `DebugLaunch` (launch arguments, the e2e).
@@ -74,13 +76,17 @@ Apple Intelligence only names chats (`ChatTitler`).
   to paired devices on :11443: switching models, explicit downloads, installing Splash with
   Homebrew, and a tsnet node for the tailnet. At most one Splash ever runs on its port, and a
   switch starts the next only once the last (launcher and engine, its whole process group) has
-  exited (`procs.go`, Bridge/README.md "One Splash, ever"); `bridge-e2e.sh --fake` proves it. `scripts/mac-bundle.sh` builds it into the Mac app with its LaunchAgent.
+  exited (`procs.go`, Bridge/README.md "One Splash, ever"); `bridge-e2e.sh --fake` proves it. It also runs `lantern-zim` for the library (below). `scripts/mac-bundle.sh` builds both into the Mac app with its LaunchAgent.
+- `Packages/ZimKit` (C++): the library's core over our own libzim build (`scripts/fetch-libzim.sh`,
+  no mmap) and `lantern-zim`, its helper on the Mac, newline JSON-RPC over stdio. Its protocol is in
+  its README.
 
 ## Commands
 
 ```sh
 scripts/fetch-llama.sh      # pinned llama.cpp xcframework into Vendor/ (gitignored)
 scripts/fetch-tailscale.sh  # TailscaleKit (needs Go)
+scripts/fetch-libzim.sh     # libzim + Xapian + ICU for the library's helper (Mac; mac-bundle runs it)
 xcodegen generate           # after changing project.yml or adding files
 ```
 
@@ -238,6 +244,20 @@ DEVELOPER_ID_CERT_PASSWORD and SPARKLE_PRIVATE_KEY.
   the key), so flipping it makes the next reply read the chat again; the Mac is offered it per
   request. Searches are stored on the reply (`StoredMessage.searches`) and rendered back from
   those fields byte for byte, `topic` exactly as the model wrote it (`news` for anything recent).
+- **The library** (Mac models only, 2.2): Settings › Library picks a folder of ZIM files on the
+  serving Mac; the bridge runs `lantern-zim` on it (one archive per `Name`, newest; the folder is
+  only ever read) and serves `/lantern/v1/library/search|read`. The Mac's models are offered
+  `search_library` and `read_article` per request when the chat's Search Your Library is on
+  (`Conversation.librarySearch`, new chats take `ChatDefaults.library`, on once a folder is
+  chosen) and the catalog's library is ready. Lookups are stored on the reply
+  (`StoredMessage.lookups`) and rendered back byte for byte (`LibraryLookup.modelText`), after the
+  reply's searches. Checks: `bridge-e2e.sh --fake` (stand-in helper), `--library [folder]` (the
+  real one), and `scripts/library-eval.py` (do the models reach for the right tool; 12/12 on
+  Inkling and Qwen 4 at 2.2).
+- **Lantern is free software** (GPL-3.0-or-later, because libzim and Xapian are GPL and gVisor is
+  Apache-2.0). Every first-party source carries the SPDX line; `THIRD_PARTY_NOTICES.md` lists
+  everything bundled and ships in the app (Settings › Acknowledgements). Regenerate it when a pin
+  moves, and keep the release body's Source section.
 - **Images** go through the model's projector, loaded only when a chat has one; each is encoded
   once. The Mac gets `image_url` data URLs if its model lists `vision`.
 - **Leaving the app** stops an on-device reply ("Stopped when you left Lantern") and unloads the

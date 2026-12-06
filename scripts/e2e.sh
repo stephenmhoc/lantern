@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
 # The app's end-to-end check, in the simulator: launch, ask a question, get an answer, retry it,
 # reopen the chat and ask a follow-up (EndToEnd in Lantern/Views/DebugLaunch.swift).
 #

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 import SwiftUI
 
 /// Pairing with a Mac, from its QR code's link (`lantern://pair`) or a code typed here: connects,

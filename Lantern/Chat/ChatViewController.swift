@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 import GameController
 import LlamaKit
 import PhotosUI
@@ -32,6 +34,8 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
     var onGetModel: (() -> Void)?
     /// Opens Settings: the Mac's pairing, the web search key.
     var onOpenSettings: (() -> Void)?
+    /// Opens Settings › Library (Search Your Library's Set Up ›).
+    var onOpenLibrary: (() -> Void)?
     /// Shows another chat in this window ("Continue in New Chat").
     var onOpenChat: ((Conversation) -> Void)?
     /// Called when typing starts in a chat whose model isn't loaded (or whose Mac route isn't known),
@@ -471,6 +475,7 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
         var value = "\(title), on \(place)"
         if conversation.thinking != .off { value += ", thinks first" }
         if conversation.webSearch, WebSearcher.hasKey { value += ", searches the web" }
+        if conversation.librarySearch, case .toggle = LibraryInfo.pickerRow(selection.link) { value += ", searches your library" }
         composer.modeButton.accessibilityValue = value
         composer.modeButton.isEnabled = live == nil
         composer.syncModeIcon()
@@ -506,11 +511,22 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
                 engine.prepare(conversation)  // the system turn changed: read it while the question is typed
                 refresh()
             })
+        // Only a Mac's model looks things up, and the Mac runs the lookups: nothing on this device
+        // to prepare when it flips.
+        let library = Binding(
+            get: { [unowned self] in conversation.librarySearch },
+            set: { [unowned self] on in
+                conversation.librarySearch = on
+                ChatDefaults.remember(conversation)
+                refresh()
+            })
         let picker = ModelPicker(
             openModels: { [unowned self] in close { self.onGetModel?() } },
             thinking: thinking,
             search: search,
             setUpSearch: { [unowned self] in close { self.onOpenSettings?() } },
+            library: library,
+            setUpLibrary: { [unowned self] in close { self.onOpenLibrary?() } },
             close: { close {} })
         let controller = PickerHost(rootView: AnyView(picker.environment(engine).environment(engine.store).environment(engine.mac)))
         controller.onClose = { [weak self] in if refocus { self?.composer.textView.becomeFirstResponder() } }
@@ -1017,6 +1033,7 @@ struct ChatScreen: View {
     @Environment(Engine.self) private var engine
     @Environment(\.showModel) private var showModel
     @Environment(\.showSettings) private var showSettings
+    @Environment(\.showLibrary) private var showLibrary
     @Environment(\.openChat) private var openChat
     @State private var comparing: ComparisonRequest?
 
@@ -1028,7 +1045,7 @@ struct ChatScreen: View {
 
     var body: some View {
         ChatControllerView(conversation: conversation, engine: engine, revision: revision, showModel: showModel,
-                           showSettings: showSettings, openChat: openChat,
+                           showSettings: showSettings, showLibrary: showLibrary, openChat: openChat,
                            showComparison: { comparing = ComparisonRequest(reply: $0) })
             .ignoresSafeArea(.keyboard)  // the UIKit side follows the keyboard itself
             .safeAreaInset(edge: .top, spacing: 0) { ChatBanner(conversation: conversation) }
@@ -1059,6 +1076,7 @@ struct ChatScreen: View {
         h.combine(conversation.mode)
         h.combine(conversation.thinking)
         h.combine(conversation.webSearch)
+        h.combine(conversation.librarySearch)
         h.combine(conversation.macModel)
         h.combine(engine.running)
         h.combine(engine.live?.id)
@@ -1193,6 +1211,7 @@ private struct ChatControllerView: UIViewControllerRepresentable {
     let revision: Int
     let showModel: OpenSheetAction
     let showSettings: OpenSheetAction
+    let showLibrary: OpenSheetAction
     let openChat: OpenChatAction
     let showComparison: (UUID) -> Void
 
@@ -1200,6 +1219,7 @@ private struct ChatControllerView: UIViewControllerRepresentable {
         let controller = ChatViewController(conversation: conversation, engine: engine)
         controller.onGetModel = { showModel() }
         controller.onOpenSettings = { showSettings() }
+        controller.onOpenLibrary = { showLibrary() }
         controller.onOpenChat = { openChat($0) }
         controller.onShowComparison = { showComparison($0) }
         controller.onBeginTyping = { [conversation, engine] in engine.prepare(conversation) }

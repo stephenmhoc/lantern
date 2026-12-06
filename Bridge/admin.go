@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 package main
 
 import (
@@ -28,6 +30,11 @@ import (
 //	POST   /models/cancel-download {id}
 //	POST   /splash/install         install or update Splash with Homebrew (409 without it)
 //	POST   /splash/restart         try starting Splash again now (after an update, or giving up)
+//	GET    /library                the library, with its folder's path and each source's file
+//	PUT    /library/folder         {path}: use this folder of ZIM files (starts lantern-zim on
+//	                               it) → 202 + the library; "" forgets it
+//	POST   /library/restart        start lantern-zim again now
+//	POST   /library/search, /library/read   as devices ask them (libraryapi.go)
 //	POST   /tailnet/login          start signing in to Tailscale → tailnet status, with auth_url
 //	POST   /tailnet/logout         sign out and forget the tailnet
 //	DELETE /devices/{id}           unpair a device
@@ -99,6 +106,14 @@ func (b *bridge) serveAdmin(ctx context.Context) error {
 		b.splash.poke()
 		w.WriteHeader(http.StatusAccepted)
 	})
+	mux.HandleFunc("GET /library", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, b.library.snapshot(true)) })
+	mux.HandleFunc("PUT /library/folder", b.libraryFolder)
+	mux.HandleFunc("POST /library/restart", func(w http.ResponseWriter, r *http.Request) {
+		b.library.restart()
+		w.WriteHeader(http.StatusAccepted)
+	})
+	mux.HandleFunc("POST /library/search", b.librarySearch)
+	mux.HandleFunc("POST /library/read", b.libraryRead)
 	mux.HandleFunc("POST /tailnet/login", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, b.tailnet.login(r.Context())) })
 	mux.HandleFunc("POST /tailnet/logout", func(w http.ResponseWriter, r *http.Request) {
 		if err := b.tailnet.logout(r.Context()); err != nil {
@@ -155,6 +170,7 @@ type status struct {
 	Catalog     catalog       `json:"catalog"`
 	Devices     []device      `json:"devices"`
 	Tailnet     tailnetStatus `json:"tailnet"`
+	Library     libraryStatus `json:"library"`
 	Proxy       *proxyInfo    `json:"proxy,omitempty"` // the tailnet proxy, while connected
 	// When the code to type stops working, while one shows (the code itself: GET /pairing/code).
 	PairingCodeExpires *time.Time `json:"pairing_code_expires,omitempty"`
@@ -165,6 +181,7 @@ func (b *bridge) status() status {
 		Name: b.name(), Version: version, Port: b.port(), Fingerprint: b.identity.fingerprint,
 		Addresses: nonNil(b.addresses()), Splash: b.splash.snapshot(), Models: []model{},
 		Catalog: b.catalog(), Devices: nonNil(b.devices.list()), Tailnet: b.tailnet.status(), Proxy: b.tailnet.proxyInfo(),
+		Library: b.library.snapshot(true),
 	}
 	if served := b.splash.servedModels(); served != nil {
 		s.Models = served

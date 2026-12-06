@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
 # The GitHub release body for a version: where to get it, then what changed
 # (release-notes/<version>.md). Both release workflows publish it, whichever finishes first
 # creating the release and the other bringing it up to date.
@@ -34,3 +35,7 @@ echo
 echo "## What's new"
 echo
 "$0" --changes "$VERSION"
+echo
+echo "## Source"
+echo
+echo "Lantern is free software under the GNU GPL 3.0 or later. This release's complete source, with its build scripts: [v$VERSION](https://github.com/$REPO/tree/v$VERSION) ([zip](https://github.com/$REPO/archive/refs/tags/v$VERSION.zip)). Third-party licences: [THIRD_PARTY_NOTICES.md](https://github.com/$REPO/blob/v$VERSION/THIRD_PARTY_NOTICES.md)."

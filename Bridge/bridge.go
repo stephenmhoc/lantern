@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 package main
 
 import (
@@ -16,7 +18,7 @@ import (
 	"time"
 )
 
-const version = "0.3.3"
+const version = "0.4.0"
 
 // What the bridge keeps in `settings.json`, edited by the Mac app (or by hand).
 type settings struct {
@@ -27,6 +29,8 @@ type settings struct {
 	SplashPort int `json:"splashPort,omitempty"`
 	// The model Splash serves (catalog.go): absent for the catalog's first, "" for none.
 	Model *string `json:"model,omitempty"`
+	// The library's folder of ZIM files (library.go), by absolute path; "" for none.
+	LibraryFolder string `json:"libraryFolder,omitempty"`
 }
 
 const defaultPort = 11443
@@ -37,14 +41,15 @@ type bridge struct {
 	devices  *deviceStore
 	splash   *splash
 	tailnet  *tailnet
+	library  *library
 
 	mu  sync.Mutex
 	cfg settings
 }
 
 // openBridge reads the bridge's folder. LANTERN_BRIDGE_PORT and LANTERN_SPLASH_PORT override
-// the ports, and LANTERN_BRIDGE_UPSTREAM (http://127.0.0.1:8000) uses a Splash already running
-// instead of starting one.
+// the ports, LANTERN_BRIDGE_UPSTREAM (http://127.0.0.1:8000) uses a Splash already running
+// instead of starting one, and LANTERN_LIBRARY_FOLDER the library's folder.
 func openBridge(dir string) (*bridge, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
@@ -85,6 +90,11 @@ func openBridge(dir string) (*bridge, error) {
 	}
 	save := func(id string) error { return b.update(func(s *settings) { s.Model = &id }) }
 	b.splash = newSplash(dir, splashPort, os.Getenv("LANTERN_BRIDGE_UPSTREAM"), model, save)
+	folder := b.cfg.LibraryFolder
+	if f := os.Getenv("LANTERN_LIBRARY_FOLDER"); f != "" {
+		folder = f // for a run (development, the e2e)
+	}
+	b.library = newLibrary(dir, folder, func(path string) error { return b.update(func(s *settings) { s.LibraryFolder = path }) })
 	b.tailnet = newTailnet(dir, b.port(), b.name, func(ctx context.Context, ln net.Listener) error {
 		return (&server{b: b}).serve(ctx, ln)
 	})

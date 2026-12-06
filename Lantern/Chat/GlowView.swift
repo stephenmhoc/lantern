@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 import UIKit
 
 /// Lantern's waiting state: a small amber flame-glow in place of a spinner. It breathes slowly

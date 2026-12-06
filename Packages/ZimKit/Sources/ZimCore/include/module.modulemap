@@ -1,0 +1,5 @@
+// Swift sees the C API only; the C++ headers in zimkit/ are for C++ consumers (lantern-zim).
+module ZimCore {
+    header "zimkit.h"
+    export *
+}

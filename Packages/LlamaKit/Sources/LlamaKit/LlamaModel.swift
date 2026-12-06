@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 import Accelerate
 import Foundation
 import os
@@ -21,12 +23,20 @@ public struct ChatMessage: Sendable, Hashable, Codable {
     /// templates put in the system turn. Part of the message, so a chat whose tools change no
     /// longer matches its cache or saved state, exactly as its prompt wouldn't. Nil for none.
     public var tools: [String]?
-    public init(role: Role, content: String, images: [Data] = [], searches: [WebSearch] = [], tools: [String] = []) {
+    /// On a reply from a Mac's model: the library lookups it made (`LibraryLookup`), which go back
+    /// to the Mac after the web searches. The on-device templates ignore them. Nil when there were
+    /// none, so saved transcripts from before the library existed still decode and compare equal.
+    public var lookups: [LibraryLookup]?
+    public init(
+        role: Role, content: String, images: [Data] = [], searches: [WebSearch] = [], tools: [String] = [],
+        lookups: [LibraryLookup] = []
+    ) {
         self.role = role
         self.content = content
         self.images = images.isEmpty ? nil : images
         self.searches = searches.isEmpty ? nil : searches
         self.tools = tools.isEmpty ? nil : tools
+        self.lookups = lookups.isEmpty ? nil : lookups
     }
 
     /// Whether this (system) message declares web search.
@@ -35,7 +45,7 @@ public struct ChatMessage: Sendable, Hashable, Codable {
     public var hasImages: Bool { !(images ?? []).isEmpty }
     /// The same turn, text only: what a model without vision sees.
     public var withoutImages: ChatMessage {
-        ChatMessage(role: role, content: content, searches: searches ?? [], tools: tools ?? [])
+        ChatMessage(role: role, content: content, searches: searches ?? [], tools: tools ?? [], lookups: lookups ?? [])
     }
 }
 
@@ -136,6 +146,11 @@ public enum Generation: Sendable {
     /// The model asked to search the web for this; the results follow as `.searched`.
     case searching(String)
     case searched(WebSearch)
+    /// A Mac's model asked to look in the library: what it's doing, ready to show ("Searching your
+    /// library for “frostbite”", "Reading “Frostbite”"); the lookup follows as `.looked`. Never
+    /// sent by `LlamaModel`: only `MacLink.stream` sends these.
+    case looking(String)
+    case looked(LibraryLookup)
     case done(GenerationStats)
 }
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 import SwiftUI
 
 /// Settings > Personalization: the instructions every model gets at the start of a new chat, in

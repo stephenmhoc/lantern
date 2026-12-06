@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 import Foundation
 
 /// What the reply under way is doing, for its cell: a status line with elapsed time, a determinate
@@ -65,6 +67,10 @@ struct PhaseClock {
             intensity = 0.55
         case .searching(let query):
             what = "Searching the web for “\(query)”"
+            intensity = 0.45
+        case .looking(let words):
+            // Already worded by `MacLink.stream`: "Searching your library for “…”", "Reading “…”".
+            what = words
             intensity = 0.45
         case .answering:
             what = "Writing"

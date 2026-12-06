@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 import Foundation
 import LlamaKit
 
@@ -107,6 +109,7 @@ struct Reply {
             reply.searches.append(s)
             print("\n[\(s.results.count) results, topic \(s.topic ?? "none"), dated \(s.results.compactMap(\.published))]", terminator: "")
             print("[\(s.results.count) results\(s.error.map { ", error: \($0)" } ?? "")]")
+        case .looking, .looked: break  // a Mac's library only
         case .reading(let p): if !quiet { print(String(format: "[reading %.0f%%]", p * 100), terminator: "") }
         case .thinking(let t):
             if reply.firstToken == 0 { reply.firstToken = Date().timeIntervalSince(start) }

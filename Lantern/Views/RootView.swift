@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 import SwiftData
 import SwiftUI
 import UIKit
@@ -98,6 +100,7 @@ struct RootView: View {
         }
         .environment(\.showModel, OpenSheetAction { showSettings(.models) })
         .environment(\.showSettings, OpenSheetAction { showSettings() })
+        .environment(\.showLibrary, OpenSheetAction { showSettings(.library) })
         .environment(\.openChat, OpenChatAction { selection = $0 })
         .focusedSceneValue(\.sceneActions, sceneActions)
         .onAppear(perform: start)
@@ -664,6 +667,7 @@ struct RootView: View {
             empty.mode = ChatDefaults.mode
             empty.thinking = ChatDefaults.thinking
             empty.webSearch = ChatDefaults.webSearch
+            empty.librarySearch = ChatDefaults.library
             // A prompt as it would be written today: the date, and any change to the instructions.
             empty.systemPrompt = Engine.systemPrompt()
             empty.lastActive = .now
@@ -684,7 +688,15 @@ struct RootView: View {
             toggleSidebar: { toggleSidebar() }, sidebarVisible: isWide ? columns != .detailOnly : drawerOpen,
             thinking: chatSetting { $0.thinking != .off }, webSearch: chatSetting { $0.webSearch },
             setThinking: { on in changeChat { $0.thinking = on ? .high : .off } },
-            setWebSearch: { on in changeChat { $0.webSearch = on } })
+            setWebSearch: { on in changeChat { $0.webSearch = on } },
+            librarySearch: Self.libraryAvailable ? chatSetting({ $0.librarySearch }) : nil,
+            setLibrarySearch: { on in changeChat { $0.librarySearch = on } })
+    }
+
+    /// Whether the model that answers can look things up in its Mac's library now.
+    private static var libraryAvailable: Bool {
+        if case .toggle = LibraryInfo.pickerRow(ModelSelection.shared.link) { return true }
+        return false
     }
 
     /// One of the open chat's settings, for the menu bar: nil while it can't change (no chat, or
@@ -694,7 +706,7 @@ struct RootView: View {
         return value(selection)
     }
 
-    /// Changes the open chat's Think First or Search the Web from the menu bar, as the model
+    /// Changes the open chat's Think First, Search the Web or Search Your Library from the menu bar, as the model
     /// picker does: remembered for new chats, and the model gets ready for the new system turn.
     private func changeChat(_ change: (Conversation) -> Void) {
         guard let selection, engine.running != selection.persistentModelID else { return }

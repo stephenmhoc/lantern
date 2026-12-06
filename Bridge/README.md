@@ -17,13 +17,18 @@ lantern-bridge models              # the catalog
 lantern-bridge serve-model <id>    # switch Splash to a model (`none` stops serving)
 lantern-bridge tailscale login     # sign in to Tailscale: prints the URL to open
 lantern-bridge tailscale logout
+lantern-bridge library             # the library: its folder, state and sources
+lantern-bridge library folder <path>   # use a folder of ZIM files ("" forgets it)
+lantern-bridge library search <query>  # search it, as a device does
+lantern-bridge library read <id> [section]
+lantern-bridge library restart
 ../scripts/bridge-e2e.sh [--fake | --spawn]  # end to end (see the script's header)
 ```
 
 Its folder is `~/Library/Application Support/Lantern/Bridge` (`LANTERN_BRIDGE_DIR`): `cert.pem`,
 `key.pem`, `devices.json` (token hashes), `settings.json` (`name`, `port`, `splashPort`, `model`),
 `tailnet/` (the Tailscale node's state, 0700), `admin.sock`, `splash.log`, `splash.pid`,
-`download.log`, `install.log`, `tailnet.log`.
+`download.log`, `install.log`, `tailnet.log`, `library.log` (the library helper's stderr).
 
 `serve` takes its port before anything else. Another `lantern-bridge` on it (Lantern for Mac 1.x
 ran one as the app's child, which outlives the app; an update leaves the old binary running) is
@@ -36,7 +41,9 @@ For development: `LANTERN_BRIDGE_PORT` and `LANTERN_SPLASH_PORT` set the ports,
 `LANTERN_BRIDGE_UPSTREAM=http://127.0.0.1:8000` uses a Splash already running instead of starting
 one (adopted: its one model, no switching or downloads), `LANTERN_BRIDGE_BONJOUR=off` doesn't
 advertise, `LANTERN_SPLASH_BIN` and `LANTERN_BREW_BIN` stand in for `splash` and `brew`,
-`LANTERN_MEMORY_GB` for the Mac's memory, and `LANTERN_TAILNET_HOST` for the Mac's MagicDNS name.
+`LANTERN_MEMORY_GB` for the Mac's memory, `LANTERN_TAILNET_HOST` for the Mac's MagicDNS name,
+`LANTERN_ZIM_BIN` for `lantern-zim`, `LANTERN_LIBRARY_FOLDER` for the library's folder (for a run)
+and `LANTERN_LIBRARY_SILENCE` (`4s`) for how long a helper may say nothing before it's killed.
 
 ## Splash
 
@@ -189,6 +196,9 @@ Everything but pairing needs `Authorization: Bearer <token>`. Errors are `{"erro
 | `POST /lantern/v1/models/select` | `{id}` → 202 + catalog: Splash switches to it, for every device. 400 no id; 404 unknown; 409 `code` `not_installed`, `unsupported` or `cannot_switch` (adopted) |
 | `POST /lantern/v1/models/download` | `{id, update_splash?}` → 202 + catalog; again while it runs changes nothing. With `update_splash: true` a model Splash is missing or too old for installs or updates Splash first, then downloads (above). 404 unknown; 409 `unsupported` (also for memory, whatever `update_splash`), `cannot_switch`, `no_homebrew`; 503 `splash_missing` |
 | `POST /lantern/v1/models/cancel-download` | `{id}` → 200 + catalog |
+| `GET /lantern/v1/library` | the library object (below; also the catalog's `library`) |
+| `POST /lantern/v1/library/search` | `{query, limit?: 5 (1–20), excerpt?: 500 (50–2000)}` → `{"results": [{"id", "title", "source", "excerpt"}], "searched": 12}`. A stopped helper is started first. 400 `bad_request` (no query); 503 `library_unavailable`; 504 `library_slow` (6 s) |
+| `POST /lantern/v1/library/read` | `{id, section?, length?: 8000 (200–50000)}` → `{"id", "title", "source", "text", "sections": [], "total"?}` (`total` only when cut). 404 `not_found` (unknown source, article, or not text; a missing section's carries `error.sections`); 503; 504 `library_slow` (10 s); 502 `library_error` |
 | `GET /v1/models` | Splash's model (below); 503 with a message while Splash isn't ready ("Inkling 2 Mini is starting.") |
 | `POST /v1/chat/completions` | passed to Splash, streamed back event by event; 503 while it isn't ready. No `model`: the current one. Another model's id: 409 `{"error": {"message": "Mac Studio is serving Qwen 4 35B-A3B now.", "code": "model_changed", "model": "<current id>"}}` |
 
@@ -267,11 +277,58 @@ While connected, a CONNECT proxy on `127.0.0.1:<port>` dials anything on the tai
 sends `Proxy-Authorization: Basic base64("lantern:<token>")`: the Mac app's way to reach another
 Mac's bridge over the tailnet. The port and token are new each start, and only in the admin status.
 
+## The library
+
+A folder of ZIM files (Kiwix's Wikipedia, Stack Overflow…) that the Mac's models, and devices'
+chats answered by them, search. The bridge runs `lantern-zim` (`Packages/ZimKit`, beside the
+bridge in `Contents/MacOS`) as a child: newline-delimited JSON-RPC 2.0 over stdio (`mcp.go`),
+its protocol in `Packages/ZimKit/README.md`. The helper reads (libzim), ranks, keeps one
+edition per `Name` and turns articles into text; it writes nothing anywhere. The bridge keeps the
+folder (`settings.json`'s `libraryFolder`).
+
+**The helper runs on demand**, so no ZIM stays open and the drive can be ejected: it's started
+for a search or a read (which wait for it: about 40 ms plus `open`), for the first look at a
+folder (the bridge started, a folder chosen, Restart) and when the folder is seen to have
+changed, and stopped after 3 idle minutes (no search, read or open). While it's stopped the
+library object doesn't change (`ready` with the last sources), and the bridge only looks at the
+folder itself, a stat and a listing of its top-level `*.zim` (name, size, mtime, device, inode;
+no ZIM opened), at most once a minute and only when someone asks for the library object (the
+admin `/status` or `/library`, a device's catalog or `/library`): nothing runs on a timer while
+nobody asks, so the Mac app's status poll neither wakes a sleeping drive nor keeps the helper
+running. That look sets `folder_missing` or `no_access`; the folder back, changed, or with files
+still copying, the helper opens it again (a fresh helper when the folder comes back).
+
+It's supervised while it runs: restarted when it exits (2 s, doubling to 5 min) or when it has
+said nothing for 60 s while answers are owed (it's pinged after 30 s of that, which a busy helper
+answers). Stopping closes its stdin. A drive pulled and plugged back in recovers by itself: the
+helper closes every archive when the folder is gone, keeps an archive only if its file has the
+same device, inode, size and mtime, and reopens the library once when a read or search fails
+with an I/O error (`scripts/bridge-e2e.sh --remount`). Development: `LANTERN_LIBRARY_IDLE`,
+`LANTERN_LIBRARY_LOOK` and `LANTERN_LIBRARY_SILENCE` (durations) shorten the three.
+
+The library object, in the catalog (`library`) and the admin status:
+
+```json
+{"state": "ready", "message": "", "folder": "Offline", "server": "1.0.0", "waiting": 0,
+ "sources": [{"id": "mdwiki_en_all", "title": "MDWiki Medical Encyclopedia", "description": "…",
+              "language": "eng", "pages": 71701, "bytes": 10752256261, "date": "2025-11-14",
+              "search": "full", "searched": true},
+             {"id": "wikipedia_en_all", "title": "Wikipedia", "…": "…", "searched": false, "duplicate": true}]}
+```
+
+`state`: `none` (no folder), `starting`, `ready`, `empty`, `folder_missing`, `no_access`,
+`failed` (`message` says why, one sentence). `waiting` counts ZIM files not opened yet because
+they're still being copied (modified in the last 60 s; a file dated in the future has settled);
+with no sources and files waiting the state is `empty` and `message` says "1 file in “Offline”
+is still copying." `sources` are in search order; `search` is `full`,
+`titles` (no full-text index) or `none` (unreadable, with `error`). Devices never get a path: the
+admin object adds `path` and each source's `file`.
+
 ## Admin API (`admin.sock`, this user only)
 
 | | |
 |---|---|
-| `GET /status` | `name, version, port, fingerprint, addresses, splash, models, catalog, devices, tailnet, proxy, pairing_code_expires` |
+| `GET /status` | `name, version, port, fingerprint, addresses, splash, models, catalog, devices, tailnet, proxy, library, pairing_code_expires` |
 | `GET /models` | the catalog |
 | `POST /models/select` | `{id}`, as devices; `{"id": ""}` stops serving (Splash stops, the bridge stays) |
 | `POST /models/download`, `POST /models/cancel-download` | `{id}` (`update_splash` too), as devices |
@@ -284,6 +341,10 @@ Mac's bridge over the tailnet. The port and token are new each start, and only i
 | `GET /pairing/code` | the code showing now → `{code, expires}`, or 404 |
 | `DELETE /pairing/code` | stop showing it |
 | `DELETE /devices/{id}`, `POST /devices/{id}/name`, `PUT /name` | as before |
+| `GET /library` | the library, with `path` and `file`s |
+| `PUT /library/folder` | `{path}` → 202 + the library; 400 not an absolute path to a folder. `""` forgets it (the helper stops) |
+| `POST /library/restart` | start the helper again now |
+| `POST /library/search`, `POST /library/read` | as devices |
 
 `status.tailnet` is `{state: "signed_out"|"starting"|"needs_login"|"connected"|"failed", auth_url,
 message, host, ips, account, address}`, and `status.proxy` `{port, token}` while connected.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 import Foundation
 
 /// Where a model runs: on this device, on the paired Mac, or (a Mac) on this Mac's own Splash.

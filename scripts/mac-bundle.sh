@@ -1,7 +1,9 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Xcode build phase, Mac Catalyst only: puts what a Mac that serves needs into Lantern.app.
 #
 #   Contents/MacOS/lantern-bridge                          Bridge/ (Go), built here
+#   Contents/MacOS/lantern-zim                             Packages/ZimKit (C++), the library's helper
 #   Contents/Library/LaunchAgents/<bundle id>.bridge.plist the agent that runs it at login and
 #                                                          while Lantern is closed (MacServer
 #                                                          registers it with SMAppService)
@@ -22,6 +24,25 @@ if [ -n "${EXPANDED_CODE_SIGN_IDENTITY:-}" ]; then
   stamp=--timestamp=none; [ "$CONFIGURATION" = Release ] && stamp=--timestamp
   codesign --force --options runtime $stamp -i "$label" --sign "$EXPANDED_CODE_SIGN_IDENTITY" "$bridge"
 fi
+
+# --- lantern-zim: the library's helper, which the bridge runs as a child to read ZIMs
+# (Packages/ZimKit: libzim with Xapian, from scripts/fetch-libzim.sh's pinned build; that's a
+# no-op once built, about a minute from clean). Built outside Xcode's environment, so SwiftPM
+# sees a plain macOS build, then stripped and signed with an identifier of its own.
+zim="$contents/MacOS/lantern-zim"
+env -i HOME="$HOME" PATH="/usr/bin:/bin:/usr/sbin:/sbin" DEVELOPER_DIR="${DEVELOPER_DIR:-}" \
+  "$SRCROOT/scripts/fetch-libzim.sh" macos
+zimbuild() {
+  env -i HOME="$HOME" PATH="/usr/bin:/bin:/usr/sbin:/sbin" DEVELOPER_DIR="${DEVELOPER_DIR:-}" \
+    xcrun swift build -c release --arch arm64 --package-path "$SRCROOT/Packages/ZimKit" --product lantern-zim "$@"
+}
+zimbuild
+cp -f "$(zimbuild --show-bin-path)/lantern-zim" "$zim"
+strip -x "$zim"
+if [ -n "${EXPANDED_CODE_SIGN_IDENTITY:-}" ]; then
+  codesign --force --options runtime $stamp -i "$PRODUCT_BUNDLE_IDENTIFIER.zim" --sign "$EXPANDED_CODE_SIGN_IDENTITY" "$zim"
+fi
+# --- end lantern-zim
 
 rm -f "$contents/Library/LaunchAgents/"*.plist
 cat >"$plist" <<EOF

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 import Foundation
 
 /// The one door between the Mac app (Mac Catalyst, so UIKit) and MacSupport.bundle, which holds

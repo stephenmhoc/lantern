@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 import SwiftUI
 
 /// Shown in an empty chat, the page Lantern opens on: the flame and "Ask anything". It's the

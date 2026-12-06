@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 #if targetEnvironment(macCatalyst)
 import Foundation
 import Observation
@@ -37,6 +39,8 @@ final class MacServer {
         var splash: Splash?
         var devices: [PairedDevice]
         var catalog: BridgeAPI.Catalog?
+        /// This Mac's library, with its folder's `path` and each source's `file` (bridge 0.4.0 on).
+        var library: BridgeAPI.Catalog.Library?
         var tailnet: TailnetStatus?
         /// The tailnet CONNECT proxy, while the node is connected.
         var proxy: Proxy?
@@ -404,8 +408,24 @@ final class MacServer {
         unregisterIfNeeded()
     }
 
-    private func post(_ path: String, body: Data = Data()) async throws {
-        let (code, data) = try await AdminSocket.request("POST", path, body: body)
+    // MARK: - The library
+
+    /// Picks the folder of ZIM files the bridge's library reads (its path: the app isn't
+    /// sandboxed, and the bridge is the one that reads it, also while Lantern is closed). The
+    /// bridge saves it and opens it; what it found comes as `status.library`. An empty path stops
+    /// the library and forgets the folder.
+    func setLibraryFolder(_ path: String) async throws {
+        try await post("/library/folder", method: "PUT", body: try JSONEncoder().encode(["path": path]))
+    }
+
+    /// Opens the library again now (Try Again, after it failed).
+    func restartLibrary() async {
+        _ = try? await AdminSocket.request("POST", "/library/restart")
+        await refresh()
+    }
+
+    private func post(_ path: String, method: String = "POST", body: Data = Data()) async throws {
+        let (code, data) = try await AdminSocket.request(method, path, body: body)
         guard code < 300 else {
             let error = try? JSONDecoder().decode(BridgeAPI.ErrorBody.self, from: data)
             if error?.code == "no_homebrew" { throw AdminSocket.Failure(status: code, message: "Homebrew isn't installed.") }

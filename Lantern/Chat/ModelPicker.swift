@@ -1,8 +1,11 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 import SwiftUI
 
 /// The composer's model button opens this: a sheet on iPhone (half height, pulls up to full), a
 /// popover on iPad and the Mac. The model that answers (picked in Settings › Models, for every
-/// chat: its row leads there), then how this chat answers: Think First and Search the Web.
+/// chat: its row leads there), then how this chat answers: Think First, Search the Web, and with a
+/// Mac's model, Search Your Library.
 struct ModelPicker: View {
     /// Opens Settings › Models.
     let openModels: () -> Void
@@ -10,6 +13,10 @@ struct ModelPicker: View {
     var search: Binding<Bool>?
     /// Opens Settings, where the Tavily key goes.
     var setUpSearch: (() -> Void)?
+    /// The chat's Search Your Library.
+    var library: Binding<Bool>?
+    /// Opens Settings › Library (this Mac, with no folder yet).
+    var setUpLibrary: (() -> Void)?
     let close: () -> Void
     @Environment(Engine.self) private var engine
     @Environment(ModelStore.self) private var store
@@ -69,6 +76,7 @@ struct ModelPicker: View {
                              : "Searching uses your own Tavily API key. Add it in Settings.")
                     }
                 }
+                if let library { librarySection(library) }
             }
             .toggleStyle(.switch)  // the Mac's checkbox reads as a form, not a setting of the chat
             .scrollContentBackground(.hidden)
@@ -78,6 +86,51 @@ struct ModelPicker: View {
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { DoneButton(action: close) }
             }
+        }
+    }
+
+    /// Search Your Library: only for a Mac's model that takes tools. With a library there, the
+    /// chat's switch; on this Mac with none yet, a row to Settings › Library; else nothing (an
+    /// iPhone never sets one up).
+    @ViewBuilder private func librarySection(_ on: Binding<Bool>) -> some View {
+        switch LibraryInfo.pickerRow(selection.link) {
+        case .hidden:
+            EmptyView()
+        case .setUp:
+            Section {
+                Button { setUpLibrary?() } label: {
+                    LabeledContent {
+                        HStack(spacing: 4) {
+                            Text("Set Up")
+                            Image(systemName: "chevron.forward").font(.footnote.weight(.semibold)).accessibilityHidden(true)
+                        }
+                        .foregroundStyle(Color(.secondaryLabel))
+                    } label: {
+                        Label { Text("Search Your Library").foregroundStyle(Color(.label)) } icon: { Image(systemName: "books.vertical") }
+                    }
+                }
+                .accessibilityHint("Opens Settings to pick a folder of ZIM files")
+            } footer: {
+                Text("Pick a folder of offline Wikipedia, Stack Overflow and more, and the model looks things up in it.")
+            }
+        case .toggle(let library):
+            Section {
+                Toggle(isOn: on) { Label("Search Your Library", systemImage: "books.vertical") }
+            } footer: {
+                Text(libraryFooter(library))
+            }
+        }
+    }
+
+    private func libraryFooter(_ library: LibraryInfo) -> String {
+        let place = selection.place == .thisMac ? "this Mac" : selection.link?.computerName ?? "your Mac"
+        switch library.state {
+        case .ready:
+            return "The model looks things up in the library on \(place) (\(library.summary)) when a question needs it."
+        case .starting:
+            return "The library on \(place) is starting. The model looks things up in it once it's ready."
+        default:
+            return "The library on \(place) isn't working. \(selection.place == .thisMac ? "See" : "Check it on that Mac, in") Settings › Library."
         }
     }
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 package main
 
 import (
@@ -200,6 +202,8 @@ type catalog struct {
 	TailnetAddress string          `json:"tailnet_address,omitempty"`
 	Splash         catalogSplash   `json:"splash"`
 	Models         []catalogStatus `json:"models"`
+	// The library (bridge 0.4.0 on): devices offer its tools when it's ready.
+	Library *libraryStatus `json:"library,omitempty"`
 }
 
 type catalogSplash struct {
@@ -260,6 +264,8 @@ func (b *bridge) catalog() catalog {
 		Splash:         catalogSplash{State: st.State, Message: st.Message, Version: st.Version, Homebrew: brewPath() != "", InstallError: s.installError()},
 		Models:         []catalogStatus{},
 	}
+	lib := b.library.snapshot(false)
+	c.Library = &lib
 	served := s.servedModels()
 	unloading, unloadingModel := s.unloadingNow()
 	paused := s.pausedForDownload()

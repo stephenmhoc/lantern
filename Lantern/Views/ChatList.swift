@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 import Foundation
 import LlamaKit
 import SwiftData
@@ -31,10 +33,11 @@ struct ChatSection: Identifiable {
     }
 }
 
-/// What a new chat starts with: the model, thinking and web search last chosen in a chat.
+/// What a new chat starts with: the model, thinking, web search and library search last chosen in a chat.
 enum ChatDefaults {
     /// `modeKey`: before 2.1, where the last chat answered; read once to seed `ModelSelection`.
     nonisolated static let modeKey = "chat.lastMode", thinkingKey = "chat.lastThinking", searchKey = "chat.lastSearch"
+    nonisolated static let libraryKey = "chat.lastLibrary"
     /// Settings' old "Search the Web" switch (see `Conversation.repairModes`).
     nonisolated static let oldSearchKey = "webSearch"
 
@@ -42,11 +45,15 @@ enum ChatDefaults {
     static var mode: Mode { ModelSelection.shared.mode }
     nonisolated static var thinking: Thinking { UserDefaults.standard.bool(forKey: thinkingKey) ? .high : .off }
     nonisolated static var webSearch: Bool { UserDefaults.standard.bool(forKey: searchKey) }
+    /// On until a chat turns it off: new chats look in the library once there is one (it only
+    /// matters when the answering Mac has a ready library), on an iPhone too.
+    nonisolated static var library: Bool { UserDefaults.standard.object(forKey: libraryKey) as? Bool ?? true }
 
     static func remember(_ c: Conversation) {
         let d = UserDefaults.standard
         d.set(c.thinking != .off, forKey: thinkingKey)
         d.set(c.webSearch, forKey: searchKey)
+        d.set(c.librarySearch, forKey: libraryKey)
     }
 }
 

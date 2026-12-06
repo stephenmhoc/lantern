@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 import SwiftUI
 
 /// Settings › Models: the one model that answers every chat on this device (`ModelSelection`).

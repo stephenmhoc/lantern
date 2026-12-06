@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 import Foundation
 import Network
 import Observation
@@ -54,7 +56,7 @@ final class Tailnet {
     private(set) var onlinePeers: Set<String> = []
     /// Who the node is signed in as (the tailnet's login name), once connected.
     private(set) var account: String?
-    /// The tailnet's MagicDNS suffix ("tail7b6e2.ts.net"), for completing a typed short name.
+    /// The tailnet's MagicDNS suffix ("tail1234.ts.net"), for completing a typed short name.
     private(set) var magicDNSSuffix: String?
     /// Requests through the node, once it's connected.
     private(set) var session: URLSession?

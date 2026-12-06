@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
 # The bridge's end-to-end check, on the Mac: bridges of its own (temporary folders, their own
 # ports, no Bonjour), then everything a device and the Mac app do through them:
 #
@@ -22,15 +23,35 @@
 #      download and a switch asked by the big Inkling's id going to the compact one; and a Mac
 #      with 24 GB: Inkling's UD-IQ3_XXS.
 #
+#   3. The library (bridge-e2e-library.sh), with a stand-in lantern-zim: no folder, the helper
+#      missing, the sources in search order (an older edition not searched, one without an index
+#      by titles, one unreadable), a search (the archives the helper is given, ids, limit and
+#      excerpt), reads (a section, the entry's own path, 404s with the sections, ../ refused),
+#      files added and removed, a file still copying (`waiting`), the folder gone and back, no
+#      access, empty, the helper stopped when idle (the library still ready, polling opening
+#      nothing, nothing held open) and started again by a search, the folder gone and back while
+#      it's stopped, a slow search or read 504 without the helper killed, a silent helper killed
+#      and started again, one killed, and no helper left when the bridge goes (SIGTERM or SIGKILL).
+#
 #   scripts/bridge-e2e.sh            against Splash at BRIDGE_E2E_UPSTREAM (http://127.0.0.1:8000)
-#   scripts/bridge-e2e.sh --fake     only the stand-in run (2)
+#   scripts/bridge-e2e.sh --fake     only the stand-in runs (2 and 3)
+#   scripts/bridge-e2e.sh --fake-library   only the library's stand-in run (3)
+#   LANTERN_ZIM_BIN=<lantern-zim> scripts/bridge-e2e.sh --library [folder]   the real library: a
+#                                    temporary bridge runs the helper on the folder (~/Offline);
+#                                    fails if the folder, ~/.cache, ~/.local or ~/.config change
+#   LANTERN_ZIM_BIN=<lantern-zim> scripts/bridge-e2e.sh --remount [folder]   a drive pulled and
+#                                    plugged back in: the smallest ZIM in the folder (read only)
+#                                    copied to a disk image, force-detached and attached again,
+#                                    with the helper alone and through a bridge (an idle helper
+#                                    lets a plain eject work)
 #   scripts/bridge-e2e.sh --spawn    also let a bridge start its own Splash (the installed Inkling,
 #                                    offline) on a spare port, answer once, and stop it (~20 GB)
 #
 # It never touches the bridge Lantern for Mac runs (port 11443 and its folder) and prints no
 # tokens or codes.
 set -euo pipefail
-cd "$(dirname "$0")/../Bridge"
+SCRIPTS=$(cd "$(dirname "$0")" && pwd)
+cd "$SCRIPTS/../Bridge"
 UPSTREAM=${BRIDGE_E2E_UPSTREAM:-http://127.0.0.1:8000}
 PORT=${BRIDGE_E2E_PORT:-11453}
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/bridge-e2e.XXXXXX")
@@ -229,7 +250,13 @@ print("bridge e2e:", "ok" if not failures else f"{len(failures)} failed")
 sys.exit(1 if failures else 0)
 EOF
 
-if [ "${1:-}" != "--fake" ]; then
+MODE=${1:-}
+if [ "$MODE" = "--library" ] || [ "$MODE" = "--fake-library" ] || [ "$MODE" = "--remount" ]; then
+  LIB_MODE=$MODE LIB_FOLDER=${2:-$HOME/Offline} source "$SCRIPTS/bridge-e2e-library.sh"
+  exit 0
+fi
+
+if [ "$MODE" != "--fake" ]; then
   echo "== bridge on :$PORT in front of $UPSTREAM"
   start_bridge "$WORK/bridge" "$PORT" "$UPSTREAM"
   "$PY" -I "$WORK/client.py" "$WORK/bridge" "$PORT" "$WORK/image.jpg" || { tail -20 "$WORK/bridge/bridge.log"; exit 1; }
@@ -751,6 +778,8 @@ c = wait("UD-IQ3_XXS serving", lambda c: entry(c, IQ3)["state"] == "serving")
 check(f"--model {IQ3} " in last_serve() + " ", f"24 GB: Splash serves {last_serve().split()[2]}")
 sys.exit(1 if failures else 0)
 EOF
+
+LIB_MODE=--fake-library source "$SCRIPTS/bridge-e2e-library.sh"
 
 if [ "${1:-}" = "--spawn" ]; then
   SPAWN_PORT=$((PORT + 2))

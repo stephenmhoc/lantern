@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 import Foundation
 
 /// One web search a model ran while answering: what it asked for and what came back, or why it
@@ -27,12 +29,17 @@ public struct WebSearch: Sendable, Hashable, Codable {
     public var results: [Result]
     /// Why there are no results: no internet, not signed in… Nil when the search ran.
     public var error: String?
+    /// On a Mac's reply: the round of calls it was made in (1 for the reply's first), so the
+    /// history sends it back in the turn it was streamed in. Nil on this device's replies, and
+    /// for searches from before rounds were kept.
+    public var round: Int?
 
-    public init(query: String, topic: String? = nil, results: [Result] = [], error: String? = nil) {
+    public init(query: String, topic: String? = nil, results: [Result] = [], error: String? = nil, round: Int? = nil) {
         self.query = query
         self.topic = topic
         self.results = results
         self.error = error
+        self.round = round
     }
 
     /// The tool's name, as the model calls it.

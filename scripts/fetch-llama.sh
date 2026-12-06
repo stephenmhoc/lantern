@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Fetches the pinned llama.cpp xcframework into Vendor/. Run lantern-smoke on each Gemma
 # (--state, --think --stop, with --draft) before moving the pin.
 set -eu

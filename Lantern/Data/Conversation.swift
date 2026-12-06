@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 import Foundation
 import LlamaKit
 import SwiftData
@@ -22,6 +24,11 @@ final class Conversation {
     /// Whether the model may search the web while answering in this chat (the picker's switch,
     /// beside Think First). It only happens with a Tavily key in Settings.
     var webSearch: Bool = false
+    /// Whether a Mac's model may look things up in that Mac's library while answering in this
+    /// chat (the picker's Search Your Library). Only when the answering Mac has a ready library and
+    /// its model takes tools. False in chats from before it existed; new chats start with
+    /// `ChatDefaults.library` (on until turned off).
+    var librarySearch: Bool = false
     /// Never used any more (chats could be pinned). Kept so existing stores open.
     var pinned: Bool = false
     /// In order. Written when a turn starts and ends (and every few seconds while streaming), never
@@ -75,6 +82,7 @@ final class Conversation {
         self.mode = mode
         self.thinking = ChatDefaults.thinking
         self.webSearch = ChatDefaults.webSearch
+        self.librarySearch = ChatDefaults.library
         self.systemPrompt = Engine.systemPrompt()
         self.stateID = UUID().uuidString
     }
@@ -145,6 +153,9 @@ struct StoredMessage: Codable, Hashable, Identifiable {
     /// The web searches the model ran for this answer, in order. Nil for none, and for replies
     /// from before searching existed.
     var searches: [WebSearch]?
+    /// The library lookups a Mac's model made for this answer, in order. Nil for none, and for
+    /// replies from before the library existed. Rendered back after `searches`.
+    var lookups: [LibraryLookup]?
 
     nonisolated var hasAttachments: Bool { !(attachments ?? []).isEmpty }
 
@@ -153,7 +164,9 @@ struct StoredMessage: Codable, Hashable, Identifiable {
     /// byte for byte the same each time (a saved cache is only reused for an identical prefix).
     nonisolated var chatMessage: ChatMessage? {
         guard error == nil, !content.isEmpty || hasAttachments else { return nil }
-        guard isUser else { return ChatMessage(role: .assistant, content: content, searches: searches ?? []) }
+        guard isUser else {
+            return ChatMessage(role: .assistant, content: content, searches: searches ?? [], lookups: lookups ?? [])
+        }
         var parts: [String] = []
         if let dateNote { parts.append(dateNote) }
         for file in attachments ?? [] where file.image == nil {
@@ -185,6 +198,7 @@ struct StoredMessage: Codable, Hashable, Identifiable {
         thoughtSeconds = chosen.thoughtSeconds
         metrics = chosen.metrics
         searches = chosen.searches
+        lookups = chosen.lookups
         versions = list
         versionIndex = index == list.count ? nil : index
     }
@@ -211,6 +225,7 @@ struct ReplyVersion: Codable, Hashable {
     var thoughtSeconds: Double?
     var metrics: ReplyMetrics?
     var searches: [WebSearch]?
+    var lookups: [LibraryLookup]?
 
     init(_ m: StoredMessage) {
         content = m.content
@@ -220,6 +235,7 @@ struct ReplyVersion: Codable, Hashable {
         thoughtSeconds = m.thoughtSeconds
         metrics = m.metrics
         searches = m.searches
+        lookups = m.lookups
     }
 }
 

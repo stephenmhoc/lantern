@@ -1,6 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 import SwiftUI
 
-/// Settings' three parts and the pages pushed inside them.
+/// Settings' four parts and the pages pushed inside them.
 enum SettingsPage: Hashable {
     /// Web Search, Personalization, Show Reply Stats, iCloud.
     case general
@@ -8,6 +10,9 @@ enum SettingsPage: Hashable {
     case models
     /// The paired Mac and pairing, on a Mac also what it serves, and Tailscale (`ConnectionsView`).
     case connections
+    /// The Mac's folder of ZIM archives that its models look things up in (`LibraryView`); on
+    /// iPhone and iPad, read-only, the answering Mac's.
+    case library
     case personalization
     /// The Mac: another Mac it uses, or pairing with one (`ComputersView`), from Connections.
     case otherMac
@@ -20,6 +25,7 @@ enum SettingsPage: Hashable {
         case .general, .personalization: .general
         case .models: .models
         case .connections, .otherMac, .pairDevice: .connections
+        case .library: .library
         }
     }
 
@@ -28,28 +34,33 @@ enum SettingsPage: Hashable {
         case .general: "General"
         case .models: "Models"
         case .connections: "Connections"
+        case .library: "Library"
         case .personalization: "Personalization"
         case .otherMac: "Another Mac"
         case .pairDevice: "Pair a Device"
         }
     }
 
-    /// The three parts' symbols: the rows on iPhone and iPad, the tabs on the Mac.
+    /// The parts' symbols: the rows on iPhone and iPad, the tabs on the Mac.
     var symbol: String {
         switch self {
         case .models: "cpu"
         case .connections: "network"
+        case .library: "books.vertical"
         default: "gearshape"
         }
     }
 
-    static let parts: [SettingsPage] = [.general, .models, .connections]
+    /// The Mac's Settings window has a tab for each. On iPhone and iPad, Library is a row only
+    /// while the answering Mac has a library (`SettingsView`).
+    static let parts: [SettingsPage] = [.general, .models, .connections, .library]
 
     @MainActor @ViewBuilder var view: some View {
         switch self {
         case .general: GeneralSettingsView()
         case .models: ModelsView()
         case .connections: ConnectionsView()
+        case .library: LibraryView()
         case .personalization: PersonalizationView()
         case .otherMac: ComputersView()
         case .pairDevice:
@@ -62,7 +73,7 @@ enum SettingsPage: Hashable {
     }
 }
 
-/// Settings on iPhone and iPad: a sheet whose root lists the three parts. (The Mac's is a window
+/// Settings on iPhone and iPad: a sheet whose root lists the parts. (The Mac's is a window
 /// with a tab for each: `SettingsWindow`.)
 struct SettingsStack: View {
     @Binding var path: [SettingsPage]
@@ -75,8 +86,8 @@ struct SettingsStack: View {
     }
 }
 
-/// The sheet's root: General, Models and Connections, each with what it's set to, then which
-/// build this is.
+/// The sheet's root: General, Models, Connections and (once the answering Mac has one) Library,
+/// each with what it's set to, then which build this is.
 struct SettingsView: View {
     @Environment(Engine.self) private var engine
     @Environment(\.dismiss) private var dismiss
@@ -88,6 +99,9 @@ struct SettingsView: View {
                 row(.general, value: nil)
                 row(.models, value: selection.title)
                 row(.connections, value: engine.mac.isConfigured ? engine.mac.computerName : "Not Paired")
+                if let library = LibraryInfo.answering(engine) {
+                    row(.library, value: library.summary)
+                }
             } footer: {
                 SettingsAbout().padding(.top, 24)
             }
@@ -111,11 +125,20 @@ struct SettingsView: View {
     }
 }
 
-/// Which Lantern this is, and when a TestFlight build stops opening.
+/// Which Lantern this is, that it's free software (its source, the GPL and the notices), and when
+/// a TestFlight build stops opening.
 struct SettingsAbout: View {
+    @State private var showAcknowledgements = false
+
     var body: some View {
         VStack(spacing: 4) {
             Text("Lantern \(Self.version)")
+            Text("Free software under the GNU GPL 3.0 or later, with no warranty.")
+            HStack(spacing: 16) {
+                Link("Source Code", destination: Self.source)
+                Button("Acknowledgements") { showAcknowledgements = true }
+            }
+            .buttonStyle(.borderless)
             if let expiry = BuildExpiry.date {
                 Text("This build stops opening on \(expiry.formatted(date: .long, time: .omitted)). Update it in TestFlight before then.")
                     .foregroundStyle(BuildExpiry.isSoon ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
@@ -123,11 +146,61 @@ struct SettingsAbout: View {
         }
         .multilineTextAlignment(.center)
         .frame(maxWidth: .infinity)
+        .sheet(isPresented: $showAcknowledgements) { Acknowledgements() }
     }
+
+    static let source = URL(string: "https://github.com/stephenmhoc/lantern")!
 
     static var version: String {
         let info = Bundle.main.infoDictionary
         return "\(info?["CFBundleShortVersionString"] as? String ?? "") (\(info?["CFBundleVersion"] as? String ?? ""))"
+    }
+}
+
+/// The GNU GPL and the third-party notices, as bundled with the app (LICENSE and
+/// THIRD_PARTY_NOTICES.md at the repository's root): readable offline.
+struct Acknowledgements: View {
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                NavigationLink("GNU General Public License") {
+                    BundledText(file: "LICENSE").navigationTitle("License")
+                }
+                NavigationLink("Third-Party Notices") {
+                    BundledText(file: "THIRD_PARTY_NOTICES.md").navigationTitle("Third-Party Notices")
+                }
+            }
+            .navigationTitle("Acknowledgements")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { DoneButton { dismiss() } }
+            }
+        }
+    }
+}
+
+/// A text file from the app's bundle, a paragraph per row so a long one scrolls smoothly.
+private struct BundledText: View {
+    let paragraphs: [String]
+
+    init(file: String) {
+        let url = Bundle.main.url(forResource: file, withExtension: nil)
+        let text = url.flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? ""
+        paragraphs = text.components(separatedBy: "\n\n")
+    }
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 10) {
+                ForEach(paragraphs.indices, id: \.self) { Text(verbatim: paragraphs[$0]) }
+            }
+            .font(.caption.monospaced())
+            .textSelection(.enabled)
+            .padding()
+        }
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
