@@ -221,7 +221,7 @@ struct GeneralSettingsView: View {
 
             Section {
                 LabeledContent {
-                    if let syncing { Text(syncing ? "On" : "Off") }
+                    if let syncing { Text(syncing ? (syncProblem == nil ? "On" : "Not Working") : "Off") }
                 } label: {
                     Label("iCloud Sync", systemImage: "icloud")
                 }
@@ -229,7 +229,7 @@ struct GeneralSettingsView: View {
                 VStack(spacing: 0) {
                     Text(syncing == false
                          ? "Chats stay on this \(Device.name). Sign in to iCloud to have them on your other devices too."
-                         : "Your chats are on each of your devices signed in to the same iCloud account.")
+                         : syncProblem ?? "Your chats are on each of your devices signed in to the same iCloud account.")
                         .frame(maxWidth: .infinity, alignment: .leading)
                     #if targetEnvironment(macCatalyst)
                     SettingsAbout().padding(.top, 28)
@@ -244,6 +244,9 @@ struct GeneralSettingsView: View {
 
     /// Whether the chats sync: iCloud signed in, and a store that uses it. Nil until known.
     private var syncing: Bool? { iCloud.map { $0 && ChatStore.syncs } }
+
+    /// Why the chats aren't syncing though iCloud is on (an upload or download that failed).
+    private var syncProblem: String? { SyncStatus.shared.problem }
 
     private func saveKey() {
         let key = newKey.trimmingCharacters(in: .whitespacesAndNewlines)

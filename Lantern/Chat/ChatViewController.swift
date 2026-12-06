@@ -6,9 +6,8 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-/// The chat's one side inset, shared by its header and its message box: the title bar's or
-/// navigation bar's outer items end this far from the window's edges (`RootView`'s
-/// `TitleBarButton` on the Mac), and so does the composer's glass. Also the composer's least
+/// The chat's side inset: the composer's glass ends this far from the window's edges, and on the
+/// Mac the chat's title starts this far from the sidebar's (New Chat is where AppKit puts it). Also the composer's least
 /// distance from the bottom where nothing else (the home indicator, the keyboard) is there.
 enum Chrome {
     static var sideInset: CGFloat {

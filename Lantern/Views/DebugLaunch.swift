@@ -19,7 +19,10 @@ import UIKit
 ///   `pairsheet` (the same, then the pairing sheet for a typed code, as Pair does: the 2.1.4 crash).
 ///   `sidebarhidden` opens with the sidebar hidden (`chathidden`: on the sample chat); `sidebarstress` hides and shows it 40 times,
 ///   resizing the window and changing chats, printing `STRESS` lines and `STRESS done` (the AppKit toolbar crash);
-///   `sidebarframes` hides and shows it once, printing the sidebar buttons every 5 ms (`FRAME` lines).
+///   `sidebarframes` opens the seeded chat, then hides and shows the sidebar once, printing the sidebar
+///   buttons every 5 ms (`FRAME` lines); on the Mac it clicks the title bar's sidebar button, prints its
+///   view, x and opacity and the chat's x, ends with `FRAME check PASS|FAIL`, and with
+///   `-frameshots <path>` saves the window as drawn mid-animation.
 /// - `-testflight`: show the build's expiry date in Settings.
 /// - `-e2e [-mac]`: the app's end-to-end check (`scripts/e2e.sh`): a chat through `Engine`; `-mac`
 ///   picks the paired Mac (on a Mac with none, this Mac) for the run.
@@ -172,30 +175,80 @@ enum DebugLaunch {
 
     /// `-ui sidebarframes`: hides the sidebar, then shows it, printing the title bar's items every
     /// 5 ms through each animation (`FRAME` lines): there should be one sidebar button throughout.
+    /// On the Mac each line also has the sidebar button's view (its address), its x in the window
+    /// (as laid out and as drawn) and its opacity, and `FRAME check` says whether it stayed one view,
+    /// in one place, opaque, through both.
     private static func sidebarFrames(_ hooks: Hooks) async {
         setvbuf(stdout, nil, _IOLBF, 0)
         #if targetEnvironment(macCatalyst)
-        // UIKit keeps the NSToolbar to itself (`titlebar.toolbar` is nil): AppKit's, by name.
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first { $0 !== SettingsWindow.shared.scene }
+        let window = scene?.windows.first { type(of: $0) == UIWindow.self }
+        var views = Set<ObjectIdentifier>(), xs: [CGFloat] = [], alphas: [CGFloat] = [], missing = 0
+        // `-frameshots <path>`: the window as drawn mid-animation (its layers' presentation): its
+        // title bar's band each frame (`<path>-<step>-<ms>.png`, kept in memory until the end), and
+        // the whole window with AppKit's title bar over it at 150 ms (`-full-`).
+        var bands: [(String, UIImage)] = [], fullShots: Set<String> = []
+        func frameShot(_ path: String, step: String, ms: Int) {
+            guard let window else { return }
+            let layer = window.layer.presentation() ?? window.layer
+            if ms < 600 {
+                bands.append((String(format: "%@-%@-%03d", path, step, ms), UIGraphicsImageRenderer(bounds: CGRect(x: 0, y: 0, width: window.bounds.width, height: 60)).image { layer.render(in: $0.cgContext) }))
+            }
+            if ms >= 150, fullShots.insert(step).inserted {
+                let data = UIGraphicsImageRenderer(bounds: window.bounds).pngData { layer.render(in: $0.cgContext) }
+                MacUpdater.support?.snapshot(String(format: "%@-full-%@-%03d", path, step, ms), contents: [data])
+            }
+        }
+        // The toolbar is ours (`MacTitleBar`); its items' views are AppKit's, reached by name.
         func items() -> String {
-            guard let app = (NSClassFromString("NSApplication") as? NSObject.Type)?.value(forKey: "sharedApplication") as? NSObject,
-                  let windows = app.value(forKey: "windows") as? [NSObject],
-                  let toolbar = windows.compactMap({ $0.value(forKey: "toolbar") as? NSObject }).first,
-                  let items = toolbar.value(forKey: "items") as? [NSObject] else { return "no toolbar" }
-            return items.compactMap { item in
-                if item.value(forKey: "hidden") as? Bool == true { return nil }
-                var name = item.value(forKey: "label") as? String ?? ""
-                if name.isEmpty, item.responds(to: NSSelectorFromString("subitems")), let subitems = item.value(forKey: "subitems") as? [NSObject], !subitems.isEmpty {
-                    name = "[" + subitems.map { $0.value(forKey: "label") as? String ?? "?" }.joined(separator: "+") + "]"
+            guard let toolbar = scene?.titlebar?.toolbar else { return "no toolbar" }
+            var toggle = "no sidebar button"
+            let names = toolbar.items.map { item in
+                let name = item.label.isEmpty ? item.itemIdentifier.rawValue.replacingOccurrences(of: "NSToolbar", with: "") : item.label
+                guard item.itemIdentifier == .toggleSidebar, let view = item.value(forKey: "view") as? NSObject else { return name }
+                // Up the superviews to the window: x as laid out and as drawn (the layers'
+                // presentation, mid-animation), and the opacity they multiply to.
+                var x: CGFloat = 0, drawnX: CGFloat = 0, alpha: CGFloat = 1, hidden = false
+                var node: NSObject? = view
+                while let v = node {
+                    let frame = v.value(forKey: "frame") as? CGRect ?? .zero
+                    x += frame.minX
+                    let layer = v.value(forKey: "layer") as? CALayer
+                    drawnX += layer?.presentation()?.frame.minX ?? layer?.frame.minX ?? frame.minX
+                    alpha *= (v.value(forKey: "alphaValue") as? CGFloat ?? 1) * CGFloat(layer?.presentation()?.opacity ?? 1)
+                    hidden = hidden || (v.value(forKey: "hidden") as? Bool ?? false)
+                    node = v.value(forKey: "superview") as? NSObject
                 }
-                if name.isEmpty { name = (item.value(forKey: "itemIdentifier") as? String ?? "?").components(separatedBy: ".").last ?? "?" }
-                if let view = item.value(forKey: "view") as? NSObject {
-                    let frame = (view.value(forKey: "frame") as? CGRect) ?? .zero
-                    let alpha = view.value(forKey: "alphaValue") as? CGFloat ?? 1
-                    let hidden = view.value(forKey: "hiddenOrHasHiddenAncestor") as? Bool ?? false
-                    name += " (x \(Int(frame.minX)), a \(String(format: "%.2f", alpha))\(hidden ? ", hidden" : ""))"
-                }
+                if hidden { alpha = 0 }
+                views.insert(ObjectIdentifier(view))
+                xs += [x, drawnX]
+                alphas.append(alpha)
+                toggle = String(format: "button %@ x %.1f drawn %.1f alpha %.2f", String(describing: Unmanaged.passUnretained(view).toOpaque()), x, drawnX, alpha)
                 return name
-            }.joined(separator: " | ")
+            }
+            if toggle == "no sidebar button" { missing += 1 }
+            // Where the chat is as drawn, to see the column's animation.
+            if let window {
+                var queue: [UIView] = [window]
+                while !queue.isEmpty {
+                    let view = queue.removeFirst()
+                    if view.next is ChatViewController {
+                        var x: CGFloat = 0
+                        var layer: CALayer? = view.layer
+                        while let l = layer { x += (l.presentation() ?? l).frame.minX; layer = l.superlayer }
+                        toggle += String(format: " | chat drawn %.1f", x)
+                        break
+                    }
+                    queue += view.subviews
+                }
+            }
+            return toggle + " | " + names.joined(separator: " | ")
+        }
+        func check() -> String {
+            let spread = (xs.max() ?? 0) - (xs.min() ?? 0)
+            let pass = views.count == 1 && missing == 0 && spread <= 0.5 && (alphas.min() ?? 0) >= 0.999
+            return String(format: "%@: %d view(s), %d frame(s) without it, x within %.2f pt, least alpha %.2f",
+                          pass ? "PASS" : "FAIL", views.count, missing, spread, alphas.min() ?? 0)
         }
         #else
         func items() -> String {
@@ -212,14 +265,33 @@ enum DebugLaunch {
             return found.joined(separator: " | ")
         }
         #endif
+        // A chat with a title, to see where the title goes.
+        hooks.open(sampleTitle)
+        try? await Task.sleep(for: .seconds(1))
         for step in ["hide", "show"] {
             let start = Date.now
+            #if targetEnvironment(macCatalyst)
+            // As a click on the sidebar button does: its action, to its target.
+            if let item = scene?.titlebar?.toolbar?.items.first(where: { $0.itemIdentifier == .toggleSidebar }), let action = item.action {
+                UIApplication.shared.sendAction(action, to: item.target, from: item, for: nil)
+            } else {
+                hooks.toggleSidebar()
+            }
+            #else
             hooks.toggleSidebar()
+            #endif
             while Date.now.timeIntervalSince(start) < 1 {
                 print("FRAME \(step) \(Int(Date.now.timeIntervalSince(start) * 1000))ms: \(items())")
+                #if targetEnvironment(macCatalyst)
+                if let path = value(after: "-frameshots") { frameShot(path, step: step, ms: Int(Date.now.timeIntervalSince(start) * 1000)) }
+                #endif
                 try? await Task.sleep(for: .milliseconds(5))
             }
         }
+        #if targetEnvironment(macCatalyst)
+        print("FRAME check \(check())")
+        for (path, image) in bands { try? image.pngData()?.write(to: URL(fileURLWithPath: path + ".png")) }
+        #endif
         print("FRAME done")
     }
 

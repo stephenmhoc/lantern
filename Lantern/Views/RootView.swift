@@ -19,9 +19,15 @@ struct RootView: View {
     @State private var sheet: Sheet?
     @State private var settingsPath: [SettingsPage] = []
     @State private var columns = NavigationSplitViewVisibility.all
-    /// iPad and Mac: the sidebar column has left the window, at the end of its hide animation, when
-    /// UIKit drops its bar's items: only then does the chat show its own sidebar button (`splitView`).
+    /// iPad: the sidebar column has left the window, at the end of its hide animation: only then
+    /// does the chat show its own sidebar button (`splitView`).
     @State private var sidebarGone = false
+    #if targetEnvironment(macCatalyst)
+    /// The Mac's title bar, a toolbar of our own (`MacTitleBar`).
+    @State private var titleBar = MacTitleBar()
+    /// The sidebar column's width, where the chat's title starts from while it shows.
+    @State private var sidebarWidth: CGFloat = 270
+    #endif
     /// iPhone: whether the side panel is out, and how far a drag has moved it. The drag is plain
     /// state, not `@GestureState`: that snaps back to 0 the instant the finger lifts, so the panel
     /// jumped shut for a frame before animating open. It's put back to 0 in the same animation that
@@ -144,76 +150,57 @@ struct RootView: View {
 
     /// iPad and Mac: the side panel as a column, which can be hidden.
     ///
-    /// The Mac's title bar is an NSToolbar that UIKit builds from the two columns' bars: the
-    /// sidebar's items in its part of the title bar, the chat's after it. Our sidebar button sits
-    /// right after the window's buttons; with the sidebar hidden UIKit drops its items, and the
-    /// chat's bar leads with it, then the chat's title. It joins only once the sidebar column has
-    /// gone (`sidebarGone`), in the same update in which UIKit drops the sidebar's button: added
-    /// with `columns`, both showed while the sidebar slid away. New Chat is the chat's one trailing item,
-    /// at the window's far right whether the sidebar shows or not (the iPad's and iPhone's too).
-    /// The chat's edges are `Chrome.sideInset` from the window's: the window's buttons sit there
-    /// already, and the title (sidebar shown) and New Chat are moved to it (`TitleBarButton`).
-    /// The window draws no title of its own (`MacWindow`): AppKit puts every item after it, so
-    /// the title is the chat's last leading item instead.
-    /// Every item stays enabled: an item that turns disabled or enabled swaps its button for an
-    /// image view, and AppKit's toolbar then throws laying out a constraint to the old one
-    /// ("Unable to install constraint on view", NSToolbarItemGroupLayoutWrapper).
+    /// The Mac's title bar is a toolbar of our own (`MacTitleBar`), not the one UIKit builds from
+    /// the columns' bars: that one is rebuilt each time the sidebar hides or shows, so a sidebar
+    /// button in it was always two (the sidebar's, then the chat's) and flashed with every click.
+    /// Ours never changes: the sidebar button right after the window's buttons, the same view in
+    /// both states, and New Chat at the far right. The chat's title is drawn over the title bar
+    /// (`MacTitleBar.Title`): `Chrome.sideInset` from the sidebar's edge, or after the sidebar
+    /// button with it hidden, moving with the sidebar. The columns' own bars are hidden; the
+    /// sidebar draws its search field itself.
+    ///
+    /// The iPad: the sidebar's header has Hide Sidebar; the chat's bar gets Show Sidebar only once
+    /// the sidebar column has gone (`sidebarGone`), so the two never show together. New Chat is
+    /// the chat's one trailing item, at the far right whether the sidebar shows or not.
     private var splitView: some View {
+        #if targetEnvironment(macCatalyst)
         NavigationSplitView(columnVisibility: $columns) {
-            #if targetEnvironment(macCatalyst)
             macSidebar
                 .toolbar(removing: .sidebarToggle)
-                .toolbar {
-                    ToolbarItem(placement: .topBarLeading) { sidebarButton("Hide Sidebar") }
-                }
-                .background(InWindow { sidebarGone = !$0 })
-            #else
-            sidebar
-                .background(InWindow { sidebarGone = !$0 })
-            #endif
+                .toolbar(.hidden, for: .navigationBar)
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { if $0 > 0 { sidebarWidth = $0 } }
         } detail: {
             chat
-                // The iPad: the title after the leading items (the sidebar button).
+                .toolbar(.hidden, for: .navigationBar)
+        }
+        .overlay { MacTitleBar.Title(title: selection?.title ?? "", sidebarWidth: columns == .detailOnly ? nil : sidebarWidth) }
+        .background(MacTitleBar.Host(bar: titleBar))
+        .onAppear {
+            titleBar.toggleSidebar = { toggleSidebar() }
+            titleBar.newChat = { newChat() }
+        }
+        #else
+        NavigationSplitView(columnVisibility: $columns) {
+            sidebar
+                .background(InWindow { sidebarGone = !$0 })
+        } detail: {
+            chat
+                // The title after the leading items (the sidebar button).
                 .toolbarRole(.editor)
                 .toolbar {
-                    // New Chat at the far right, always: one item that never changes. On the Mac
-                    // it's ours, ending `Chrome.sideInset` from the edge (`TitleBarButton`).
-                    #if targetEnvironment(macCatalyst)
-                    if #available(iOS 26, *) {
-                        ToolbarItem(placement: .topBarTrailing) {
-                            TitleBarButton(title: "New Chat", systemImage: "square.and.pencil") { newChat() }
-                                .help("New Chat (⌘N)")
-                                .padding(.trailing, TitleBarButton.trailingRoom)
-                        }
-                        .sharedBackgroundVisibility(.hidden)
-                    } else {
-                        ToolbarItem(placement: .topBarTrailing) { newChatButton }
-                    }
-                    #else
+                    // New Chat at the far right, always: one item that never changes.
                     ToolbarItem(placement: .topBarTrailing) { newChatButton }
-                    #endif
                     // Hidden, the chat's leading items are the sidebar button, then its title.
                     // Only once the sidebar has gone, with its own button: while it slides away
                     // both would show. Shown again, this one goes at once.
                     if columns == .detailOnly && sidebarGone {
-                        ToolbarItem(placement: .topBarLeading) { sidebarButton("Show Sidebar") }
-                    }
-                    #if targetEnvironment(macCatalyst)
-                    if #available(iOS 26, *) {
-                        // The chat's title, as the window would draw it (a text, not a button: a
-                        // button's label is reduced to plain text there).
                         ToolbarItem(placement: .topBarLeading) {
-                            Text(selection?.title ?? "").font(.headline).lineLimit(1)
-                                // First in the chat's part (the sidebar shown), it starts
-                                // `Chrome.sideInset` from the sidebar's edge, where AppKit puts
-                                // a first item 10 pt from it.
-                                .padding(.leading, columns == .detailOnly && sidebarGone ? 0 : Chrome.sideInset - 10)
+                            Button("Show Sidebar", systemImage: "sidebar.left") { toggleSidebar() }
                         }
-                        .sharedBackgroundVisibility(.hidden)
                     }
-                    #endif
                 }
         }
+        #endif
     }
 
     @ViewBuilder
@@ -223,20 +210,11 @@ struct RootView: View {
         }
     }
 
-    private func sidebarButton(_ title: String) -> some View {
-        Button(title, systemImage: "sidebar.left") { toggleSidebar() }
-            #if targetEnvironment(macCatalyst)
-            .help("\(title) (⌃⌘S)")
-            #endif
-    }
-
-    /// New Chat, the chat's trailing toolbar item everywhere. Nothing to do on the new-chat page
-    /// itself; the Mac's stays enabled (above).
+    /// New Chat, the chat's trailing toolbar item on iPhone and iPad (the Mac's is `MacTitleBar`'s).
+    /// Nothing to do on the new-chat page itself.
     private var newChatButton: some View {
         Button("New Chat", systemImage: "square.and.pencil") { newChat() }
-            #if !targetEnvironment(macCatalyst)
             .disabled(selection?.messages.isEmpty ?? false)
-            #endif
             .help("New Chat (⌘N)")
     }
 
@@ -387,8 +365,8 @@ struct RootView: View {
 
     #if targetEnvironment(macCatalyst)
     /// The Mac's sidebar is the system's: a sidebar list with its own selection, the search field
-    /// where a Mac app has it. Settings is in the app menu; the sidebar button and New Chat are in
-    /// the title bar (`splitView`).
+    /// at its top. Settings is in the app menu; the sidebar button and New Chat are in the title
+    /// bar (`MacTitleBar`).
     private var macSidebar: some View {
         let byID = Dictionary(conversations.map { ($0.persistentModelID, $0) }, uniquingKeysWith: { a, _ in a })
         let picked = Binding<Conversation?>(
@@ -419,10 +397,40 @@ struct RootView: View {
             }
         }
         .listStyle(.sidebar)
-        .searchable(text: $query, placement: .sidebar, prompt: "Search")
-        .searchFocused($searchFocused)
+        // The search field the sidebar's bar had: that bar is gone with UIKit's title bar
+        // (`MacTitleBar`), which drew the bar's row into the toolbar.
+        .safeAreaInset(edge: .top, spacing: 0) { macSearchField }
         .navigationSplitViewColumnWidth(min: 220, ideal: 270, max: 400)
         .overlay { sidebarEmpty }
+    }
+
+    /// The sidebar's search field, as the system drew it there: a glass capsule under the title bar.
+    private var macSearchField: some View {
+        HStack(spacing: 7) {
+            Image(systemName: "magnifyingglass").fontWeight(.medium).foregroundStyle(.secondary).accessibilityHidden(true)
+            TextField("Search", text: $query, prompt: Text("Search").fontWeight(.medium))
+                .textFieldStyle(.plain)
+                .focused($searchFocused)
+                .submitLabel(.search)
+                .autocorrectionDisabled()
+                .onKeyPress(.escape) {
+                    query = ""
+                    searchFocused = false
+                    return .handled
+                }
+            if !query.isEmpty {
+                Button("Clear Search", systemImage: "xmark.circle.fill") { query = "" }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 12.5)
+        .frame(height: 36)
+        .modifier(SearchGlass())
+        .padding(.horizontal, 8)
+        .padding(.top, 10)
+        .padding(.bottom, 8)
     }
     #endif
 
@@ -732,17 +740,135 @@ struct RootView: View {
 }
 
 #if targetEnvironment(macCatalyst)
+/// The Mac's title bar: an NSToolbar of our own, set on the window's scene, in place of the one
+/// UIKit builds from the columns' navigation bars. UIKit rebuilds that one whenever the sidebar
+/// hides or shows: its sidebar button was an item of the sidebar's bar while it showed and of the
+/// chat's once hidden, so each click took one button away and put another in its place (a flash).
+/// Ours never changes: AppKit's own sidebar button right after the window's buttons, the primary
+/// sidebar's tracking separator, a flexible space and New Chat at the far right. AppKit keeps the
+/// items before the separator where they are as the sidebar hides, so the button is one view, in
+/// one place, through both (`-ui sidebarframes`). The window's title isn't drawn: `Title` is.
+/// No item is ever disabled or enabled (the 2.1 crash), and the columns' bars stay hidden, as
+/// their items would show in the window instead.
+@MainActor final class MacTitleBar: NSObject, NSToolbarDelegate {
+    let toolbar = NSToolbar(identifier: "lantern.titlebar")
+    var toggleSidebar: () -> Void = {}
+    var newChat: () -> Void = {}
+    private static let newChatID = NSToolbarItem.Identifier("lantern.newChat")
+    private static let identifiers: [NSToolbarItem.Identifier] = [
+        .toggleSidebar, .primarySidebarTrackingSeparatorItemIdentifier, .flexibleSpace, newChatID,
+    ]
+
+    override init() {
+        super.init()
+        toolbar.delegate = self
+        toolbar.displayMode = .iconOnly
+        toolbar.allowsUserCustomization = false
+        toolbar.autosavesConfiguration = false
+    }
+
+    func attach(to scene: UIWindowScene) {
+        guard let titlebar = scene.titlebar, titlebar.toolbar !== toolbar else { return }
+        titlebar.toolbar = toolbar
+        titlebar.toolbarStyle = .unified
+        titlebar.titleVisibility = .hidden
+    }
+
+    /// Where the title's frame starts: with the sidebar shown, `Chrome.sideInset` from its edge
+    /// (the text's first stroke half a point further, as when the title was a toolbar item); with
+    /// it hidden, after the sidebar button, as far from its glass as it was in the chat's bar.
+    static let shownTitleInset: CGFloat = Chrome.sideInset - 0.5
+    static let hiddenTitleLeading: CGFloat = 140.5
+    /// The title bar's height (a unified toolbar's), whose middle the title is in.
+    static let height: CGFloat = 52
+
+    /// The chat's title, drawn in the title bar's height over the window (AppKit draws its own
+    /// in its own place and font): `Chrome.sideInset` from the sidebar's edge, or after the
+    /// sidebar button with the sidebar hidden. It moves in the same animation as the sidebar.
+    struct Title: View {
+        let title: String
+        /// Nil with the sidebar hidden.
+        let sidebarWidth: CGFloat?
+        @Environment(\.appearsActive) private var active
+
+        var body: some View {
+            Text(title)
+                .font(.headline)
+                .lineLimit(1)
+                .foregroundStyle(active ? .primary : .tertiary)
+                .padding(.leading, sidebarWidth.map { $0 + MacTitleBar.shownTitleInset } ?? MacTitleBar.hiddenTitleLeading)
+                // With the sidebar as it hides or shows (UIKit's spring, measured); a resized
+                // sidebar moves it at once.
+                .animation(.smooth(duration: 0.34), value: sidebarWidth == nil)
+                .padding(.trailing, 64)  // clear of New Chat
+                .frame(maxWidth: .infinity, minHeight: MacTitleBar.height, maxHeight: MacTitleBar.height, alignment: .leading)
+                .frame(maxHeight: .infinity, alignment: .top)
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)  // the window's title, which the scene still has
+        }
+    }
+
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { Self.identifiers }
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { Self.identifiers }
+
+    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier identifier: NSToolbarItem.Identifier,
+                 willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
+        guard identifier == Self.newChatID else { return nil }
+        let item = NSToolbarItem(itemIdentifier: identifier)
+        item.image = UIImage(systemName: "square.and.pencil")
+        item.label = "New Chat"
+        item.toolTip = "New Chat (⌘N)"
+        item.isBordered = true
+        item.autovalidates = false
+        item.target = self
+        item.action = #selector(newChat(_:))
+        return item
+    }
+
+    /// AppKit's sidebar button sends `toggleSidebar:` up the responder chain; it goes to the
+    /// column visibility instead, which the sidebar's state follows.
+    func toolbarWillAddItem(_ notification: Notification) {
+        guard let item = notification.userInfo?["item"] as? NSToolbarItem, item.itemIdentifier == .toggleSidebar else { return }
+        item.toolTip = "Show or Hide Sidebar (⌃⌘S)"
+        item.autovalidates = false
+        item.target = self
+        item.action = #selector(toggleSidebar(_:))
+    }
+
+    @objc private func toggleSidebar(_ sender: Any?) { toggleSidebar() }
+    @objc private func newChat(_ sender: Any?) { newChat() }
+
+    /// Attaches the bar to the scene of the window it's in.
+    struct Host: UIViewRepresentable {
+        let bar: MacTitleBar
+
+        func makeUIView(context: Context) -> Watcher {
+            let view = Watcher()
+            view.isUserInteractionEnabled = false
+            view.bar = bar
+            return view
+        }
+
+        func updateUIView(_ view: Watcher, context: Context) { view.bar = bar }
+
+        final class Watcher: UIView {
+            var bar: MacTitleBar?
+            override func didMoveToWindow() {
+                super.didMoveToWindow()
+                if let scene = window?.windowScene { bar?.attach(to: scene) }
+            }
+        }
+    }
+}
+
 /// The Mac's window: a size it can't be shrunk past, and the open chat's title (the Window menu
-/// lists it by that), which the title bar shows as a toolbar item instead.
+/// and Mission Control list it by that), which AppKit doesn't draw: `MacTitleBar.Title` does.
 enum MacWindow {
     static func configure(title: String?) {
         for case let scene as UIWindowScene in UIApplication.shared.connectedScenes where scene !== SettingsWindow.shared.scene {
             scene.sizeRestrictions?.minimumSize = CGSize(width: 700, height: 480)
             scene.title = title ?? ""
-            // The chat's toolbar shows the title after the sidebar button
-            // (`RootView.splitView`); the window's own would come first. Still set, for the
-            // Window menu and Mission Control.
-            if #available(iOS 26, *) { scene.titlebar?.titleVisibility = .hidden }
         }
     }
 }
@@ -817,6 +943,19 @@ private struct RoundGlass: ViewModifier {
     }
 }
 
+#if targetEnvironment(macCatalyst)
+/// The Mac sidebar's search field's capsule: glass on macOS 26, a fill before.
+private struct SearchGlass: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 26, *) {
+            content.glassEffect(.regular.interactive(), in: .capsule)
+        } else {
+            content.background(Color(.tertiarySystemFill), in: .capsule)
+        }
+    }
+}
+#endif
+
 /// The label of a button filled with the amber accent: black, since white on the amber is about
 /// 2.3:1, and secondary when the button is disabled (black on the dimmed fill is about 1.5:1).
 struct ProminentLabel: ViewModifier {
@@ -845,35 +984,6 @@ struct DoneButton: View {
         }
     }
 }
-
-#if targetEnvironment(macCatalyst)
-/// A title-bar button drawn as AppKit draws its own (a 36 pt glass circle, the symbol dimmed while
-/// the window is inactive), for the one item AppKit can't place: New Chat, which keeps
-/// `trailingRoom` to its right so it ends where the chat's other edges do (`Chrome.sideInset`).
-/// AppKit puts its last item's platter 8 pt from the window's edge, and a spacer item of its own
-/// takes at least 44 pt; a view of ours ends 8 pt from the edge too, so its padding is the rest.
-@available(iOS 26, *)
-struct TitleBarButton: View {
-    static let trailingRoom = Chrome.sideInset - 8
-    let title: String
-    let systemImage: String
-    let action: () -> Void
-    @Environment(\.appearsActive) private var active
-
-    var body: some View {
-        Button(action: action) {
-            Image(systemName: systemImage)
-                .font(.system(size: 15))
-                .foregroundStyle(active ? .primary : .tertiary)
-                .frame(width: 36, height: 36)
-                .glassEffect(.regular.interactive(), in: .circle)
-                .contentShape(.circle)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(title)
-    }
-}
-#endif
 
 /// Reports whether its view is in a window, as soon as UIKit adds or removes it: a split view's
 /// column leaves the window in the same update as its bar's items (`RootView.sidebarGone`), where

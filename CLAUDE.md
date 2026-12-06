@@ -110,9 +110,11 @@ scripts/e2e.sh --mac    # the paired Mac, if the simulator is paired
 Debug launch arguments (`DebugLaunch.swift`): `-model e2b|e4b`, `-seedChats`,
 `-ui welcome|modelpage|settings|general|mac|othermac|pairsheet|personalization|sidebar|sidebarhidden|sidebarstress|sidebarframes|search:<text>|chat|chathidden|picker|compare|comparepicker|answermenu|composer|composerstop`
 (`modelpage` is Models, `mac` Connections; `pairsheet` (the Mac) opens Connections › Another Mac and presents the pairing sheet for a typed code; `sidebarstress` hides and shows the sidebar 40 times, resizing and changing chats, and prints `STRESS done`;
-`sidebarframes` hides and shows it once, printing the sidebar buttons every 5 ms as `FRAME` lines;
+`sidebarframes` opens a chat, then hides and shows the sidebar once, printing the sidebar buttons every 5 ms as `FRAME` lines; on the
+Mac it clicks the title bar's sidebar button and ends with `FRAME check PASS|FAIL` (one view, one place ±0.5 pt, opaque), and
+`-frameshots <path>` saves the window as drawn mid-animation;
 `answermenu` opens and closes the last answer's ⋯ menu and prints `MENU` lines; `composer` types in the message box, `composerstop` shows its Stop),
-`-testflight`, `-e2e [-mac]` (`-mac` picks the Mac for the run), `-pairCode <code> [-pairAt host:port@fingerprint]`.
+`-testflight`, `-initCloudSchema` (Debug; see the iCloud rule), `-e2e [-mac]` (`-mac` picks the Mac for the run), `-pairCode <code> [-pairAt host:port@fingerprint]`.
 `-model` picks that Gemma for the run, not stored. The Mac also takes
 `-ui pair`, `-freshMac` (Debug: unregisters the agent and forgets both pairings, as a first launch), `-light`/`-dark` and `-snapshot <path> [-snapshotDelay s]`
 (saves the windows and any sheet as PNGs, then quits). Launch the Mac app with
@@ -133,20 +135,21 @@ DEVELOPER_ID_CERT_PASSWORD and SPARKLE_PRIVATE_KEY.
 ## The Mac
 
 - **The same app through Mac Catalyst** with the Mac idiom: NavigationSplitView sidebar with
-  `.searchable`, toolbar in the titlebar, Settings in the app menu (⌘,), the chat's title as the
+  its own search field, toolbar in the titlebar, Settings in the app menu (⌘,), the chat's title as the
   window's, Mac-sized type, hover on the answer's controls. Mac-only code is under
   `#if targetEnvironment(macCatalyst)` (Catalyst is `os(iOS)`).
-- **The title bar** (`RootView.splitView`) is an NSToolbar UIKit builds from the columns' bars.
-  Sidebar shown: our Hide Sidebar right after the window's buttons (the system's is removed).
-  Hidden: Show Sidebar, then the chat's title, as the chat's leading items; Show Sidebar only once
-  the sidebar column has left the window (`sidebarGone`, `InWindow`), when UIKit drops Hide Sidebar, so
-  the two never show together mid-animation (`-ui sidebarframes`). New Chat is the
-  chat's one trailing item, at the window's far right whether the sidebar shows or not; both
-  buttons plain glass. The chat's edges are `Chrome.sideInset` (20 pt) from the window's: the window's
-  buttons are there already; the title, first in the chat's part, is padded to it; New Chat is ours
-  (`TitleBarButton`, a 36 pt glass circle dimmed in an inactive window, with 12 pt of room to its right),
-  as AppKit puts its own last platter 8 pt from the edge and any spacer item takes 44. The window's title is set but not drawn (AppKit puts
-  every item after it); the title is a text item. **No toolbar item may turn disabled or enabled**
+- **The title bar** (`RootView.splitView`, `MacTitleBar`) is an NSToolbar of our own, set on the
+  scene: AppKit's sidebar button (`.toggleSidebar`, retargeted to the column visibility) right after
+  the window's buttons, the primary sidebar tracking separator, a flexible space, New Chat (AppKit's
+  item, 8 pt from the edge, as the user asked). Its items never change, so the sidebar button is one
+  view in one place through hiding and showing (`-ui sidebarframes`: `FRAME check PASS`). UIKit's
+  own toolbar, built from the columns' bars, is rebuilt on every hide and show: its sidebar button
+  was two (the sidebar's bar's, then the chat's) and flashed with every click, so the
+  columns' bars are hidden and the sidebar draws its search field (`macSearchField`). The window's
+  title is set (Window menu, Mission Control) but not drawn; `MacTitleBar.Title` draws it over the
+  title bar: sidebar shown, `Chrome.sideInset` from the sidebar's edge; hidden, after the sidebar
+  button; moving with the sidebar's spring (`.smooth(duration: 0.34)`, measured). The composer is
+  `Chrome.sideInset` (20 pt) from the window's edges. **No toolbar item may turn disabled or enabled**
   (New Chat isn't disabled on the Mac): AppKit swaps its button for an image view and throws
   laying out a constraint to the old one ("Unable to install constraint on view",
   `NSToolbarItemGroupLayoutWrapper`), the 2.1 crash. Check with `-ui sidebarstress`.
@@ -249,6 +252,12 @@ DEVELOPER_ID_CERT_PASSWORD and SPARKLE_PRIVATE_KEY.
   property defaulted, no unique constraints, no relationships. Without an iCloud account it's a
   local store and Settings says so; a build without the entitlement opens it without CloudKit.
   Saved model states stay in Caches. Streaming replies sync with the ~5 s saves (accepted).
+  TestFlight and Developer ID builds use CloudKit's **Production** environment, where nothing is
+  created on the fly: after any stored-property change, run a Debug Mac build with `-initCloudSchema`
+  (writes the schema to Development, prints `SCHEMA PASS`) and Deploy Schema Changes in the CloudKit
+  Console before shipping, or every upload fails ("Cannot create new type CD_Conversation in
+  production schema"). `SyncStatus` shows a failed sync in Settings › General and prints CloudKit's
+  per-record errors.
 - **Stored data changes are additive** (`Conversation`, `StoredMessage`, `ReplyMetrics`: new
   properties with defaults; unused ones stay, like `pinned` and the old timings). Never name a
   stored property after an NSManagedObject key (`updated`, `deleted`…).
