@@ -302,6 +302,12 @@ func (s *splash) installed(m catalogModel) bool {
 	return path != "" && isFile(filepath.Join(path, "model.json"))
 }
 
+// downloaded says whether Splash's installer has m, whatever this Mac can serve.
+func (s *splash) downloaded(m catalogModel) bool {
+	_, libexec, _ := s.where()
+	return libexec != "" && s.installed(m)
+}
+
 func (s *splash) downloadSize(m catalogModel) int64 {
 	_, libexec, v := s.where()
 	if libexec == "" {

@@ -30,6 +30,9 @@ struct AvailableModel: Identifiable, Hashable, Sendable {
     /// `CatalogModel.id`, or the bridge's model id.
     let id: String
     let name: String
+    /// On a Mac: a smaller variant of the model, shown beside its name ("compact": Inkling 2 Mini on
+    /// a 16 or 24 GB Mac). The name stays the model's, everywhere else too.
+    var variant: String?
     var state: State
     var bytes: Int64?
     var isCurrent = false

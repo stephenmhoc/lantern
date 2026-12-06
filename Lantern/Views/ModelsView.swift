@@ -142,7 +142,11 @@ struct ModelsView: View {
         // Only a model that can be picked is a button: a row's Download button stays its own.
         return HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(model.name).foregroundStyle(Color(.label))
+                    if let variant = model.variant {
+                        Text("\(Text(model.name).foregroundStyle(Color(.label))) \(Text("· \(variant)").foregroundStyle(Color(.secondaryLabel)))")
+                    } else {
+                        Text(model.name).foregroundStyle(Color(.label))
+                    }
                     HStack(spacing: 6) {
                         if model.state == .loading || switching == model.uid {
                             ProgressView().controlSize(.mini)

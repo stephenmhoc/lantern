@@ -76,7 +76,7 @@ struct ModelPicker: View {
             .navigationTitle("Model")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) { Button("Done", action: close) }
+                ToolbarItem(placement: .confirmationAction) { DoneButton(action: close) }
             }
         }
     }

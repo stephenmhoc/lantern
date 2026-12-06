@@ -66,7 +66,7 @@ struct PairingSheet: View {
             .frame(maxWidth: .infinity)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    if case .pairing = phase {} else { Button("Done") { dismiss() } }
+                    if case .pairing = phase {} else { DoneButton { dismiss() } }
                 }
             }
         }

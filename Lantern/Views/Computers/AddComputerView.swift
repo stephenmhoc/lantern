@@ -62,7 +62,7 @@ struct AddComputerView: View {
                         .focused($codeFocused)
                         .submitLabel(.go)
                         .onSubmit(pairWithCode)
-                    Button("Pair", action: pairWithCode)
+                    Button(action: pairWithCode) { Text("Pair").modifier(ProminentLabel()) }
                         .buttonStyle(.borderedProminent)
                         .disabled(MacPairing.normalizedCode(code) == nil)
                 }

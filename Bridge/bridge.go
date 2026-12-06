@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-const version = "0.3.2"
+const version = "0.3.3"
 
 // What the bridge keeps in `settings.json`, edited by the Mac app (or by hand).
 type settings struct {
@@ -79,6 +79,9 @@ func openBridge(dir string) (*bridge, error) {
 	}
 	if model != "" && catalogEntry(model) == nil {
 		model = catalogModels[0].ID // one this bridge no longer knows
+	}
+	if m := resolveVariant(model); m != nil {
+		model = m.ID // the variant of it this Mac's memory fits (Inkling's compact one on 16 and 24 GB)
 	}
 	save := func(id string) error { return b.update(func(s *settings) { s.Model = &id }) }
 	b.splash = newSplash(dir, splashPort, os.Getenv("LANTERN_BRIDGE_UPSTREAM"), model, save)

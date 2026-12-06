@@ -47,12 +47,25 @@ Python in `python/bin/python3`).
 
 ### The catalog
 
-The models a Mac can serve are in `catalog.go`, one at a time:
+The models a Mac can serve are in `catalog.go`, one at a time. A model may come in variants for
+less memory (the memory is Splash's `suggested-models.tsv`'s, the smallest Mac each is meant for):
+a Mac is offered, per model, the first variant its memory fits, and nothing of a model none fits.
 
 | | id | drafter | needs |
 |---|---|---|---|
-| Inkling 2 Mini | `unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M` | `incoai/Inkling-2-Mini-DFlash2` | Splash 1.7.3 |
+| Inkling 2 Mini | `unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M` | `incoai/Inkling-2-Mini-DFlash2` | Splash 1.7.3, 36 GB |
+| Inkling 2 Mini · compact | `unsloth/Inkling-2-Mini-GGUF:UD-IQ3_XXS` | the same | Splash 1.7.3, 24 GB |
+| Inkling 2 Mini · compact | `unsloth/Inkling-2-Mini-GGUF:UD-Q2_K_XL` | the same | Splash 1.7.3, 16 GB |
 | Qwen 4 35B-A3B | `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M` | `RadixArk/Qwen4-35B-A3B-Dflash2` | Splash 1.7.6, 24 GB |
+
+Each variant is a model id of its own (its own download and installation, and what Splash lists
+and requests name); they share `name` and carry `variant` ("compact") beside it. The 16 GB one
+isn't in Splash's list: under a 16 GB Mac's 12 GiB budget it loads with vision, its routed
+experts streaming, at a 66K-token context (about 10.8 GB to download). An id of another variant
+than the Mac's, asked to `select` or `download` (a device that saw it elsewhere), means the Mac's
+variant; at start the current model moves to the Mac's variant too. A variant too big for the
+Mac is listed only while it's downloaded (or current): `unsupported`, "Needs a Mac with 36 GB of
+memory (this one has 16 GB).", which no update fixes.
 
 The current model is `settings.json`'s `model`: absent means the first (a Mac that served before
 carries on), `""` none. A model is **supported** when the Mac has the memory, Splash is at least
@@ -126,7 +139,7 @@ install goes on. A Mac without the memory a model needs is never offered this: n
 `GET /lantern/v1/models` (and the admin `GET /models`, and `catalog` in the admin status):
 
 ```json
-{"name": "Mac Studio", "bridge": "0.3.2", "can_switch": true,
+{"name": "Mac Studio", "bridge": "0.3.3", "can_switch": true,
  "current": "unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M",
  "tailnet_address": "lantern-mac-studio.tail1234.ts.net:11443",
  "splash": {"state": "ready", "message": "", "version": "1.7.3", "homebrew": true},
@@ -148,7 +161,8 @@ install goes on. A Mac without the memory a model needs is never offered this: n
 - `models[].state`: `serving | loading | installed | not_installed | downloading | unsupported |
   failed`. `progress` (0–1), `bytes_done` and `bytes_total` only while downloading (a queued
   download is `downloading` without them); capability fields only while serving.
-  `download_bytes` is Splash's own figure when it lists the model, else the catalog's;
+  `variant` (0.3.3 on; omitted for the model's own): a smaller variant of it, shown beside the
+  name ("compact"). `download_bytes` is Splash's own figure when it lists the model, else the catalog's;
   `min_memory_gb` is the memory the model needs, when it names one (a Mac with less shows it
   `unsupported`: "Needs a Mac with 24 GB of memory (this one has 16 GB)."). `update_splash`
   (0.3.1 on; omitted when false): Splash is missing or too old for the model and Homebrew is

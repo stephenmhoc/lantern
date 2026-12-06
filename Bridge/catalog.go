@@ -21,15 +21,23 @@ import (
 // The models a Mac can serve, one at a time. Devices see this list as the catalog (README), and
 // picking one switches Splash to it for every device. Model ids name what Splash installs and
 // what devices store, so they never change.
+//
+// A model may come in variants for Macs with less memory (Splash's suggested-models.tsv lists
+// each with the smallest Mac it's meant for): they share Family and Name, are listed most memory
+// first, and a Mac offers the first its memory fits (offered). Each variant is its own model id,
+// download and installation, as Splash sees it.
 type catalogModel struct {
-	ID    string // what `splash serve --model` takes
-	Name  string
-	Draft string // the DFlash2 drafter's repository; empty for the family's own
+	ID     string // what `splash serve --model` takes
+	Family string // the variants of one model share it
+	Name   string
+	// Shown beside the name for a variant smaller than the model's own ("compact"); empty for it.
+	Variant string
+	Draft   string // the DFlash2 drafter's repository; empty for the family's own
 	// The family's name as Splash's installer knows it (install/families.py): a Splash that
 	// doesn't name it can't serve the model.
 	Marker    string
 	MinSplash string // the first Splash that serves it, when known
-	MinMemory int    // GB of memory the Mac needs; 0 for any
+	MinMemory int    // GB of memory the Mac needs (suggested-models.tsv's MEMORY); 0 for any
 	// About what a download fetches (model, projector and drafter), until Splash's own list says.
 	DownloadBytes int64
 }
@@ -37,10 +45,40 @@ type catalogModel struct {
 const gb = 1_000_000_000
 
 var catalogModels = []catalogModel{
-	{ID: "unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M", Name: "Inkling 2 Mini", Draft: "incoai/Inkling-2-Mini-DFlash2",
-		Marker: "Inkling-2-Mini", MinSplash: "1.7.3", DownloadBytes: 18 * gb},
-	{ID: "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M", Name: "Qwen 4 35B-A3B", Draft: "RadixArk/Qwen4-35B-A3B-Dflash2",
+	{ID: "unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M", Family: "inkling", Name: "Inkling 2 Mini", Draft: "incoai/Inkling-2-Mini-DFlash2",
+		Marker: "Inkling-2-Mini", MinSplash: "1.7.3", MinMemory: 36, DownloadBytes: 18 * gb},
+	{ID: "unsloth/Inkling-2-Mini-GGUF:UD-IQ3_XXS", Family: "inkling", Name: "Inkling 2 Mini", Variant: "compact", Draft: "incoai/Inkling-2-Mini-DFlash2",
+		Marker: "Inkling-2-Mini", MinSplash: "1.7.3", MinMemory: 24, DownloadBytes: 13 * gb},
+	// Not in Splash's list (its smallest is for 24 GB): fits a 16 GB Mac's 12 GiB budget with vision.
+	{ID: "unsloth/Inkling-2-Mini-GGUF:UD-Q2_K_XL", Family: "inkling", Name: "Inkling 2 Mini", Variant: "compact", Draft: "incoai/Inkling-2-Mini-DFlash2",
+		Marker: "Inkling-2-Mini", MinSplash: "1.7.3", MinMemory: 16, DownloadBytes: 10_800_000_000},
+	{ID: "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M", Family: "qwen4", Name: "Qwen 4 35B-A3B", Draft: "RadixArk/Qwen4-35B-A3B-Dflash2",
 		Marker: "Qwen4-35B-A3B", MinSplash: "1.7.6", MinMemory: 24, DownloadBytes: 37 * gb},
+}
+
+// offered is the variant of m's model this Mac offers: the first its memory fits, or nil.
+func offered(m catalogModel) *catalogModel {
+	for i := range catalogModels {
+		if v := &catalogModels[i]; v.Family == m.Family {
+			if ok, _ := fitsMemory(*v); ok {
+				return v
+			}
+		}
+	}
+	return nil
+}
+
+// resolveVariant is the model asked for by id, as this Mac serves it: another variant of it when
+// that's the one its memory fits (a device asking for the model by an id it saw elsewhere).
+func resolveVariant(id string) *catalogModel {
+	m := catalogEntry(id)
+	if m == nil {
+		return nil
+	}
+	if o := offered(*m); o != nil {
+		return o
+	}
+	return m
 }
 
 func catalogEntry(id string) *catalogModel {
@@ -188,6 +226,7 @@ const (
 type catalogStatus struct {
 	ID        string     `json:"id"`
 	Name      string     `json:"name"`
+	Variant   string     `json:"variant,omitempty"` // beside the name: "compact" (bridge 0.3.3 on)
 	State     modelState `json:"state"`
 	Installed bool       `json:"installed"`
 	Current   bool       `json:"current"`
@@ -234,12 +273,17 @@ func (b *bridge) catalog() catalog {
 		return c
 	}
 	for _, m := range catalogModels {
-		e := catalogStatus{ID: m.ID, Name: m.Name, Current: m.ID == st.Model, DownloadBytes: m.DownloadBytes, MinMemoryGB: m.MinMemory}
+		// The variant this Mac fits; another only while it's current, or downloaded but too big
+		// for this Mac (shown as that, not as broken).
+		fits, _ := fitsMemory(m)
+		if o := offered(m); (o == nil || o.ID != m.ID) && m.ID != st.Model && (fits || !s.downloaded(m)) {
+			continue
+		}
+		e := catalogStatus{ID: m.ID, Name: m.Name, Variant: m.Variant, Current: m.ID == st.Model, DownloadBytes: m.DownloadBytes, MinMemoryGB: m.MinMemory}
 		if n := s.downloadSize(m); n > 0 {
 			e.DownloadBytes = n
 		}
 		supported, why := s.supported(m)
-		fits, _ := fitsMemory(m)
 		e.Installed = supported && s.installed(m)
 		job := s.downloads.job(m.ID)
 		switch {
@@ -363,7 +407,7 @@ func (b *bridge) selectModel(w http.ResponseWriter, r *http.Request, allowNone b
 		return
 	}
 	if id != "" {
-		m := catalogEntry(id)
+		m := resolveVariant(id)
 		if m == nil {
 			apiError(w, http.StatusNotFound, "This Mac doesn't serve "+id+".")
 			return
@@ -376,6 +420,7 @@ func (b *bridge) selectModel(w http.ResponseWriter, r *http.Request, allowNone b
 			apiErrorCode(w, http.StatusConflict, "not_installed", m.Name+" isn't downloaded on "+b.name()+".", nil)
 			return
 		}
+		id = m.ID
 	}
 	if err := b.splash.switchTo(id); err != nil {
 		apiError(w, http.StatusInternalServerError, err.Error())
@@ -397,7 +442,7 @@ func (b *bridge) downloadModel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := strings.TrimSpace(*body.ID)
-	m := catalogEntry(id)
+	m := resolveVariant(id)
 	switch {
 	case id == "":
 		apiError(w, http.StatusBadRequest, "Name the model to download.")

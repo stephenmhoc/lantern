@@ -18,8 +18,11 @@ Every chat is answered by the one model picked in Settings › Models (`ModelSel
   Lantern's bridge (`Bridge/README.md`): home network first, tailnet second. Never call it "cloud".
 - **This Mac** (Catalyst, `MacLink(slot: .own)`): the Mac's own bridge and Splash, on 127.0.0.1.
 
-A Mac serves one model at a time from the bridge's catalog (Inkling 2 Mini, Qwen 4 35B-A3B):
-picking another of its models in Settings › Models switches it for every device that uses it.
+A Mac serves one model at a time from the bridge's catalog (Inkling 2 Mini, Qwen 4 35B-A3B, each
+offered to the Macs with the memory Splash's list gives it: Inkling at 36 GB, its compact variants
+`UD-IQ3_XXS` at 24 and `UD-Q2_K_XL` at 16, Qwen at 24): a Mac offers the variant its memory fits,
+its own model id, still "Inkling 2 Mini" with a quiet "· compact" in Settings (`variant`).
+Picking another of its models in Settings › Models switches it for every device that uses it.
 Thinking follows the model's listed `thinking` flag ("high", or "none", which the bridge makes
 "minimal"). The bridge's 503 and the catalog's `loading` mean Splash is starting a model: shown as
 such, rechecked. Pairing (`MacPairing`) is by the QR code's link or by the code it shows, typed and
@@ -83,8 +86,8 @@ official xcframework has no simulator slice) and runs it on the CPU: use `-model
 
 There are no unit tests. Two end-to-end checks (and `scripts/bridge-e2e.sh [--spawn]` for the
 bridge: pairing both ways, streaming, tools, an image and the catalog against a running Splash,
-plus a run with a fake Splash and Homebrew: install, download, `update_splash`, switch, and a
-16 GB Mac):
+plus a run with a fake Splash and Homebrew: install, download, `update_splash`, switch, and
+16 and 24 GB Macs with Inkling's compact variants):
 
 ```sh
 # 1. The models, through the app's wrapper (Mac CLI). Greedy; prints PASS/FAIL.

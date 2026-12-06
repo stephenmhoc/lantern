@@ -43,28 +43,46 @@ extension MacLink {
                 bytes: m.downloadBytes, isCurrent: m.current ?? (m.id == catalog.current),
                 isDownloaded: m.installed ?? ["serving", "loading", "installed"].contains(m.state))
             row.updatesSplash = updates
+            row.variant = m.variant.flatMap { $0.isEmpty ? nil : $0 }
             if m.state == "downloading" || m.phase != nil, let message = m.message, !message.isEmpty { row.note = message }
             return row
         }
     }
 
     /// The models a Mac can serve, as Bridge/catalog.go lists them (keep the two the same): this
-    /// Mac's rows until its bridge answers with its catalog.
+    /// Mac's rows until its bridge answers with its catalog. A model's variants share `family`,
+    /// most memory first; the Mac offers the first its memory fits.
     struct BuiltInModel {
-        let id: String, name: String, bytes: Int64, minMemoryGB: Int
+        let id: String, family: String, name: String, variant: String?, bytes: Int64, minMemoryGB: Int
 
         func row(place: ModelPlace) -> AvailableModel {
-            let memoryGB = Int(ProcessInfo.processInfo.physicalMemory / (1 << 30))
-            let state: AvailableModel.State = minMemoryGB > 0 && memoryGB < minMemoryGB
-                ? .unavailable("Needs a Mac with \(minMemoryGB) GB of memory (this one has \(memoryGB) GB)") : .pending
-            return AvailableModel(place: place, id: id, name: name, state: state, bytes: bytes)
+            var row = AvailableModel(place: place, id: id, name: name, state: .pending, bytes: bytes)
+            row.variant = variant
+            return row
         }
     }
 
-    static let builtInCatalog = [
-        BuiltInModel(id: "unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M", name: "Inkling 2 Mini", bytes: 18_000_000_000, minMemoryGB: 0),
-        BuiltInModel(id: "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M", name: "Qwen 4 35B-A3B", bytes: 37_000_000_000, minMemoryGB: 24),
+    static let builtInModels = [
+        BuiltInModel(id: "unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M", family: "inkling", name: "Inkling 2 Mini", variant: nil,
+                     bytes: 18_000_000_000, minMemoryGB: 36),
+        BuiltInModel(id: "unsloth/Inkling-2-Mini-GGUF:UD-IQ3_XXS", family: "inkling", name: "Inkling 2 Mini", variant: "compact",
+                     bytes: 13_000_000_000, minMemoryGB: 24),
+        BuiltInModel(id: "unsloth/Inkling-2-Mini-GGUF:UD-Q2_K_XL", family: "inkling", name: "Inkling 2 Mini", variant: "compact",
+                     bytes: 10_800_000_000, minMemoryGB: 16),
+        BuiltInModel(id: "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M", family: "qwen4", name: "Qwen 4 35B-A3B", variant: nil,
+                     bytes: 37_000_000_000, minMemoryGB: 24),
     ]
+
+    /// What this Mac offers: per model, the variant its memory fits.
+    static var builtInCatalog: [BuiltInModel] {
+        let memoryGB = Int(ProcessInfo.processInfo.physicalMemory / (1 << 30))
+        var families: Set<String> = []
+        return builtInModels.filter { m in
+            guard m.minMemoryGB <= memoryGB, !families.contains(m.family) else { return false }
+            families.insert(m.family)
+            return true
+        }
+    }
 
     /// Splash on this Mac, as its row in Settings › Models shows it.
     struct SplashRow: Equatable {

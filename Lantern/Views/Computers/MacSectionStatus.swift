@@ -37,12 +37,14 @@ struct MacSectionStatus: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 if let action = action(problem) {
-                    Button(action.title) { run(action.run) }
+                    // The amber takes black text, set on the label: the style draws over a
+                    // foreground style on the button (Try Again showed white).
+                    Button { run(action.run) } label: {
+                        Text(action.title).fontWeight(.semibold).modifier(ProminentLabel())
+                    }
                         .buttonStyle(.borderedProminent)
                         .buttonBorderShape(.capsule)
                         .controlSize(.small)
-                        .fontWeight(.semibold)
-                        .foregroundStyle(.black)  // the amber takes black text
                         .disabled(working)
                 }
             }

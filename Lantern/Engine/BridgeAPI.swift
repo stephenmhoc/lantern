@@ -69,6 +69,8 @@ nonisolated enum BridgeAPI {
         struct Model: Decodable, Sendable, Equatable, Identifiable {
             var id: String
             var name: String
+            /// Beside the name, for a smaller variant of the model (bridge 0.3.3 on): "compact".
+            var variant: String?
             /// serving, loading, installed, not_installed, downloading, unsupported or failed.
             var state: String
             var installed: Bool?

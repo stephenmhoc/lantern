@@ -807,6 +807,23 @@ struct ProminentLabel: ViewModifier {
     }
 }
 
+/// A toolbar's confirmation button ("Done"). iOS 26 fills it with the amber accent, so its label
+/// is black there (`ProminentLabel`); before, it's the accent's plain bold text.
+struct DoneButton: View {
+    var title: LocalizedStringKey = "Done"
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            if #available(iOS 26, *) {
+                Text(title).modifier(ProminentLabel())
+            } else {
+                Text(title)
+            }
+        }
+    }
+}
+
 /// Reports whether its view is in a window, as soon as UIKit adds or removes it: a split view's
 /// column leaves the window in the same update as its bar's items (`RootView.sidebarGone`), where
 /// `onDisappear` can come a frame later.

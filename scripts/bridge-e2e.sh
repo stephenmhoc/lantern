@@ -16,8 +16,11 @@
 #      switching shows Unloading then Loading, rapid switches, a switch during an update, a
 #      download whose installer loads a model (serving paused), the bridge SIGKILLed and started
 #      again, and an engine orphaned by its launcher; after each, exactly one Splash tree, and
-#      never one starting while any of another is alive. Then a Mac with 16 GB: Qwen 4 refused
-#      for its memory, which no update fixes.
+#      never one starting while any of another is alive. Then a Mac with 16 GB: offered only
+#      Inkling's compact variant (UD-Q2_K_XL), no Qwen 4 (refused for its memory, which no update
+#      fixes), the big Inkling already downloaded shown as too big rather than broken, and a
+#      download and a switch asked by the big Inkling's id going to the compact one; and a Mac
+#      with 24 GB: Inkling's UD-IQ3_XXS.
 #
 #   scripts/bridge-e2e.sh            against Splash at BRIDGE_E2E_UPSTREAM (http://127.0.0.1:8000)
 #   scripts/bridge-e2e.sh --fake     only the stand-in run (2)
@@ -252,7 +255,7 @@ make() { # version, families
   ln -sf "$PYBIN" "\$dir/libexec/python/bin/python3"
   cp "$WORK/fake_models.py" "\$dir/libexec/install/models.py"
   printf '%s\n' "\$2" >"\$dir/libexec/install/families.py"
-  printf '# MODEL\tNAME\tMEMORY\tSIZE\tABOUT\nunsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M\tInkling-2-Mini\t36\t18\tx\n' >"\$dir/libexec/install/suggested-models.tsv"
+  printf '# MODEL\tNAME\tMEMORY\tSIZE\tABOUT\nunsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M\tInkling-2-Mini\t36\t18\tx\nunsloth/Inkling-2-Mini-GGUF:UD-IQ3_XXS\tInkling-2-Mini\t24\t13\tx\n' >"\$dir/libexec/install/suggested-models.tsv"
   printf '#!/bin/bash\n[ "\$1" = --version ] && { echo "Splash %s"; exit 0; }\nexec "%s" -I "%s" "\$@"\n' "\$v" "$PYBIN" "$WORK/fake_splash.py" >"\$dir/bin/splash"
   chmod +x "\$dir/bin/splash"
   echo "==> Pouring splash \$v"; sleep 1
@@ -647,7 +650,7 @@ mkdir -p "$WORK/fakebridge"
 cat >"$WORK/start-fake-bridge.sh" <<EOF
 #!/bin/bash
 env LANTERN_BRIDGE_DIR="$WORK/fakebridge" LANTERN_BRIDGE_PORT="$FAKE_PORT" LANTERN_BRIDGE_BONJOUR=off \\
-  LANTERN_SPLASH_PORT="$FAKE_SPLASH_PORT" LANTERN_SPLASH_BIN="$FAKE/bin/splash" LANTERN_BREW_BIN="$FAKE/brew" \\
+  LANTERN_SPLASH_PORT="$FAKE_SPLASH_PORT" LANTERN_SPLASH_BIN="$FAKE/bin/splash" LANTERN_BREW_BIN="$FAKE/brew" LANTERN_MEMORY_GB=64 \\
   "$WORK/lantern-bridge" serve >>"$WORK/fakebridge/bridge.log" 2>&1 </dev/null &
 echo \$! >"$FAKE/bridge.pid"
 EOF
@@ -664,35 +667,90 @@ fake_cleanup() { # whatever the fake run left, if it failed: the last bridge, th
 BRIDGE_PID=$(cat "$FAKE/bridge.pid")
 kill "$BRIDGE_PID"; while kill -0 "$BRIDGE_PID" 2>/dev/null; do sleep 0.2; done
 
-echo "== the same on a Mac with 16 GB: Qwen 4 can't be downloaded, and no update helps"
-mkdir -p "$WORK/smallbridge"
-env LANTERN_BRIDGE_DIR="$WORK/smallbridge" LANTERN_BRIDGE_PORT="$FAKE_PORT" LANTERN_BRIDGE_BONJOUR=off \
-  LANTERN_SPLASH_PORT="$FAKE_SPLASH_PORT" LANTERN_SPLASH_BIN="$FAKE/bin/splash" LANTERN_BREW_BIN="$FAKE/brew" LANTERN_MEMORY_GB=16 \
-  "$WORK/lantern-bridge" serve >"$WORK/smallbridge/bridge.log" 2>&1 &
-BRIDGE_PID=$!
-PIDS+=($BRIDGE_PID)
-"$PY" -I - "$WORK/smallbridge" <<'EOF2' || { tail -30 "$WORK/smallbridge/bridge.log"; exit 1; }
+# A smaller Mac (LANTERN_MEMORY_GB), with the same stand-in Splash and its downloads: the big
+# Inkling is downloaded from the run above.
+small_mac() { # GB, then the check (Python, given the bridge's folder)
+  local dir="$WORK/mac$1"
+  mkdir -p "$dir"
+  env LANTERN_BRIDGE_DIR="$dir" LANTERN_BRIDGE_PORT="$FAKE_PORT" LANTERN_BRIDGE_BONJOUR=off \
+    LANTERN_SPLASH_PORT="$FAKE_SPLASH_PORT" LANTERN_SPLASH_BIN="$FAKE/bin/splash" LANTERN_BREW_BIN="$FAKE/brew" LANTERN_MEMORY_GB="$1" \
+    "$WORK/lantern-bridge" serve >"$dir/bridge.log" 2>&1 &
+  BRIDGE_PID=$!
+  PIDS+=($BRIDGE_PID)
+  "$PY" -I - "$dir" "$FAKE" <<<"$(cat "$WORK/small_common.py"; cat)" || { tail -30 "$dir/bridge.log"; exit 1; }
+  kill "$BRIDGE_PID"; while kill -0 "$BRIDGE_PID" 2>/dev/null; do sleep 0.2; done
+}
+cat >"$WORK/small_common.py" <<'EOF'
 import http.client, json, os, socket, sys, time
-DIR, Q4 = sys.argv[1], "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M"
+DIR, FAKE = sys.argv[1], sys.argv[2]
+INK, IQ3, Q2 = "unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M", "unsloth/Inkling-2-Mini-GGUF:UD-IQ3_XXS", "unsloth/Inkling-2-Mini-GGUF:UD-Q2_K_XL"
+Q4 = "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M"
+failures = []
+def check(ok, what):
+    print(("ok    " if ok else "FAIL  ") + what)
+    if not ok: failures.append(what)
 class Unix(http.client.HTTPConnection):
     def connect(self):
         self.sock = socket.socket(socket.AF_UNIX); self.sock.connect(os.path.join(DIR, "admin.sock"))
 def admin(method, path, body=None):
-    c = Unix("bridge", timeout=30)
+    c = Unix("bridge", timeout=60)
     c.request(method, path, body=json.dumps(body) if body is not None else None)
     r = c.getresponse(); data = r.read()
     return r.status, (json.loads(data) if data.strip() else None)
+def catalog(): return admin("GET", "/models")[1]
+def entry(c, id): return next((m for m in c["models"] if m["id"] == id), None)
+def rows(c): return [(m["id"].split(":")[-1] if "Inkling" in m["id"] else m["name"], m["state"]) for m in c["models"]]
+def wait(what, cond, seconds=30):
+    for _ in range(seconds * 10):
+        c = catalog()
+        if cond(c): return c
+        time.sleep(0.1)
+    check(False, f"{what} (last: splash {c['splash']}, models {rows(c)})")
+    return c
+def last_serve(): return open(os.path.join(FAKE, "serves.log")).read().splitlines()[-1]
 for _ in range(100):
     try: admin("GET", "/status"); break
     except OSError: time.sleep(0.1)
-q4 = next(m for m in admin("GET", "/models")[1]["models"] if m["id"] == Q4)
+c = wait("Splash found", lambda c: c["splash"]["state"] not in ("missing", "installing") and c["splash"]["version"])
+EOF
+
+echo "== a Mac with 16 GB: Inkling's compact variant, no Qwen 4"
+rm -rf "$FAKE"/models/unsloth_Qwen4*  # a 16 GB Mac never downloads it
+small_mac 16 <<'EOF'
+ids = [m["id"] for m in c["models"]]
+q2, big = entry(c, Q2), entry(c, INK)
+check(c["current"] == Q2 and q2 and q2["name"] == "Inkling 2 Mini" and q2.get("variant") == "compact" and q2["min_memory_gb"] == 16
+      and q2["download_bytes"] == 10_800_000_000, f"16 GB: current is the compact Inkling ({q2 and q2.get('variant')}, {q2 and q2['download_bytes']} bytes)")
+check(Q4 not in ids and IQ3 not in ids, f"16 GB: no Qwen 4, no 24 GB Inkling: {rows(c)}")
+check(big is not None and big["state"] == "unsupported" and "36 GB" in big["message"] and "16 GB" in big["message"]
+      and not big.get("update_splash") and not big.get("installed"),
+      f"16 GB: the big Inkling, downloaded, too big: {big and big['state']} ({big and big['message']!r})")
+check(set(ids) == {Q2, INK}, f"16 GB: offered exactly the compact Inkling (and the downloaded big one, shown too big): {rows(c)}")
 code, e = admin("POST", "/models/download", {"id": Q4, "update_splash": True})
-ok = (q4["state"] == "unsupported" and "24 GB" in q4["message"] and "16 GB" in q4["message"] and not q4.get("update_splash")
-      and code == 409 and e["error"]["code"] == "unsupported")
-print(("ok    " if ok else "FAIL  ") + f"16 GB: Qwen 4 {q4['state']} ({q4['message']!r}), update_splash {q4.get('update_splash')}, download {code}")
-sys.exit(0 if ok else 1)
-EOF2
-kill "$BRIDGE_PID"; wait "$BRIDGE_PID" 2>/dev/null || true
+check(code == 409 and e["error"]["code"] == "unsupported", f"16 GB: download Qwen 4: {code} {e['error']['code']}")
+code, c = admin("POST", "/models/download", {"id": INK})  # by the big one's id, as an older device might
+check(code == 202 and entry(c, Q2)["state"] == "downloading", f"16 GB: download Inkling by the big id: {code}, compact {entry(c, Q2)['state']}")
+c = wait("the compact Inkling serving", lambda c: entry(c, Q2)["state"] == "serving")
+check(f"--model {Q2} " in last_serve() + " ", f"16 GB: Splash serves {last_serve().split()[2]}")
+code, c = admin("POST", "/models/select", {"id": INK})
+check(code == 202 and c["current"] == Q2, f"16 GB: select by the big id: {code}, current {c['current'].split(':')[-1]}")
+sys.exit(1 if failures else 0)
+EOF
+
+echo "== a Mac with 24 GB: Inkling's UD-IQ3_XXS"
+small_mac 24 <<'EOF'
+ids = [m["id"] for m in c["models"]]
+iq3, big = entry(c, IQ3), entry(c, INK)
+check(c["current"] == IQ3 and iq3 and iq3["state"] == "not_installed" and iq3.get("variant") == "compact"
+      and iq3["download_bytes"] == 13 * 10**9, f"24 GB: current is UD-IQ3_XXS ({iq3 and iq3['state']}, {iq3 and iq3['download_bytes']} bytes)")
+check(Q2 not in ids and entry(c, Q4) and entry(c, Q4)["state"] == "not_installed" and big and big["state"] == "unsupported" and "36 GB" in big["message"],
+      f"24 GB: no 16 GB Inkling, Qwen 4 offered, the big Inkling too big: {rows(c)}")
+code, c = admin("POST", "/models/download", {"id": INK})
+check(code == 202 and entry(c, IQ3)["state"] == "downloading", f"24 GB: download Inkling: {code}, UD-IQ3_XXS {entry(c, IQ3)['state']}")
+c = wait("UD-IQ3_XXS serving", lambda c: entry(c, IQ3)["state"] == "serving")
+check(f"--model {IQ3} " in last_serve() + " ", f"24 GB: Splash serves {last_serve().split()[2]}")
+sys.exit(1 if failures else 0)
+EOF
 
 if [ "${1:-}" = "--spawn" ]; then
   SPAWN_PORT=$((PORT + 2))

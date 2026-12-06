@@ -96,7 +96,7 @@ struct SettingsView: View {
         // A header of its own, as the Settings app has: the large title, under the bar with Done.
         .navigationBarTitleDisplayMode(.large)
         .toolbar {
-            ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+            ToolbarItem(placement: .confirmationAction) { DoneButton { dismiss() } }
         }
     }
 
