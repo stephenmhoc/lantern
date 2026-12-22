@@ -25,7 +25,7 @@ enum Chrome {
 /// is where the work is: streaming text into a cell without reloading it, selectable answers with
 /// tappable phone numbers, keeping to the bottom only while you're there, and hardware-keyboard
 /// commands. The empty-chat view is a SwiftUI view hosted inside it.
-final class ChatViewController: UIViewController, UICollectionViewDelegate {
+final class ChatViewController: UIViewController, UICollectionViewDelegate, UIGestureRecognizerDelegate {
     let conversation: Conversation
     private let engine: Engine
 
@@ -56,6 +56,7 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
     private var expanded: Set<UUID> = []
     private var isPinned = true
     private var ticker: CADisplayLink?
+    private var isOnScreen = false
     private let emptyRoom = EmptyChat.Room()
     private var clock = PhaseClock()
     private var announcedSlow: UUID?
@@ -181,6 +182,7 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
         // A tap on the transcript (or the new chat's page) away from the message box puts the keyboard away.
         let tapAway = UITapGestureRecognizer(target: self, action: #selector(tappedTranscript))
         tapAway.cancelsTouchesInView = false
+        tapAway.delegate = self
         collectionView.addGestureRecognizer(tapAway)
         // Files dropped anywhere on the chat are attached (text dropped on the field is typed).
         view.addInteraction(UIDropInteraction(delegate: self))
@@ -189,6 +191,7 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        isPinned = true
         scrollToBottom(animated: false)
         takeJump()
         observeJump()
@@ -220,9 +223,23 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
         #endif
     }
 
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        isOnScreen = true
+        if live != nil { refresh() }
+    }
+
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         saveDraft()
+    }
+
+    /// iPhone: back at the chats, this screen stays, maybe mid-answer. Nothing to redraw until it's
+    /// opened again.
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        isOnScreen = false
+        stopTicking()
     }
 
     /// Another chat takes this one's place, maybe mid-answer: the display link holds on to its
@@ -299,7 +316,7 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
             : ids.isEmpty ? "Message" : "Ask a follow-up"
         updateAttachMenu()
 
-        if runningHere, ticker == nil {
+        if runningHere, isOnScreen, ticker == nil {
             ticker = CADisplayLink(target: self, selector: #selector(tick))
             ticker?.preferredFrameRateRange = CAFrameRateRange(minimum: 10, maximum: 15, preferred: 15)
             ticker?.add(to: .main, forMode: .common)
@@ -375,6 +392,17 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
         cell.onCompare = { [unowned self] in showComparison(id) }
         cell.onRetry = { [unowned self] in retry() }
         cell.onOpenArticle = { [unowned self] in onOpenArticle?($0) }
+    }
+
+    /// Not a tap on a button (Copy, a source card): the page moving as the keyboard goes would take
+    /// the button out from under the finger, and the tap would do nothing else.
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        var view = touch.view
+        while let v = view, v !== collectionView {
+            if v is UIControl { return false }
+            view = v.superview
+        }
+        return true
     }
 
     @objc private func tappedTranscript() {
@@ -744,7 +772,7 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
         jumpFocus = target.message
         let before = collectionView.contentOffset
         collectionView.scrollToItem(at: path, at: .centeredVertically, animated: true)
-        jumpButton.isHidden = false
+        jumpButton.isHidden = distanceFromBottom < 44
         // Already in place: no scrolling animation will end to move VoiceOver there.
         if collectionView.contentOffset == before, collectionView.cellForItem(at: path) != nil,
            !collectionView.isDragging { DispatchQueue.main.async { [weak self] in self?.focusJumpTarget() } }

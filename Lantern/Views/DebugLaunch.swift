@@ -12,7 +12,7 @@ import UIKit
 /// - `-model e2b|e4b`: that Gemma answers for the run (`CatalogModel.launchModel`, not stored); the
 ///   simulator reports the Mac's memory and runs llama.cpp on the CPU, so E2B is the one to use there.
 /// - `-seedChats`: sample chats, once, the newest holding a comparison and a web search.
-/// - `-ui welcome|settings|general|modelpage|mac|personalization|sidebar|sidebarhidden|sidebarstress|sidebarframes|search:<text>|chat|chathidden|picker|compare|comparepicker|answermenu|composer|composerstop`:
+/// - `-ui welcome|settings|general|modelpage|mac|personalization|sidebar|sidebarhidden|sidebarstress|sidebarframes|search:<text>|find|chat|chathidden|picker|compare|comparepicker|answermenu|composer|composerstop`:
 ///   opens that a second after launch (`chat` and the last three open the seeded chat first);
 ///   `answermenu` also opens and closes the last answer's ⋯ menu, printing `MENU` lines;
 ///   `composer` types in the message box, `composerstop` shows its Stop.
@@ -21,9 +21,9 @@ import UIKit
 ///   `pairsheet` (the same, then the pairing sheet for a typed code, as Pair does: the 2.1.4 crash).
 ///   `sidebarhidden` opens with the sidebar hidden (`chathidden`: on the sample chat); `sidebarstress` hides and shows it 40 times,
 ///   resizing the window and changing chats, printing `STRESS` lines and `STRESS done` (the AppKit toolbar crash);
-///   `sidebarframes` opens the seeded chat, then hides and shows the sidebar once, printing the sidebar
-///   buttons every 5 ms (`FRAME` lines); on the Mac it clicks the title bar's sidebar button, prints its
-///   view, x and opacity and the chat's x, ends with `FRAME check PASS|FAIL`, and with
+///   `sidebarframes` (the Mac) opens the seeded chat, then hides and shows the sidebar once with the
+///   title bar's sidebar button, printing its view, x and opacity and the chat's x every 5 ms
+///   (`FRAME` lines), ends with `FRAME check PASS|FAIL`, and with
 ///   `-frameshots <path>` saves the window as drawn mid-animation.
 /// - `-ui library` opens Settings › Library; `-ui librarychat` the seeded chat whose answer looked
 ///   things up (`librarymenu`: with its sources' menu open, iPhone and iPad). `-libraryState none|starting|ready|empty|folder_missing|no_access|failed`
@@ -106,6 +106,7 @@ enum DebugLaunch {
         var sidebar: () -> Void
         var toggleSidebar: () -> Void
         var search: (String) -> Void
+        var find: () -> Void
         var open: (_ title: String) -> Void
         var newChat: () -> Void
         var link: (URL) -> Void
@@ -158,9 +159,14 @@ enum DebugLaunch {
             case "personalization": hooks.settings(.personalization)
             case "sidebar": hooks.sidebar()
             case "sidebarhidden": hooks.toggleSidebar()
+            case "find":
+                // Find in Chats, from a hidden sidebar (on iPhone, from the chat).
+                if UIDevice.current.userInterfaceIdiom != .phone { hooks.toggleSidebar() }
+                try? await Task.sleep(for: .seconds(1))
+                hooks.find()
             case "sidebarstress": await stressSidebar(hooks)
-            case "sidebarframes": await sidebarFrames(hooks)
             #if targetEnvironment(macCatalyst)
+            case "sidebarframes": await sidebarFrames(hooks)
             case "modelclick": await clickModel(hooks)
             #endif
             case "pairlink": if let url = value(after: "-link").flatMap(URL.init(string:)) { hooks.link(url) }
@@ -228,14 +234,14 @@ enum DebugLaunch {
         print("STRESS done")
     }
 
+    #if targetEnvironment(macCatalyst)
     /// `-ui sidebarframes`: hides the sidebar, then shows it, printing the title bar's items every
     /// 5 ms through each animation (`FRAME` lines): there should be one sidebar button throughout.
-    /// On the Mac each line also has the sidebar button's view (its address), its x in the window
+    /// Each line has the sidebar button's view (its address), its x in the window
     /// (as laid out and as drawn) and its opacity, and `FRAME check` says whether it stayed one view,
     /// in one place, opaque, through both.
     private static func sidebarFrames(_ hooks: Hooks) async {
         setvbuf(stdout, nil, _IOLBF, 0)
-        #if targetEnvironment(macCatalyst)
         let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first { $0 !== SettingsWindow.shared.scene }
         let window = scene?.windows.first { type(of: $0) == UIWindow.self }
         var views = Set<ObjectIdentifier>(), xs: [CGFloat] = [], alphas: [CGFloat] = [], missing = 0
@@ -305,50 +311,28 @@ enum DebugLaunch {
             return String(format: "%@: %d view(s), %d frame(s) without it, x within %.2f pt, least alpha %.2f",
                           pass ? "PASS" : "FAIL", views.count, missing, spread, alphas.min() ?? 0)
         }
-        #else
-        func items() -> String {
-            let windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
-            var queue: [UIView] = windows, found: [String] = []
-            while !queue.isEmpty {
-                let view = queue.removeFirst()
-                queue += view.subviews
-                if view.accessibilityLabel?.hasSuffix("Sidebar") == true, view.window != nil, !view.isHidden, view.alpha > 0.01 {
-                    let frame = view.convert(view.bounds, to: nil)
-                    found.append("\(view.accessibilityLabel!) x=\(Int(frame.minX)) alpha=\(view.alpha)")
-                }
-            }
-            return found.joined(separator: " | ")
-        }
-        #endif
         // A chat with a title, to see where the title goes.
         hooks.open(sampleTitle)
         try? await Task.sleep(for: .seconds(1))
         for step in ["hide", "show"] {
             let start = Date.now
-            #if targetEnvironment(macCatalyst)
             // As a click on the sidebar button does: its action, to its target.
             if let item = scene?.titlebar?.toolbar?.items.first(where: { $0.itemIdentifier == .toggleSidebar }), let action = item.action {
                 UIApplication.shared.sendAction(action, to: item.target, from: item, for: nil)
             } else {
                 hooks.toggleSidebar()
             }
-            #else
-            hooks.toggleSidebar()
-            #endif
             while Date.now.timeIntervalSince(start) < 1 {
                 print("FRAME \(step) \(Int(Date.now.timeIntervalSince(start) * 1000))ms: \(items())")
-                #if targetEnvironment(macCatalyst)
                 if let path = value(after: "-frameshots") { frameShot(path, step: step, ms: Int(Date.now.timeIntervalSince(start) * 1000)) }
-                #endif
                 try? await Task.sleep(for: .milliseconds(5))
             }
         }
-        #if targetEnvironment(macCatalyst)
         print("FRAME check \(check())")
         for (path, image) in bands { try? image.pngData()?.write(to: URL(fileURLWithPath: path + ".png")) }
-        #endif
         print("FRAME done")
     }
+    #endif
 
     #if targetEnvironment(macCatalyst)
     /// `-ui modelclick`: clicks the title bar's model button with the mouse: prints `CLICK PASS` if its menu opened.

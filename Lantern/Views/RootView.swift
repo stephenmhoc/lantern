@@ -4,16 +4,13 @@ import SwiftData
 import SwiftUI
 import UIKit
 
-/// The one window, opening on a new chat. Past chats and Settings are in a side panel: a sidebar
-/// column on iPad, a drawer that slides over the chat on iPhone.
+/// The one window, opening on a new chat. Past chats and Settings are in the system's sidebar: a
+/// column on iPad and the Mac, the screen behind the chat on iPhone.
 struct RootView: View {
     @Environment(\.modelContext) private var context
     @Environment(Engine.self) private var engine
     @Environment(ModelStore.self) private var store
     @Environment(\.horizontalSizeClass) private var sizeClass
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.displayScale) private var displayScale
     @Environment(\.openWindow) private var openWindow
     @Query(sort: \Conversation.lastActive, order: .reverse) private var conversations: [Conversation]
     @State private var selection: Conversation?
@@ -21,23 +18,14 @@ struct RootView: View {
     @State private var sheet: Sheet?
     @State private var settingsPath: [SettingsPage] = []
     @State private var columns = NavigationSplitViewVisibility.all
-    /// iPad: the sidebar column has left the window, at the end of its hide animation: only then
-    /// does the chat show its own sidebar button (`splitView`).
-    @State private var sidebarGone = false
+    /// iPhone: which of the two is on screen, the chat or the chats. It opens on the chat.
+    @State private var compact = NavigationSplitViewColumn.detail
     #if targetEnvironment(macCatalyst)
     /// The Mac's title bar, a toolbar of our own (`MacTitleBar`).
     @State private var titleBar = MacTitleBar()
     /// The sidebar column's width, where the chat's title starts from while it shows.
     @State private var sidebarWidth: CGFloat = 270
     #endif
-    /// iPhone: whether the side panel is out, and how far a drag has moved it. The drag is plain
-    /// state, not `@GestureState`: that snaps back to 0 the instant the finger lifts, so the panel
-    /// jumped shut for a frame before animating open. It's put back to 0 in the same animation that
-    /// opens or closes the panel, which then carries on from where the finger left it.
-    @State private var drawerOpen = false
-    @State private var drawerDrag: CGFloat = 0
-    /// Whether a drag is under way: to settle the panel when one is cancelled without ending.
-    @GestureState private var drawerDragging = false
     @State private var query = ""
     @FocusState private var searchFocused: Bool
     /// What the sidebar shows while a query is typed, computed off the main actor in `search`.
@@ -68,7 +56,7 @@ struct RootView: View {
         #endif
     }
 
-    /// The chats the side panel lists: an empty chat is just the new-chat page, not history.
+    /// The chats the sidebar lists: an empty chat is just the new-chat page, not history.
     private var history: [Conversation] { conversations.filter { !$0.messages.isEmpty } }
     private var sections: [ChatSection] { ChatSection.group(history) }
     private var trimmedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -76,9 +64,7 @@ struct RootView: View {
     private var isWide: Bool { sizeClass == .regular }
 
     var body: some View {
-        Group {
-            if isWide { splitView } else { drawerLayout }
-        }
+        splitView
         .onChange(of: sheet) { _, shown in
             // The message box keeps focus behind a sheet, and its keyboard would cover the sheet.
             if shown != nil { UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil) }
@@ -90,18 +76,13 @@ struct RootView: View {
             Button("Rename") { rename() }
             Button("Cancel", role: .cancel) {}
         }
-        .confirmationDialog(
-            "Delete “\(deleting?.title ?? "")”?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
-            titleVisibility: .visible, presenting: deleting
-        ) { c in
-            Button("Delete Chat", role: .destructive) { withAnimation { delete(c) } }
-        } message: { _ in
-            Text("This can't be undone.")
-        }
+        #if targetEnvironment(macCatalyst)
+        .modifier(DeleteQuestion(deleting: $deleting, delete: delete))
+        #endif
         .environment(\.showModel, OpenSheetAction { showSettings(.models) })
         .environment(\.showSettings, OpenSheetAction { showSettings() })
         .environment(\.showLibrary, OpenSheetAction { showSettings(.library) })
-        .environment(\.openChat, OpenChatAction { selection = $0 })
+        .environment(\.openChat, OpenChatAction { show($0) })
         .environment(\.renameChat, OpenChatAction { startRename($0) })
         .focusedSceneValue(\.sceneActions, sceneActions)
         .onAppear(perform: start)
@@ -109,6 +90,7 @@ struct RootView: View {
         .onChange(of: selection?.title, initial: true) { _, title in MacWindow.configure(title: title) }
         #endif
         .task(id: searchKey) { await search(searchKey) }
+        .onChange(of: query) { deleting = nil }  // its row may be gone
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
             SearchIndex.shared.clear()
         }
@@ -148,7 +130,8 @@ struct RootView: View {
         }
     }
 
-    /// iPad and Mac: the side panel as a column, which can be hidden.
+    /// The system's split view: the chats and the open chat side by side on iPad and the Mac, one
+    /// behind the other on iPhone.
     ///
     /// The Mac's title bar is a toolbar of our own (`MacTitleBar`), not the one UIKit builds from
     /// the columns' bars: that one is rebuilt each time the sidebar hides or shows, so a sidebar
@@ -159,9 +142,8 @@ struct RootView: View {
     /// button with it hidden, moving with the sidebar. The columns' own bars are hidden; the
     /// sidebar draws its search field itself.
     ///
-    /// The iPad: the sidebar's header has Hide Sidebar; the chat's bar gets Show Sidebar only once
-    /// the sidebar column has gone (`sidebarGone`), so the two never show together. New Chat is
-    /// the chat's one trailing item, at the far right whether the sidebar shows or not.
+    /// The iPad and iPhone have the system's bars, sidebar button and back button. New Chat is the
+    /// chat's one trailing item, at the far right whether the sidebar shows or not.
     private var splitView: some View {
         #if targetEnvironment(macCatalyst)
         NavigationSplitView(columnVisibility: $columns) {
@@ -182,29 +164,24 @@ struct RootView: View {
             titleBar.newChat = { newChat() }
         }
         #else
-        NavigationSplitView(columnVisibility: $columns) {
+        NavigationSplitView(columnVisibility: $columns, preferredCompactColumn: $compact) {
             sidebar
-                .background(InWindow { sidebarGone = !$0 })
         } detail: {
             chat
-                // The title after the leading items (the sidebar button).
-                .toolbarRole(.editor)
+                // iPad: the title after the leading items (the sidebar button).
+                .toolbarRole(isWide ? .editor : .automatic)
                 .toolbar {
-                    // New Chat at the far right, always, the model button to its left.
-                    if let selection {
+                    // New Chat at the far right, always, the model button to its left (on iPhone
+                    // it's in the middle, with the chat's title: `ChatBar`).
+                    if isWide, let selection {
                         ToolbarItem(placement: .topBarTrailing) {
                             ModelButton(conversation: selection).id(selection.persistentModelID)
                         }
+                        if #available(iOS 26, *) { ToolbarSpacer(.fixed, placement: .topBarTrailing) }
                     }
-                    if #available(iOS 26, *) { ToolbarSpacer(.fixed, placement: .topBarTrailing) }
-                    ToolbarItem(placement: .topBarTrailing) { newChatButton }
-                    // Hidden, the chat's leading items are the sidebar button, then its title.
-                    // Only once the sidebar has gone, with its own button: while it slides away
-                    // both would show. Shown again, this one goes at once.
-                    if columns == .detailOnly && sidebarGone {
-                        ToolbarItem(placement: .topBarLeading) {
-                            Button("Show Sidebar", systemImage: "sidebar.left") { toggleSidebar() }
-                        }
+                    ToolbarItem(placement: .topBarTrailing) {
+                        // Nothing to do on the new-chat page itself.
+                        newChatButton.disabled(selection?.messages.isEmpty ?? false)
                     }
                 }
         }
@@ -218,111 +195,9 @@ struct RootView: View {
         }
     }
 
-    /// New Chat, the chat's trailing toolbar item on iPhone and iPad (the Mac's is `MacTitleBar`'s).
-    /// Nothing to do on the new-chat page itself.
     private var newChatButton: some View {
         Button("New Chat", systemImage: "square.and.pencil") { newChat() }
-            .disabled(selection?.messages.isEmpty ?? false)
             .help("New Chat (⌘N)")
-    }
-
-    // MARK: - iPhone side panel
-
-    private static let drawerMaxWidth: CGFloat = 318
-    /// The panel floats: this far from the screen's edges, its corners inside the screen's.
-    private static let drawerInset: CGFloat = 8
-    private static let drawerShape = RoundedRectangle(cornerRadius: 38, style: .continuous)
-
-    /// iPhone: the chat fills the screen; the side panel slides over it from the left (the button
-    /// at the top left, or a swipe in from the left edge) and goes away with a tap or swipe on the
-    /// dimmed chat, or on choosing a chat.
-    private var drawerLayout: some View {
-        GeometryReader { geo in
-            // The panel and the inset beside it.
-            let width = min(geo.size.width * 0.85, Self.drawerMaxWidth) + Self.drawerInset
-            let shown = drawerOpen ? max(0, width + min(0, drawerDrag)) : min(width, max(0, drawerDrag))
-            ZStack(alignment: .leading) {
-                NavigationStack {
-                    chat.toolbar {
-                        ToolbarItem(placement: .topBarLeading) {
-                            Button("Chats and Settings", systemImage: "sidebar.left") { setDrawer(true) }
-                                .overlay(alignment: .topTrailing) { if needsAttention { attentionBadge } }
-                        }
-                        // At the far right, as on the iPad and the Mac.
-                        ToolbarItem(placement: .topBarTrailing) { newChatButton }
-                    }
-                }
-                .accessibilityHidden(drawerOpen)
-                // Swipe in from the left edge to open.
-                .overlay(alignment: .leading) {
-                    if !drawerOpen {
-                        Color.clear
-                            .frame(width: 20)
-                            .contentShape(.rect)
-                            .gesture(drawerGesture(width: width))
-                    }
-                }
-
-                // Darker in dark mode, where the chat behind is already near black.
-                Color.black
-                    .opacity((colorScheme == .dark ? 0.5 : 0.3) * shown / width)
-                    .ignoresSafeArea()
-                    .allowsHitTesting(drawerOpen)
-                    .onTapGesture { setDrawer(false) }
-                    .gesture(drawerGesture(width: width))
-                    .accessibilityHidden(true)
-
-                // A surface of its own floating over the chat: the elevated background (dark grey
-                // in dark mode, not the chat's black), a hairline edge, and a shadow that reads on
-                // both. It runs under the status bar and the home indicator; its rows don't.
-                sidebar
-                    // Clear of the panel's corners on a screen with no home indicator.
-                    .padding(.bottom, geo.safeAreaInsets.bottom == 0 ? 2 * Self.drawerInset : 0)
-                    .frame(width: width - Self.drawerInset)
-                    .background { Self.drawerShape.fill(Color(.drawerBackground)).padding(.vertical, Self.drawerInset).ignoresSafeArea() }
-                    .mask { Self.drawerShape.padding(.vertical, Self.drawerInset).ignoresSafeArea() }
-                    .overlay {
-                        Self.drawerShape
-                            .strokeBorder(Color(.separator), lineWidth: 1 / displayScale)
-                            .padding(.vertical, Self.drawerInset)
-                            .ignoresSafeArea()
-                            .allowsHitTesting(false)
-                    }
-                    .shadow(color: .black.opacity(shown > 0 ? (colorScheme == .dark ? 0.6 : 0.18) : 0), radius: 24, x: 4)
-                    .padding(.leading, Self.drawerInset)
-                    .offset(x: shown - width)
-                    .accessibilityHidden(!drawerOpen)
-                    .accessibilityAddTraits(.isModal)
-                    .accessibilityAction(.escape) { setDrawer(false) }
-            }
-            // A drag the system cancelled (no `onEnded`) goes back to where it started.
-            .onChange(of: drawerDragging) { _, dragging in
-                if !dragging, drawerDrag != 0 { setDrawer(drawerOpen) }
-            }
-        }
-    }
-
-    /// Opening drags right from the edge, closing drags left over the chat; past a third of the
-    /// panel (or a flick) it goes the rest of the way.
-    private func drawerGesture(width: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: 10)
-            .updating($drawerDragging) { _, dragging, _ in dragging = true }
-            .onChanged { drawerDrag = $0.translation.width }
-            .onEnded { value in
-                let moved = value.predictedEndTranslation.width
-                let flip = drawerOpen ? moved < -width / 3 : moved > width / 3
-                setDrawer(flip ? !drawerOpen : drawerOpen)
-            }
-    }
-
-    private func setDrawer(_ open: Bool) {
-        // The message box's keyboard would sit over the panel.
-        if open { UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil) }
-        withAnimation(reduceMotion ? .easeOut(duration: 0.15) : .snappy(duration: 0.3)) {
-            drawerOpen = open
-            drawerDrag = 0
-        }
-        if !open { searchFocused = false }
     }
 
     /// Settings needs a look only when the picked model can't answer or this build is about to
@@ -331,40 +206,101 @@ struct RootView: View {
         (ModelSelection.shared.mode.isOnDevice && !store.isReady) || BuildExpiry.isSoon
     }
 
-    private var attentionBadge: some View {
-        Image(systemName: "exclamationmark.circle.fill")
-            .font(.caption2)
-            .foregroundStyle(.black, .orange)  // white on orange is about 2:1
-            .offset(x: 4, y: -4)
-            .accessibilityHidden(true)
-    }
-
     // MARK: - Sidebar
 
-    /// The side panel: "Chats" and search at the top, the chats as plain rows (the open one
-    /// highlighted), Settings at the bottom. The same view is the iPad's sidebar column
-    /// and the iPhone's drawer; neither has a navigation bar of its own.
-    private var sidebar: some View {
-        // Buttons, not list selection: the panel's own highlight, the same on iPhone and iPad, and
-        // a tap on the chat already open still closes the drawer.
-        List {
+    /// The list's selection. On iPhone nothing is selected while the chats show, so tapping the
+    /// chat you came from opens it again; going back there, or a click on nothing, picks nothing
+    /// and keeps the chat.
+    private var picked: Binding<Conversation?> {
+        Binding(
+            get: { isWide || compact == .detail ? selection : nil },
+            set: { c in
+                guard let c else { return }
+                if isSearching, let r = results.first(where: { $0.id == c.persistentModelID }) { requestJump(to: r) }
+                show(c)
+            })
+    }
+
+    /// The chats, by when they were last used; while a query is typed, those with a match, title
+    /// matches first, each showing where it matched.
+    private var chatList: some View {
+        let byID = Dictionary(conversations.map { ($0.persistentModelID, $0) }, uniquingKeysWith: { a, _ in a })
+        return List(selection: picked) {
             if isSearching {
-                searchResults
+                ForEach(results) { r in
+                    if let c = byID[r.id] { row(c) { SearchResultRow(result: r).padding(.vertical, 2) } }
+                }
             } else {
-                chatSections
+                ForEach(sections) { section in
+                    Section(section.title) {
+                        ForEach(section.chats) { c in
+                            row(c) {
+                                ChatRow(conversation: c, answering: engine.running == c.persistentModelID)
+                                    #if targetEnvironment(macCatalyst)
+                                    .foregroundStyle(Color(.label))
+                                    #endif
+                            }
+                        }
+                    }
+                }
             }
         }
-        .listStyle(.plain)
-        .scrollContentBackground(.hidden)
-        .environment(\.defaultMinListRowHeight, 0)
-        .scrollDismissesKeyboard(.immediately)
-        .modifier(TopBar { sidebarHeader })
-        .modifier(BottomBar { sidebarButtons })
-        .toolbar(.hidden, for: .navigationBar)
-        .toolbar(removing: .sidebarToggle)
-        .navigationSplitViewColumnWidth(min: 260, ideal: 300, max: 380)
-        .overlay { sidebarEmpty }
+        .listStyle(.sidebar)
     }
+
+    /// Rename and Delete are the row's swipe actions and its menu.
+    private func row(_ c: Conversation, @ViewBuilder label: () -> some View) -> some View {
+        label()
+            .tag(c)
+            .contextMenu { chatMenu(c) }
+            #if !targetEnvironment(macCatalyst)
+            // On the row, which it points at.
+            .modifier(DeleteQuestion(deleting: $deleting, row: c, delete: delete))
+            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                // Not `.destructive`: that takes the row away at once, and the question with it.
+                Button("Delete", systemImage: "trash") { deleting = c }.tint(.red)
+                Button("Rename", systemImage: "pencil") { startRename(c) }.tint(.gray)
+            }
+            #endif
+    }
+
+    #if !targetEnvironment(macCatalyst)
+    /// Before iOS 26 a toolbar button's badge isn't drawn: the symbol has one.
+    private var settingsSymbol: String {
+        if #unavailable(iOS 26), needsAttention { return "gear.badge" }
+        return "gearshape"
+    }
+
+    /// iPhone and iPad: the system's title, search field and buttons. Settings is at the top right;
+    /// on iPhone New Chat is at the bottom, by the search field, as in Messages and Notes.
+    private var sidebar: some View {
+        chatList
+            .overlay { sidebarEmpty }
+            .scrollDismissesKeyboard(.immediately)
+            .navigationTitle("Chats")
+            .searchable(text: $query)
+            .searchFocused($searchFocused)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Settings", systemImage: settingsSymbol) { showSettings() }
+                        .badge(needsAttention ? Text("!") : nil)
+                        .accessibilityLabel(needsAttention ? "Settings, needs attention" : "Settings")
+                }
+                if !isWide {
+                    if #available(iOS 26, *) {
+                        DefaultToolbarItem(kind: .search, placement: .bottomBar)
+                        ToolbarSpacer(.fixed, placement: .bottomBar)
+                        ToolbarItem(placement: .bottomBar) { newChatButton }
+                    } else {
+                        ToolbarItemGroup(placement: .bottomBar) {
+                            Spacer()
+                            newChatButton
+                        }
+                    }
+                }
+            }
+    }
+    #endif
 
     @ViewBuilder private var sidebarEmpty: some View {
         if history.isEmpty, !isSearching {
@@ -383,35 +319,7 @@ struct RootView: View {
     /// at its top. Settings is in the app menu; the sidebar button and New Chat are in the title
     /// bar (`MacTitleBar`).
     private var macSidebar: some View {
-        let byID = Dictionary(conversations.map { ($0.persistentModelID, $0) }, uniquingKeysWith: { a, _ in a })
-        let picked = Binding<Conversation?>(
-            get: { selection },
-            set: { c in
-                guard let c else { return }  // a click on nothing keeps the chat open
-                if isSearching, let r = results.first(where: { $0.id == c.persistentModelID }) { requestJump(to: r) }
-                selection = c
-            })
-        return List(selection: picked) {
-            if isSearching {
-                ForEach(results) { r in
-                    if let c = byID[r.id] {
-                        SearchResultRow(result: r).padding(.vertical, 2).tag(c).contextMenu { chatMenu(c) }
-                    }
-                }
-            } else {
-                ForEach(sections) { section in
-                    Section(section.title) {
-                        ForEach(section.chats) { c in
-                            ChatRow(conversation: c, answering: engine.running == c.persistentModelID)
-                                .foregroundStyle(Color(.label))
-                                .tag(c)
-                                .contextMenu { chatMenu(c) }
-                        }
-                    }
-                }
-            }
-        }
-        .listStyle(.sidebar)
+        chatList
         .environment(\.defaultMinListRowHeight, 32)
         // The search field the sidebar's bar had: that bar is gone with UIKit's title bar
         // (`MacTitleBar`), which drew the bar's row into the toolbar.
@@ -452,119 +360,6 @@ struct RootView: View {
     @ViewBuilder private func chatMenu(_ c: Conversation) -> some View {
         Button("Rename", systemImage: "pencil") { startRename(c) }
         Button("Delete", systemImage: "trash", role: .destructive) { deleting = c }
-    }
-
-    /// "Chats", the button that hides the panel, and the search field. (New Chat is
-    /// the chat's, at its top right.)
-    private var sidebarHeader: some View {
-        VStack(spacing: 12) {
-            HStack(spacing: 8) {
-                Text("Chats").font(.title2.weight(.bold)).accessibilityAddTraits(.isHeader)
-                Spacer()
-                Button { toggleSidebar() } label: {
-                    Image(systemName: "sidebar.left").font(.body.weight(.medium)).frame(width: 44, height: 44).contentShape(.circle)
-                }
-                .buttonStyle(.plain)
-                .hoverEffect(.highlight)
-                .accessibilityLabel(isWide ? "Hide Sidebar" : "Close")
-            }
-            .frame(minHeight: 44)
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
-                TextField("Search", text: $query)
-                    .focused($searchFocused)
-                    .submitLabel(.search)
-                    .autocorrectionDisabled()
-                if !query.isEmpty {
-                    Button("Clear Search", systemImage: "xmark.circle.fill") { query = "" }
-                        .labelStyle(.iconOnly)
-                        .buttonStyle(.plain)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .padding(.horizontal, 14)
-            .frame(minHeight: 44)
-            .background(Color(.tertiarySystemFill), in: .capsule)
-            .padding(.horizontal, -12)
-        }
-        .padding(.leading, 24)
-        .padding(.trailing, 24)
-        .padding(.top, isWide ? 4 : 8)
-        .padding(.bottom, 8)
-    }
-
-    /// Settings, a plain row at the bottom (badged when it needs a look).
-    private var sidebarButtons: some View {
-        Button { showSettings() } label: {
-            HStack(spacing: 10) {
-                Image(systemName: "gearshape")
-                    .overlay(alignment: .topTrailing) { if needsAttention { attentionBadge } }
-                Text("Settings")
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 12)
-            .frame(minHeight: 44)
-            .contentShape(.rect(cornerRadius: 14))
-        }
-        .buttonStyle(SidebarRowStyle(selected: false))
-        .modifier(FloatingRow())
-        .accessibilityLabel(needsAttention ? "Settings, needs attention" : "Settings")
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-    }
-
-    /// The chats by date. The dates are plain rows rather than section headers, which a plain
-    /// list pins to the top with a bar behind them.
-    private var chatSections: some View {
-        ForEach(Array(sections.enumerated()), id: \.element.id) { i, section in
-            Text(section.title)
-                .font(.footnote.weight(.semibold))
-                .foregroundStyle(Color.quietLabel)
-                .accessibilityAddTraits(.isHeader)
-                .listRowInsets(EdgeInsets(top: i == 0 ? 6 : 16, leading: 24, bottom: 4, trailing: 16))
-                .listRowSeparator(.hidden)
-                .listRowBackground(Color.clear)
-            ForEach(section.chats) { c in
-                chatButton(c) { ChatRow(conversation: c, answering: engine.running == c.persistentModelID) }
-            }
-        }
-    }
-
-    /// While a query is typed: chats with a match, title matches first, each showing where it matched.
-    private var searchResults: some View {
-        let byID = Dictionary(conversations.map { ($0.persistentModelID, $0) }, uniquingKeysWith: { a, _ in a })
-        return ForEach(results) { r in
-            if let c = byID[r.id] {
-                chatButton(c, result: r) { SearchResultRow(result: r) }
-            }
-        }
-    }
-
-    /// A chat in the panel: opens it (at the match, for a search result) and puts the drawer away.
-    /// Rename and Delete are the list's swipe actions and the row's menu. The open chat is highlighted.
-    private func chatButton(_ c: Conversation, result: ChatSearch.Result? = nil,
-                            @ViewBuilder label: () -> some View) -> some View {
-        Button {
-            if let result { requestJump(to: result) }
-            selection = c
-            if !isWide { setDrawer(false) }
-        } label: {
-            label()
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                .contentShape(.rect(cornerRadius: 14))
-        }
-        .buttonStyle(SidebarRowStyle(selected: selection == c))
-        .accessibilityAddTraits(selection == c ? .isSelected : [])
-        .contextMenu { chatMenu(c) }
-        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-            Button("Delete", systemImage: "trash", role: .destructive) { deleting = c }
-            Button("Rename", systemImage: "pencil") { startRename(c) }.tint(.gray)
-        }
-        .listRowInsets(EdgeInsets(top: 0, leading: 12, bottom: 0, trailing: 12))
-        .listRowSeparator(.hidden)
-        .listRowBackground(Color.clear)
     }
 
     /// Asks the chat screen showing `r`'s chat to scroll to its match.
@@ -621,17 +416,29 @@ struct RootView: View {
         if isWide {
             withAnimation { columns = columns == .detailOnly ? .all : .detailOnly }
         } else {
-            setDrawer(!drawerOpen)
+            compact = compact == .detail ? .sidebar : .detail
         }
     }
 
     private func find() {
+        let shown = isWide ? columns != .detailOnly : compact == .sidebar
         if isWide {
             withAnimation { columns = .all }
         } else {
-            setDrawer(true)
+            compact = .sidebar
         }
-        searchFocused = true
+        guard !shown else { searchFocused = true; return }
+        // The field can't take the keyboard until it's on screen.
+        Task {
+            try? await Task.sleep(for: .milliseconds(500))
+            if sheet == nil, isWide || compact == .sidebar { searchFocused = true }
+        }
+    }
+
+    /// Opens a chat: on iPhone, over the list.
+    private func show(_ c: Conversation) {
+        selection = c
+        compact = .detail
     }
 
     // MARK: - Chats
@@ -675,8 +482,12 @@ struct RootView: View {
     /// `excluding`: a chat being deleted, which the query may still list.
     @discardableResult
     private func newChat(excluding: Conversation? = nil) -> Conversation {
-        query = ""
-        if !isWide, drawerOpen { setDrawer(false) }
+        // Deleting the open chat stays in the list, and in its search.
+        if excluding == nil {
+            query = ""
+            searchFocused = false
+            compact = .detail
+        }
         // Reuse an empty chat rather than stacking up empty ones.
         if let empty = conversations.first(where: {
             $0.messages.isEmpty && $0 != excluding && !$0.isDeleted && $0.modelContext != nil
@@ -702,7 +513,7 @@ struct RootView: View {
     private var sceneActions: SceneActions {
         SceneActions(
             newChat: { newChat() }, showSettings: { showSettings() }, find: { find() },
-            toggleSidebar: { toggleSidebar() }, sidebarVisible: isWide ? columns != .detailOnly : drawerOpen,
+            toggleSidebar: { toggleSidebar() }, sidebarVisible: isWide ? columns != .detailOnly : compact == .sidebar,
             thinking: chatSetting { $0.thinking != .off }, webSearch: chatSetting { $0.webSearch },
             setThinking: { on in changeChat { $0.thinking = on ? .high : .off } },
             setWebSearch: { on in changeChat { $0.webSearch = on } },
@@ -759,10 +570,11 @@ struct RootView: View {
         DebugLaunch.Hooks(
             settings: { showSettings($0) },
             sheet: { sheet = $0 },
-            sidebar: { if isWide { columns = .all } else { setDrawer(true) } },
+            sidebar: { if isWide { columns = .all } else { compact = .sidebar } },
             toggleSidebar: { toggleSidebar() },
             search: { query = $0 },
-            open: { title in if let c = conversations.first(where: { $0.title == title }) { selection = c } },
+            find: { find() },
+            open: { title in if let c = conversations.first(where: { $0.title == title }) { show(c) } },
             newChat: { newChat() },
             link: { openLink($0) },
             ask: { if let selection { engine.send($0, in: selection) } })
@@ -969,7 +781,26 @@ enum MacWindow {
 }
 #endif
 
-/// Buttons in a scroll view's own bottom inset (the sidebar's, the comparison's): on iOS 26 a
+/// "Delete “…”?", over the window, or on `row` only when it's the one being deleted.
+private struct DeleteQuestion: ViewModifier {
+    @Binding var deleting: Conversation?
+    var row: Conversation?
+    let delete: (Conversation) -> Void
+
+    func body(content: Content) -> some View {
+        content.confirmationDialog(
+            "Delete “\(deleting?.title ?? "")”?",
+            isPresented: Binding(get: { deleting != nil && (row == nil || row == deleting) }, set: { if !$0 { deleting = nil } }),
+            titleVisibility: .visible, presenting: deleting
+        ) { c in
+            Button("Delete Chat", role: .destructive) { withAnimation { delete(c) } }
+        } message: { _ in
+            Text("This can't be undone.")
+        }
+    }
+}
+
+/// Buttons in a scroll view's own bottom inset (the comparison's): on iOS 26 a
 /// bar with no background of its own, over the scroll view's soft edge effect; the system bar
 /// material before.
 struct BottomBar<Bar: View>: ViewModifier {
@@ -981,50 +812,6 @@ struct BottomBar<Bar: View>: ViewModifier {
         } else {
             content.safeAreaInset(edge: .bottom, spacing: 0) { bar().background(.bar) }
         }
-    }
-}
-
-/// Buttons in a scroll view's top inset (the side panel's header), like `BottomBar`.
-struct TopBar<Bar: View>: ViewModifier {
-    @ViewBuilder let bar: () -> Bar
-
-    func body(content: Content) -> some View {
-        if #available(iOS 26, *) {
-            content.scrollEdgeEffectStyle(.soft, for: .top).safeAreaBar(edge: .top) { bar() }
-        } else {
-            content.safeAreaInset(edge: .top, spacing: 0) { bar().background(.bar) }
-        }
-    }
-}
-
-/// Glass behind the side panel's Settings row, which the chats scroll under; before iOS 26 the bar
-/// it's in has a background (`BottomBar`).
-private struct FloatingRow: ViewModifier {
-    func body(content: Content) -> some View {
-        if #available(iOS 26, *) {
-            content.glassEffect(.regular.interactive(), in: .rect(cornerRadius: 22, style: .continuous))
-        } else {
-            content
-        }
-    }
-}
-
-/// A chat in the side panel: a rounded highlight in the accent colour when it's the open one, a
-/// faint one while pressed or under the pointer.
-private struct SidebarRowStyle: ButtonStyle {
-    let selected: Bool
-    @State private var hovering = false
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .foregroundStyle(.primary)
-            .background {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(selected ? AnyShapeStyle(Color.accentColor.opacity(0.18))
-                          : configuration.isPressed || hovering ? AnyShapeStyle(Color.primary.opacity(0.07))
-                          : AnyShapeStyle(Color.clear))
-            }
-            .onHover { hovering = $0 }
     }
 }
 
@@ -1067,36 +854,5 @@ struct DoneButton: View {
             Text(title)
             #endif
         }
-    }
-}
-
-/// Reports whether its view is in a window, as soon as UIKit adds or removes it: a split view's
-/// column leaves the window in the same update as its bar's items (`RootView.sidebarGone`), where
-/// `onDisappear` can come a frame later.
-private struct InWindow: UIViewRepresentable {
-    let changed: (Bool) -> Void
-
-    func makeUIView(context: Context) -> Watcher {
-        let view = Watcher()
-        view.isUserInteractionEnabled = false
-        return view
-    }
-
-    func updateUIView(_ view: Watcher, context: Context) { view.changed = changed }
-
-    final class Watcher: UIView {
-        var changed: ((Bool) -> Void)?
-        override func didMoveToWindow() {
-            super.didMoveToWindow()
-            changed?(window != nil)
-        }
-    }
-}
-
-extension UIColor {
-    /// The iPhone's side panel: white in light mode (over the dimmed chat), the elevated grey in
-    /// dark mode, where the chat behind is black.
-    static let drawerBackground = UIColor { traits in
-        traits.userInterfaceStyle == .dark ? .secondarySystemBackground : .systemBackground
     }
 }

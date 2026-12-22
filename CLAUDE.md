@@ -63,9 +63,15 @@ Apple Intelligence only names chats (`ChatTitler`).
   yours or can act, neutral cards for the rest.
 - `Lantern/Data`: `Conversation` (the one stored model) and `ChatStore` (its container).
 - `Lantern/Compare`: `CompareView`, two answers side by side with Continue With.
-- `Lantern/Views`: `RootView` (one window: sidebar column on iPad, drawer on iPhone; chats with
-  search, Rename and Delete by swipe or menu; New Chat, a plain glass `square.and.pencil`, is the
-  chat's top bar's one trailing item, at the far right always, on iPhone, iPad and the Mac; the
+- `Lantern/Views`: `RootView` (one window, one `NavigationSplitView`: the chats and the open chat side
+  by side on iPad and the Mac, one behind the other on iPhone, which opens on the chat
+  (`preferredCompactColumn`). On iPhone and iPad **the sidebar is the system's and stays stock**: a
+  `.sidebar` list with its own selection, title, `.searchable`, sidebar and back buttons, Settings as
+  a gear at the top right with the system's badge, and on iPhone New Chat beside the search field (before iOS 26 the badge is
+  in the symbol, and New Chat is at the bottom with search at the top);
+  no drawer, header, row highlight or pill of our own. Rename and Delete by swipe or menu; New Chat,
+  a plain glass `square.and.pencil`, is the chat's top bar's one trailing item, at the far right
+  always, on iPhone, iPad and the Mac; the
   Mac's title bar is below), `ModelsView`
   (Settings › Models: every model on this device and the Macs, downloads, picking; on a Mac,
   On This Mac is never blank: built-in rows until the bridge answers; Splash is a section of its
@@ -122,10 +128,10 @@ scripts/e2e.sh --mac    # the paired Mac, if the simulator is paired
 ```
 
 Debug launch arguments (`DebugLaunch.swift`): `-model e2b|e4b`, `-seedChats`,
-`-ui welcome|modelpage|settings|general|mac|othermac|pairsheet|personalization|sidebar|sidebarhidden|sidebarstress|sidebarframes|search:<text>|chat|chathidden|picker|compare|comparepicker|article|answermenu|composer|composerstop|newtyping|modelclick|open|ask|pairlink`
+`-ui welcome|modelpage|settings|general|mac|othermac|pairsheet|personalization|sidebar|sidebarhidden|sidebarstress|sidebarframes|search:<text>|find|chat|chathidden|picker|compare|comparepicker|article|answermenu|composer|composerstop|newtyping|modelclick|open|ask|pairlink`
 (`open -open <title>`, `ask -ask <text> [-mac]`, `pairlink -link <url>`; `article` with `-libraryState ready`; `modelpage` is Models, `mac` Connections; `pairsheet` (the Mac) opens Connections › Another Mac and presents the pairing sheet for a typed code; `sidebarstress` hides and shows the sidebar 40 times, resizing and changing chats, and prints `STRESS done`;
-`sidebarframes` opens a chat, then hides and shows the sidebar once, printing the sidebar buttons every 5 ms as `FRAME` lines; on the
-Mac it clicks the title bar's sidebar button and ends with `FRAME check PASS|FAIL` (one view, one place ±0.5 pt, opaque), and
+`sidebarframes` (the Mac) opens a chat, then hides and shows the sidebar once with the title bar's
+sidebar button, printing it every 5 ms as `FRAME` lines and ends with `FRAME check PASS|FAIL` (one view, one place ±0.5 pt, opaque), and
 `-frameshots <path>` saves the window as drawn mid-animation;
 `answermenu` opens and closes the last answer's ⋯ menu and prints `MENU` lines; `composer` types in the message box, `composerstop` shows its Stop),
 `-testflight`, `-initCloudSchema` (Debug; see the iCloud rule), `-e2e [-mac]` (`-mac` picks the Mac for the run), `-pairCode <code> [-pairAt host:port@fingerprint]`.

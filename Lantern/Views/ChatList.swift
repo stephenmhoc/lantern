@@ -57,7 +57,7 @@ enum ChatDefaults {
     }
 }
 
-/// One chat in the side panel: its title (a few words from Apple Intelligence, or the first
+/// One chat in the sidebar: its title (a few words from Apple Intelligence, or the first
 /// question), under the heading that says when it was last used.
 struct ChatRow: View {
     let conversation: Conversation
