@@ -180,7 +180,7 @@ final class Engine {
         let mode = choice.mode
         let thinking = conversation.thinking
         let system = systemMessage(of: conversation, mode: mode)
-        var history = [system] + conversation.history(before: conversation.messages.count - 1)
+        let history = [system] + conversation.history(before: conversation.messages.count - 1)
         let link = link(for: choice)
         let macModel = selection.macModel(of: choice)
         let deviceModel: CatalogModel = if case .device(let id) = choice { CatalogModel.with(id: id) ?? store.model } else { store.model }
@@ -196,100 +196,113 @@ final class Engine {
         UIApplication.shared.isIdleTimerDisabled = true  // a slow answer shouldn't lock the screen
 
         task = Task {
-            var stats: GenerationStats?
-            var failure: Error?
-            var lastSave = Date()
-            do {
-                let stream: AsyncThrowingStream<Generation, Error>
-                if mode == .mac {
-                    live.phase = .waiting
-                    if link.route.host == nil || link.modelName.isEmpty { await link.resolve() }
-                    // The Mac serves one model, whichever it is now: that answers.
-                    let macModel = link.modelName
-                    live.macModel = macModel
-                    if macModel.isEmpty, let why = link.notServing { throw MacError.notServing(why) }
-                    let search = conversation.webSearch && WebSearcher.hasKey
-                    // Asked to drop the oldest turns (after the chat filled up): as many as the
-                    // model's context needs.
-                    if trim, let start = macFittingStart(for: conversation, system: system, limit: link.contextLength) {
-                        conversation.historyStart = start
-                        history = [system] + conversation.history(before: conversation.messages.count - 1)
-                        live.trimmed = true
-                    }
-                    let request: MacLink.Request
-                    do {
-                        (stream, request) = try await link.stream(
-                            history, thinking: thinking, model: macModel, search: search, library: conversation.librarySearch)
-                    } catch MacError.contextFull where !live.trimmed && UserDefaults.standard.bool(forKey: Self.autoTrimKey) {
-                        guard let start = macFittingStart(for: conversation, system: system, limit: link.contextLength)
-                        else { throw MacError.contextFull(macModel) }
-                        conversation.historyStart = start
-                        history = [system] + conversation.history(before: conversation.messages.count - 1)
-                        live.trimmed = true
-                        (stream, request) = try await link.stream(
-                            history, thinking: thinking, model: macModel, search: search, library: conversation.librarySearch)
-                    }
-                    if request.model != macModel { live.macModel = request.model }
-                    live.modelTitle = selection.title(of: choice)
-                    if conversation.modelContext != nil, !conversation.isDeleted { conversation.macModel = live.macModel }
-                    conversation.tokenLimit = link.contextLength
-                } else {
-                    let model = deviceModel
-                    guard store.isDownloaded(model) else { throw EngineError.notDownloaded(model.name) }
-                    let llama = try await load(model)
-                    try Task.checkCancellation()
-                    // A chat with images: load the projector beside the model, if it's here.
-                    if history.contains(where: \.hasImages), !llama.hasVision, store.has(model.projector) {
-                        try await llama.loadVision(projector: store.url(for: model.projector).path)
-                        try Task.checkCancellation()
-                    }
-                    let checkpoint = self.checkpoint(for: conversation, model: model, llama: llama)
-                    live.phase = .waiting
-                    conversation.tokenLimit = llama.contextLength
-                    // Too long for the model: drop the oldest turns if that's wanted, else say so.
-                    if await llama.countTokens(history, thinking: thinking) > llama.promptLimit {
-                        guard trim || UserDefaults.standard.bool(forKey: Self.autoTrimKey),
-                              let start = await fittingStart(for: conversation, system: system, llama: llama)
-                        else { throw LlamaError.contextFull }
-                        conversation.historyStart = start
-                        history = [system] + conversation.history(before: conversation.messages.count - 1)
-                        live.trimmed = true
-                    }
-                    try Task.checkCancellation()
-                    // A search on device keeps three short results: the context is 8K, not the computer's 16K.
-                    let search: (@Sendable (WebSearch) async -> WebSearch)? = system.declaresWebSearch
-                        ? { @Sendable asked in await WebSearcher.search(asked.query, topic: asked.topic, results: 3, excerpt: 700) } : nil
-                    stream = llama.generate(
-                        history, sampling: model.sampling, thinking: thinking, checkpoint: checkpoint,
-                        search: search)
-                }
-                for try await event in stream {
-                    switch event {
-                    case .reading(let p): live.phase = .reading(p)
-                    case .thinking(let t): live.append(thinking: t)
-                    case .text(let t): live.append(text: t)
-                    case .searching(let q): live.phase = .searching(q)
-                    case .searched(let s):
-                        live.add(search: s)
-                        write(live, to: conversation, finished: false)  // the sources show as soon as they're in
-                    case .looking(let what): live.phase = .looking(what)
-                    case .looked(let l):
-                        live.add(lookup: l)
-                        write(live, to: conversation, finished: false)
-                    case .done(let s): stats = s
-                    }
-                    if Date().timeIntervalSince(lastSave) > 5 {  // so a crash keeps most of the answer
-                        write(live, to: conversation, finished: false)
-                        lastSave = .now
-                    }
-                }
-            } catch is CancellationError {
-            } catch LlamaError.cancelled {
-            } catch {
-                failure = error
-            }
-            finish(live, in: conversation, stats: stats, error: failure)
+            await answer(
+                live, in: conversation, history: history, system: system, thinking: thinking, choice: choice,
+                deviceModel: deviceModel, link: link, trim: trim)
         }
+    }
+
+    /// The work of `generate`'s task, a method of its own because Xcode 26's compiler, the TestFlight
+    /// release's fallback, can't compile it as one closure.
+    private func answer(
+        _ live: LiveReply, in conversation: Conversation, history sent: [ChatMessage], system: ChatMessage,
+        thinking: Thinking, choice: ModelSelection.Choice, deviceModel: CatalogModel, link: MacLink, trim: Bool
+    ) async {
+        let mode = choice.mode
+        var history = sent
+        var stats: GenerationStats?
+        var failure: Error?
+        var lastSave = Date()
+        do {
+            let stream: AsyncThrowingStream<Generation, Error>
+            if mode == .mac {
+                live.phase = .waiting
+                if link.route.host == nil || link.modelName.isEmpty { await link.resolve() }
+                // The Mac serves one model, whichever it is now: that answers.
+                let macModel = link.modelName
+                live.macModel = macModel
+                if macModel.isEmpty, let why = link.notServing { throw MacError.notServing(why) }
+                let search = conversation.webSearch && WebSearcher.hasKey
+                // Asked to drop the oldest turns (after the chat filled up): as many as the
+                // model's context needs.
+                if trim, let start = macFittingStart(for: conversation, system: system, limit: link.contextLength) {
+                    conversation.historyStart = start
+                    history = [system] + conversation.history(before: conversation.messages.count - 1)
+                    live.trimmed = true
+                }
+                let request: MacLink.Request
+                do {
+                    (stream, request) = try await link.stream(
+                        history, thinking: thinking, model: macModel, search: search, library: conversation.librarySearch)
+                } catch MacError.contextFull where !live.trimmed && UserDefaults.standard.bool(forKey: Self.autoTrimKey) {
+                    guard let start = macFittingStart(for: conversation, system: system, limit: link.contextLength)
+                    else { throw MacError.contextFull(macModel) }
+                    conversation.historyStart = start
+                    history = [system] + conversation.history(before: conversation.messages.count - 1)
+                    live.trimmed = true
+                    (stream, request) = try await link.stream(
+                        history, thinking: thinking, model: macModel, search: search, library: conversation.librarySearch)
+                }
+                if request.model != macModel { live.macModel = request.model }
+                live.modelTitle = selection.title(of: choice)
+                if conversation.modelContext != nil, !conversation.isDeleted { conversation.macModel = live.macModel }
+                conversation.tokenLimit = link.contextLength
+            } else {
+                let model = deviceModel
+                guard store.isDownloaded(model) else { throw EngineError.notDownloaded(model.name) }
+                let llama = try await load(model)
+                try Task.checkCancellation()
+                // A chat with images: load the projector beside the model, if it's here.
+                if history.contains(where: \.hasImages), !llama.hasVision, store.has(model.projector) {
+                    try await llama.loadVision(projector: store.url(for: model.projector).path)
+                    try Task.checkCancellation()
+                }
+                let checkpoint = self.checkpoint(for: conversation, model: model, llama: llama)
+                live.phase = .waiting
+                conversation.tokenLimit = llama.contextLength
+                // Too long for the model: drop the oldest turns if that's wanted, else say so.
+                if await llama.countTokens(history, thinking: thinking) > llama.promptLimit {
+                    guard trim || UserDefaults.standard.bool(forKey: Self.autoTrimKey),
+                          let start = await fittingStart(for: conversation, system: system, llama: llama)
+                    else { throw LlamaError.contextFull }
+                    conversation.historyStart = start
+                    history = [system] + conversation.history(before: conversation.messages.count - 1)
+                    live.trimmed = true
+                }
+                try Task.checkCancellation()
+                // A search on device keeps three short results: the context is 8K, not the computer's 16K.
+                let search: (@Sendable (WebSearch) async -> WebSearch)? = system.declaresWebSearch
+                    ? { @Sendable asked in await WebSearcher.search(asked.query, topic: asked.topic, results: 3, excerpt: 700) } : nil
+                stream = llama.generate(
+                    history, sampling: model.sampling, thinking: thinking, checkpoint: checkpoint,
+                    search: search)
+            }
+            for try await event in stream {
+                switch event {
+                case .reading(let p): live.phase = .reading(p)
+                case .thinking(let t): live.append(thinking: t)
+                case .text(let t): live.append(text: t)
+                case .searching(let q): live.phase = .searching(q)
+                case .searched(let s):
+                    live.add(search: s)
+                    write(live, to: conversation, finished: false)  // the sources show as soon as they're in
+                case .looking(let what): live.phase = .looking(what)
+                case .looked(let l):
+                    live.add(lookup: l)
+                    write(live, to: conversation, finished: false)
+                case .done(let s): stats = s
+                }
+                if Date().timeIntervalSince(lastSave) > 5 {  // so a crash keeps most of the answer
+                    write(live, to: conversation, finished: false)
+                    lastSave = .now
+                }
+            }
+        } catch is CancellationError {
+        } catch LlamaError.cancelled {
+        } catch {
+            failure = error
+        }
+        finish(live, in: conversation, stats: stats, error: failure)
     }
 
     private func finish(_ live: LiveReply, in conversation: Conversation, stats: GenerationStats?, error: Error?) {
