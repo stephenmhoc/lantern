@@ -84,7 +84,7 @@ struct RootView: View {
             if shown != nil { UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil) }
         }
         .sheet(item: $sheet) { content(for: $0) }
-        .sheet(item: $pairing) { PairingSheet(offer: $0, mac: engine.mac) }
+        .sheet(item: $pairing) { PairingSheet(offer: $0, mac: engine.mac, asksFirst: true).id($0.id) }
         .alert("Rename Chat", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
             TextField("Title", text: $renameText)
             Button("Rename") { rename() }
@@ -102,6 +102,7 @@ struct RootView: View {
         .environment(\.showSettings, OpenSheetAction { showSettings() })
         .environment(\.showLibrary, OpenSheetAction { showSettings(.library) })
         .environment(\.openChat, OpenChatAction { selection = $0 })
+        .environment(\.renameChat, OpenChatAction { startRename($0) })
         .focusedSceneValue(\.sceneActions, sceneActions)
         .onAppear(perform: start)
         #if targetEnvironment(macCatalyst)
@@ -124,11 +125,7 @@ struct RootView: View {
             }
         }
         // The Mac's pairing code, scanned with the camera, opens `lantern://pair`.
-        .onOpenURL { url in
-            guard let offer = PairOffer(url: url) else { return }
-            sheet = nil
-            DispatchQueue.main.async { pairing = offer }
-        }
+        .onOpenURL { openLink($0) }
         .task {
             // Only once a Mac is paired: looking for one would otherwise ask for local network
             // access at launch. It doesn't hold anything up.
@@ -172,12 +169,14 @@ struct RootView: View {
                 .toolbar(removing: .sidebarToggle)
                 .toolbar(.hidden, for: .navigationBar)
                 .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { if $0 > 0 { sidebarWidth = $0 } }
+                .navigationSplitViewColumnWidth(min: 220, ideal: 240, max: 400)
         } detail: {
             chat
                 .toolbar(.hidden, for: .navigationBar)
         }
         .overlay { MacTitleBar.Title(title: selection?.title ?? "", sidebarWidth: columns == .detailOnly ? nil : sidebarWidth) }
         .background(MacTitleBar.Host(bar: titleBar))
+        .background { if let selection { MacModelItem(conversation: selection, bar: titleBar) } }
         .onAppear {
             titleBar.toggleSidebar = { toggleSidebar() }
             titleBar.newChat = { newChat() }
@@ -191,7 +190,13 @@ struct RootView: View {
                 // The title after the leading items (the sidebar button).
                 .toolbarRole(.editor)
                 .toolbar {
-                    // New Chat at the far right, always: one item that never changes.
+                    // New Chat at the far right, always, the model button to its left.
+                    if let selection {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            ModelButton(conversation: selection).id(selection.persistentModelID)
+                        }
+                    }
+                    if #available(iOS 26, *) { ToolbarSpacer(.fixed, placement: .topBarTrailing) }
                     ToolbarItem(placement: .topBarTrailing) { newChatButton }
                     // Hidden, the chat's leading items are the sidebar button, then its title.
                     // Only once the sidebar has gone, with its own button: while it slides away
@@ -209,7 +214,7 @@ struct RootView: View {
     @ViewBuilder
     private var chat: some View {
         if let selection {
-            ChatScreen(conversation: selection).id(selection.persistentModelID)
+            ChatScreen(conversation: selection, isPhone: !isWide).id(selection.persistentModelID)
         }
     }
 
@@ -223,14 +228,18 @@ struct RootView: View {
 
     // MARK: - iPhone side panel
 
-    private static let drawerMaxWidth: CGFloat = 340
+    private static let drawerMaxWidth: CGFloat = 318
+    /// The panel floats: this far from the screen's edges, its corners inside the screen's.
+    private static let drawerInset: CGFloat = 8
+    private static let drawerShape = RoundedRectangle(cornerRadius: 38, style: .continuous)
 
     /// iPhone: the chat fills the screen; the side panel slides over it from the left (the button
     /// at the top left, or a swipe in from the left edge) and goes away with a tap or swipe on the
     /// dimmed chat, or on choosing a chat.
     private var drawerLayout: some View {
         GeometryReader { geo in
-            let width = min(geo.size.width * 0.85, Self.drawerMaxWidth)
+            // The panel and the inset beside it.
+            let width = min(geo.size.width * 0.85, Self.drawerMaxWidth) + Self.drawerInset
             let shown = drawerOpen ? max(0, width + min(0, drawerDrag)) : min(width, max(0, drawerDrag))
             ZStack(alignment: .leading) {
                 NavigationStack {
@@ -263,21 +272,24 @@ struct RootView: View {
                     .gesture(drawerGesture(width: width))
                     .accessibilityHidden(true)
 
-                // A surface of its own over the chat, as the system's sheets are: the elevated
-                // background (dark grey in dark mode, not the chat's black), a hairline edge, and a
-                // shadow that reads on both.
+                // A surface of its own floating over the chat: the elevated background (dark grey
+                // in dark mode, not the chat's black), a hairline edge, and a shadow that reads on
+                // both. It runs under the status bar and the home indicator; its rows don't.
                 sidebar
-                    .background(Color(.drawerBackground).ignoresSafeArea())
-                    .frame(width: width)
-                    // Rounded at the right, out to the screen's top and bottom edges.
-                    .mask { UnevenRoundedRectangle(bottomTrailingRadius: 24, topTrailingRadius: 24).ignoresSafeArea() }
+                    // Clear of the panel's corners on a screen with no home indicator.
+                    .padding(.bottom, geo.safeAreaInsets.bottom == 0 ? 2 * Self.drawerInset : 0)
+                    .frame(width: width - Self.drawerInset)
+                    .background { Self.drawerShape.fill(Color(.drawerBackground)).padding(.vertical, Self.drawerInset).ignoresSafeArea() }
+                    .mask { Self.drawerShape.padding(.vertical, Self.drawerInset).ignoresSafeArea() }
                     .overlay {
-                        UnevenRoundedRectangle(bottomTrailingRadius: 24, topTrailingRadius: 24)
+                        Self.drawerShape
                             .strokeBorder(Color(.separator), lineWidth: 1 / displayScale)
+                            .padding(.vertical, Self.drawerInset)
                             .ignoresSafeArea()
                             .allowsHitTesting(false)
                     }
-                    .shadow(color: .black.opacity(shown > 0 ? (colorScheme == .dark ? 0.6 : 0.18) : 0), radius: 18, x: 4)
+                    .shadow(color: .black.opacity(shown > 0 ? (colorScheme == .dark ? 0.6 : 0.18) : 0), radius: 24, x: 4)
+                    .padding(.leading, Self.drawerInset)
                     .offset(x: shown - width)
                     .accessibilityHidden(!drawerOpen)
                     .accessibilityAddTraits(.isModal)
@@ -329,8 +341,8 @@ struct RootView: View {
 
     // MARK: - Sidebar
 
-    /// The side panel: Lantern and search at the top, the chats as plain rows (the open one
-    /// highlighted), Settings and New Chat at the bottom. The same view is the iPad's sidebar column
+    /// The side panel: "Chats" and search at the top, the chats as plain rows (the open one
+    /// highlighted), Settings at the bottom. The same view is the iPad's sidebar column
     /// and the iPhone's drawer; neither has a navigation bar of its own.
     private var sidebar: some View {
         // Buttons, not list selection: the panel's own highlight, the same on iPhone and iPad, and
@@ -359,7 +371,7 @@ struct RootView: View {
             ContentUnavailableView {
                 Label("No Chats Yet", systemImage: "bubble.left.and.bubble.right")
             } description: {
-                Text("Your chats show up here. They stay on this \(Device.name).")
+                Text("Your chats show up here. They stay on your devices, synced through iCloud if it's on.")
             }
         } else if isSearching, resultsFor == searchKey, results.isEmpty {
             ContentUnavailableView.search(text: trimmedQuery)
@@ -391,7 +403,7 @@ struct RootView: View {
                     Section(section.title) {
                         ForEach(section.chats) { c in
                             ChatRow(conversation: c, answering: engine.running == c.persistentModelID)
-                                .padding(.vertical, 2)
+                                .foregroundStyle(Color(.label))
                                 .tag(c)
                                 .contextMenu { chatMenu(c) }
                         }
@@ -400,10 +412,10 @@ struct RootView: View {
             }
         }
         .listStyle(.sidebar)
+        .environment(\.defaultMinListRowHeight, 32)
         // The search field the sidebar's bar had: that bar is gone with UIKit's title bar
         // (`MacTitleBar`), which drew the bar's row into the toolbar.
         .safeAreaInset(edge: .top, spacing: 0) { macSearchField }
-        .navigationSplitViewColumnWidth(min: 220, ideal: 270, max: 400)
         .overlay { sidebarEmpty }
     }
 
@@ -442,19 +454,19 @@ struct RootView: View {
         Button("Delete", systemImage: "trash", role: .destructive) { deleting = c }
     }
 
-    /// "Lantern" with the flame, the iPad's hide-sidebar button, and the search field. (New Chat is
+    /// "Chats", the button that hides the panel, and the search field. (New Chat is
     /// the chat's, at its top right.)
     private var sidebarHeader: some View {
         VStack(spacing: 12) {
             HStack(spacing: 8) {
-                Image(systemName: "flame.fill").foregroundStyle(.tint).accessibilityHidden(true)
-                Text("Lantern").font(.title3.weight(.bold)).accessibilityAddTraits(.isHeader)
+                Text("Chats").font(.title2.weight(.bold)).accessibilityAddTraits(.isHeader)
                 Spacer()
-                // A glass button, like Settings at the bottom. ⌘N lives in the menu bar
-                // (LanternCommands), so it works with the sidebar hidden.
-                if isWide {
-                    headerButton("Hide Sidebar", systemImage: "sidebar.left") { toggleSidebar() }
+                Button { toggleSidebar() } label: {
+                    Image(systemName: "sidebar.left").font(.body.weight(.medium)).frame(width: 44, height: 44).contentShape(.circle)
                 }
+                .buttonStyle(.plain)
+                .hoverEffect(.highlight)
+                .accessibilityLabel(isWide ? "Hide Sidebar" : "Close")
             }
             .frame(minHeight: 44)
             HStack(spacing: 6) {
@@ -470,42 +482,35 @@ struct RootView: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            .padding(.horizontal, 12)
-            .frame(minHeight: 40)
+            .padding(.horizontal, 14)
+            .frame(minHeight: 44)
             .background(Color(.tertiarySystemFill), in: .capsule)
+            .padding(.horizontal, -12)
         }
-        .padding(.horizontal, 16)
+        .padding(.leading, 24)
+        .padding(.trailing, 24)
         .padding(.top, isWide ? 4 : 8)
         .padding(.bottom, 8)
     }
 
-    private func headerButton(_ title: String, systemImage: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Label(title, systemImage: systemImage)
-                .labelStyle(.iconOnly)
-                .font(.title3)
-                .frame(width: 28, height: 28)
-        }
-        .modifier(RoundGlass(prominent: false))
-        .tint(.primary)
-    }
-
-    /// Settings on the left (badged when it needs a look), as a round glass button.
+    /// Settings, a plain row at the bottom (badged when it needs a look).
     private var sidebarButtons: some View {
-        HStack {
-            Button { showSettings() } label: {
-                Label("Settings", systemImage: "gearshape")
-                    .labelStyle(.iconOnly)
-                    .font(.title3)
-                    .frame(width: 28, height: 28)
+        Button { showSettings() } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "gearshape")
+                    .overlay(alignment: .topTrailing) { if needsAttention { attentionBadge } }
+                Text("Settings")
+                Spacer(minLength: 0)
             }
-            .modifier(RoundGlass(prominent: false))
-            .overlay(alignment: .topTrailing) { if needsAttention { attentionBadge.font(.footnote) } }
-            .accessibilityLabel(needsAttention ? "Settings, needs attention" : "Settings")
-            Spacer()
+            .padding(.horizontal, 12)
+            .frame(minHeight: 44)
+            .contentShape(.rect(cornerRadius: 14))
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
+        .buttonStyle(SidebarRowStyle(selected: false))
+        .modifier(FloatingRow())
+        .accessibilityLabel(needsAttention ? "Settings, needs attention" : "Settings")
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
     }
 
     /// The chats by date. The dates are plain rows rather than section headers, which a plain
@@ -514,9 +519,9 @@ struct RootView: View {
         ForEach(Array(sections.enumerated()), id: \.element.id) { i, section in
             Text(section.title)
                 .font(.footnote.weight(.semibold))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Color.quietLabel)
                 .accessibilityAddTraits(.isHeader)
-                .listRowInsets(EdgeInsets(top: i == 0 ? 4 : 18, leading: 20, bottom: 4, trailing: 16))
+                .listRowInsets(EdgeInsets(top: i == 0 ? 6 : 16, leading: 24, bottom: 4, trailing: 16))
                 .listRowSeparator(.hidden)
                 .listRowBackground(Color.clear)
             ForEach(section.chats) { c in
@@ -547,8 +552,8 @@ struct RootView: View {
             label()
                 .padding(.horizontal, 12)
                 .padding(.vertical, 9)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(.rect(cornerRadius: 12))
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .contentShape(.rect(cornerRadius: 14))
         }
         .buttonStyle(SidebarRowStyle(selected: selection == c))
         .accessibilityAddTraits(selection == c ? .isSelected : [])
@@ -557,7 +562,7 @@ struct RootView: View {
             Button("Delete", systemImage: "trash", role: .destructive) { deleting = c }
             Button("Rename", systemImage: "pencil") { startRename(c) }.tint(.gray)
         }
-        .listRowInsets(EdgeInsets(top: 1, leading: 8, bottom: 1, trailing: 8))
+        .listRowInsets(EdgeInsets(top: 0, leading: 12, bottom: 0, trailing: 12))
         .listRowSeparator(.hidden)
         .listRowBackground(Color.clear)
     }
@@ -640,7 +645,12 @@ struct RootView: View {
         newChat()
         #if targetEnvironment(macCatalyst)
         // A Mac has no model to download here: its bridge runs its models (Settings › Models).
+        #if DEBUG
+        // `-noBridge`: only the window, for looking at the UI. Nothing registered at login.
+        if !DebugLaunch.arguments.contains("-noBridge") { MacServer.shared.resume(engine) }
+        #else
         MacServer.shared.resume(engine)
+        #endif
         MacUpdater.start()
         #else
         // First run: the welcome, which downloads the model. Once.
@@ -653,6 +663,13 @@ struct RootView: View {
         #if DEBUG
         DebugLaunch.open(in: self.debugHooks)
         #endif
+    }
+
+    /// A Mac's pairing link, from the camera or anywhere else: asked about before it's used.
+    private func openLink(_ url: URL) {
+        guard let offer = PairOffer(url: url) else { return }
+        sheet = nil
+        DispatchQueue.main.async { pairing = offer }
     }
 
     /// `excluding`: a chat being deleted, which the query may still list.
@@ -746,7 +763,9 @@ struct RootView: View {
             toggleSidebar: { toggleSidebar() },
             search: { query = $0 },
             open: { title in if let c = conversations.first(where: { $0.title == title }) { selection = c } },
-            newChat: { newChat() })
+            newChat: { newChat() },
+            link: { openLink($0) },
+            ask: { if let selection { engine.send($0, in: selection) } })
     }
     #endif
 }
@@ -757,7 +776,8 @@ struct RootView: View {
 /// hides or shows: its sidebar button was an item of the sidebar's bar while it showed and of the
 /// chat's once hidden, so each click took one button away and put another in its place (a flash).
 /// Ours never changes: AppKit's own sidebar button right after the window's buttons, the primary
-/// sidebar's tracking separator, a flexible space and New Chat at the far right. AppKit keeps the
+/// sidebar's tracking separator, a flexible space, the model button (`MacModelItem`) and New Chat
+/// at the far right. The model button is a view of ours: its words change, the item doesn't. AppKit keeps the
 /// items before the separator where they are as the sidebar hides, so the button is one view, in
 /// one place, through both (`-ui sidebarframes`). The window's title isn't drawn: `Title` is.
 /// No item is ever disabled or enabled (the 2.1 crash), and the columns' bars stay hidden, as
@@ -766,9 +786,12 @@ struct RootView: View {
     let toolbar = NSToolbar(identifier: "lantern.titlebar")
     var toggleSidebar: () -> Void = {}
     var newChat: () -> Void = {}
+    var openModel: () -> Void = {}
+    private(set) weak var scene: UIWindowScene?
+    private static let modelID = NSToolbarItem.Identifier("lantern.model")
     private static let newChatID = NSToolbarItem.Identifier("lantern.newChat")
     private static let identifiers: [NSToolbarItem.Identifier] = [
-        .toggleSidebar, .primarySidebarTrackingSeparatorItemIdentifier, .flexibleSpace, newChatID,
+        .toggleSidebar, .primarySidebarTrackingSeparatorItemIdentifier, .flexibleSpace, modelID, .space, newChatID,
     ]
 
     override init() {
@@ -779,7 +802,58 @@ struct RootView: View {
         toolbar.autosavesConfiguration = false
     }
 
+    /// The model button. Dimmed while its chat answers; it and its item are always enabled.
+    let modelButton = UIButton(configuration: .plain())
+    weak var modelMenu: UIViewController?
+    private var look: ModelLook?
+    var isAnswering = false {
+        didSet {
+            modelButton.alpha = isAnswering ? 0.45 : 1
+            modelButton.isUserInteractionEnabled = !isAnswering
+            if isAnswering { modelButton.accessibilityTraits.insert(.notEnabled) } else { modelButton.accessibilityTraits.remove(.notEnabled) }
+        }
+    }
+    private(set) lazy var modelItem: NSToolbarItem = {
+        modelButton.preferredBehavioralStyle = .pad
+        modelButton.isPointerInteractionEnabled = false
+        modelButton.toolTip = "The model, thinking and search"
+        modelButton.accessibilityLabel = "Model"
+        modelButton.addAction(UIAction { [weak self] _ in self?.openModel() }, for: .primaryActionTriggered)
+        // Its symbols are drawn in the colours of the moment.
+        modelButton.registerForTraitChanges([UITraitUserInterfaceStyle.self]) { [weak self] (_: UIButton, _) in
+            if let look = self?.look { self?.show(look) }
+        }
+        let item = NSUIViewToolbarItem(itemIdentifier: Self.modelID, uiView: modelButton)
+        item.label = "Model"
+        item.isBordered = true
+        item.autovalidates = false
+        return item
+    }()
+
+    func show(_ look: ModelLook) {
+        self.look = look
+        let text = NSMutableAttributedString()
+        let font = UIFont.systemFont(ofSize: 13, weight: .semibold)
+        func symbol(_ name: String, size: CGFloat, color: UIColor) -> NSAttributedString {
+            let image = UIImage(systemName: name, withConfiguration: UIImage.SymbolConfiguration(pointSize: size, weight: .semibold))
+            return NSAttributedString(attachment: NSTextAttachment(image: (image ?? UIImage()).withTintColor(color, renderingMode: .alwaysOriginal)))
+        }
+        if look.usesLibrary {
+            text.append(symbol("book", size: 11, color: .label))
+            text.append(NSAttributedString(string: "  "))
+        }
+        text.append(NSAttributedString(string: look.name + "  "))
+        text.append(symbol("chevron.down", size: 9, color: .quietLabel))
+        text.addAttributes([.font: font, .foregroundColor: UIColor.label], range: NSRange(location: 0, length: text.length))
+        modelButton.configuration?.attributedTitle = AttributedString(text)
+        modelButton.configuration?.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12)
+        modelButton.accessibilityValue = look.spoken
+        modelButton.sizeToFit()
+        TitleBarRoom.shared.trailing = modelButton.bounds.width + 72
+    }
+
     func attach(to scene: UIWindowScene) {
+        self.scene = scene
         guard let titlebar = scene.titlebar, titlebar.toolbar !== toolbar else { return }
         titlebar.toolbar = toolbar
         titlebar.toolbarStyle = .unified
@@ -802,6 +876,7 @@ struct RootView: View {
         /// Nil with the sidebar hidden.
         let sidebarWidth: CGFloat?
         @Environment(\.appearsActive) private var active
+        @State private var room = TitleBarRoom.shared
 
         var body: some View {
             Text(title)
@@ -812,7 +887,7 @@ struct RootView: View {
                 // With the sidebar as it hides or shows (UIKit's spring, measured); a resized
                 // sidebar moves it at once.
                 .animation(.smooth(duration: 0.34), value: sidebarWidth == nil)
-                .padding(.trailing, 64)  // clear of New Chat
+                .padding(.trailing, room.trailing + 12)  // clear of the model button and New Chat
                 .frame(maxWidth: .infinity, minHeight: MacTitleBar.height, maxHeight: MacTitleBar.height, alignment: .leading)
                 .frame(maxHeight: .infinity, alignment: .top)
                 .ignoresSafeArea()
@@ -826,6 +901,7 @@ struct RootView: View {
 
     func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier identifier: NSToolbarItem.Identifier,
                  willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
+        if identifier == Self.modelID { return modelItem }
         guard identifier == Self.newChatID else { return nil }
         let item = NSToolbarItem(itemIdentifier: identifier)
         item.image = UIImage(systemName: "square.and.pencil")
@@ -874,6 +950,13 @@ struct RootView: View {
     }
 }
 
+/// How much the title bar's right has (the model button and New Chat), which the title stays
+/// clear of.
+@Observable final class TitleBarRoom {
+    static let shared = TitleBarRoom()
+    var trailing: CGFloat = 220
+}
+
 /// The Mac's window: a size it can't be shrunk past, and the open chat's title (the Window menu
 /// and Mission Control list it by that), which AppKit doesn't draw: `MacTitleBar.Title` does.
 enum MacWindow {
@@ -914,6 +997,18 @@ struct TopBar<Bar: View>: ViewModifier {
     }
 }
 
+/// Glass behind the side panel's Settings row, which the chats scroll under; before iOS 26 the bar
+/// it's in has a background (`BottomBar`).
+private struct FloatingRow: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 26, *) {
+            content.glassEffect(.regular.interactive(), in: .rect(cornerRadius: 22, style: .continuous))
+        } else {
+            content
+        }
+    }
+}
+
 /// A chat in the side panel: a rounded highlight in the accent colour when it's the open one, a
 /// faint one while pressed or under the pointer.
 private struct SidebarRowStyle: ButtonStyle {
@@ -924,34 +1019,12 @@ private struct SidebarRowStyle: ButtonStyle {
         configuration.label
             .foregroundStyle(.primary)
             .background {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(selected ? AnyShapeStyle(Color.accentColor.opacity(0.16))
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(selected ? AnyShapeStyle(Color.accentColor.opacity(0.18))
                           : configuration.isPressed || hovering ? AnyShapeStyle(Color.primary.opacity(0.07))
                           : AnyShapeStyle(Color.clear))
             }
             .onHover { hovering = $0 }
-    }
-}
-
-/// A round button: glass on iOS 26 (prominent glass in the accent colour for the main action),
-/// bordered before.
-private struct RoundGlass: ViewModifier {
-    let prominent: Bool
-
-    func body(content: Content) -> some View {
-        if #available(iOS 26, *) {
-            if prominent {
-                content.buttonStyle(.glassProminent).tint(.accentColor).buttonBorderShape(.circle).controlSize(.large)
-            } else {
-                content.buttonStyle(.glass).buttonBorderShape(.circle).controlSize(.large)
-            }
-        } else {
-            if prominent {
-                content.buttonStyle(.borderedProminent).tint(.accentColor).buttonBorderShape(.circle).controlSize(.large)
-            } else {
-                content.buttonStyle(.bordered).buttonBorderShape(.circle).controlSize(.large)
-            }
-        }
     }
 }
 

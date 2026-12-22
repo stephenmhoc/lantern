@@ -45,5 +45,17 @@ import Sparkle
             try? png.write(to: URL(fileURLWithPath: i == 0 ? "\(path).png" : "\(path)-\(i).png"))
         }
     }
+
+    func click(right: CGFloat, top: CGFloat) -> String {
+        guard let window = NSApp.windows.filter(\.isVisible).max(by: { $0.frame.width < $1.frame.width }) else { return "no window" }
+        let point = NSPoint(x: window.frame.width - right, y: window.frame.height - top)
+        let hit = window.contentView?.superview?.hitTest(point)
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                                 windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) else { continue }
+            NSApp.postEvent(event, atStart: false)
+        }
+        return hit.map { String(describing: type(of: $0)) } ?? "nothing"
+    }
     #endif
 }

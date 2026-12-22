@@ -3,59 +3,50 @@
 import UIKit
 import UniformTypeIdentifiers
 
-/// The bar under the chat: attached files, a full-width text view that grows to six lines, and
-/// under it the controls: the model button and attach menu on the left, Send/Stop on the right.
-/// While the keyboard is down and there's nothing to send or edit it collapses to one row: the
-/// model's symbol, the field, and Stop while this chat is answering.
-/// On iOS 26 and later it's a floating Liquid Glass panel at the readable width; before that, a
-/// full-width blurred bar.
+/// The message box under the chat: one floating row, a capsule that grows to six lines, with
+/// Send/Stop inside its trailing end. Attach is a circle beside it on iPhone and iPad, and a
+/// paperclip inside it on the Mac. Attached files and the "Editing message" note sit above the
+/// text in the same panel. Liquid Glass on iOS 26 and later, a blurred material before.
 final class ComposerView: UIView, UITextViewDelegate {
     let textView = ComposerTextView()
-    let modeButton = HitButton(configuration: .gray())
-    /// The collapsed row's model button: the symbol alone, opening the same picker (`syncModeIcon`).
-    let modeIconButton = HitButton(configuration: .plain())
-    /// Send, and Stop while this chat answers: a filled circle of one size, pale amber with a deep
-    /// amber glyph when it can act, quiet grey when there's nothing to send.
+    /// Send, and Stop while this chat answers: a filled circle of one size, amber with a dark
+    /// glyph when it can act, quiet grey when there's nothing to send.
     let sendButton = HitButton(configuration: .filled())
-    private var sendSize: NSLayoutConstraint!
-    /// The circle's diameter, a little under Messages' on each platform, growing with the text.
-    private static var sendDiameter: CGFloat { Device.isMac ? 26 : 30 }
-    /// Files and photos; its menu is set by the chat, which knows what the mode can read.
+    /// Files and photos; its menu is set by the chat, which knows what the model can read.
     let attachButton = HitButton(configuration: .plain())
     private let placeholder = UILabel()
     private let editBanner = UIStackView()
     private let chipScroll = UIScrollView()
     private let chipStack = UIStackView()
     private var heightConstraint: NSLayoutConstraint!
-    private var fieldRow: UIStackView!
-    private var controls: UIStackView!
-    private var stackTop: NSLayoutConstraint!
-    private var stackBottom: NSLayoutConstraint!
-    private var insets: (top: CGFloat, bottom: CGFloat) = (8, 8)
-    /// The one-row layout, while the keyboard is down and there's nothing to send.
-    private(set) var isCollapsed = false
-    /// The keyboard's current animation, so collapsing and expanding move with it.
-    private var keyboardAnimation: (duration: TimeInterval, curve: UIView.AnimationCurve, at: Date)?
-    private var modeTitle = ""
-    private let usesGlass: Bool
     private lazy var tap = UIImpactFeedbackGenerator(style: .light, view: self)
-    /// The chat's text column; the field's text and the controls line up with its edges.
+
+    /// The row's height with one line in it, and how far Send sits from its edges.
+    private static let rowHeight: CGFloat = Device.isMac ? 44 : 48
+    private static let sendInset: CGFloat = Device.isMac ? 5 : 6
+    private static var sendSize: CGFloat { rowHeight - 2 * sendInset }
+
+    /// The chat's text column, which the panel reaches `sidePadding` past on each side.
     let columnGuide = UILayoutGuide()
     private var columnLeading: NSLayoutConstraint!
     private var columnTrailing: NSLayoutConstraint!
-    /// Set by the chat from its own layout, so the field lines up with the transcript.
+    /// Set by the chat from its own layout, so the panel lines up with the transcript.
     var columnInsets: (leading: CGFloat, trailing: CGFloat) = (16, 16) {
         didSet {
             columnLeading.constant = columnInsets.leading
             columnTrailing.constant = -columnInsets.trailing
         }
     }
-    /// How far the glass panel reaches past the column on each side.
-    private static let glassPadding: CGFloat = 12
-    /// The column's distance from the composer's outer edge: the glass's padding (no glass before
-    /// iOS 26, where the field is its own bubble on the column's edge).
-    static var sidePadding: CGFloat { if #available(iOS 26, *) { glassPadding } else { 0 } }
-    /// The space under the glass (or the field before iOS 26) inside the composer.
+    /// How far the panel reaches past the text column on each side.
+    var sidePadding: CGFloat = 4 {
+        didSet {
+            paddingLeading.constant = -sidePadding
+            paddingTrailing.constant = sidePadding
+        }
+    }
+    private var paddingLeading: NSLayoutConstraint!
+    private var paddingTrailing: NSLayoutConstraint!
+    /// The space under the panel inside the composer.
     static let bottomPadding: CGFloat = 8
 
     var onSend: (() -> Void)?
@@ -65,24 +56,18 @@ final class ComposerView: UIView, UITextViewDelegate {
     var onCancelEdit: (() -> Void)?
     /// After a chip's remove button.
     var onAttachmentsChange: (() -> Void)?
-    var isRunning = false { didSet { updateButton(); updateCollapsed() } }
+    var isRunning = false { didSet { if isRunning != oldValue { updateButton() } } }
     /// Files to send with the next message, shown as chips above the field.
     var attachments: [Attachment] = [] {
         didSet {
             renderChips()
             updateButton()
-            updateCollapsed()
             announceAdded(since: oldValue)
         }
     }
     var canSend = true { didSet { updateButton() } }
     /// Shows "Editing message" above the field while a sent message is being edited.
-    var isEditingMessage = false {
-        didSet {
-            editBanner.isHidden = !isEditingMessage
-            updateCollapsed()
-        }
-    }
+    var isEditingMessage = false { didSet { editBanner.isHidden = !isEditingMessage } }
 
     var text: String {
         get { textView.text }
@@ -98,206 +83,16 @@ final class ComposerView: UIView, UITextViewDelegate {
     }
 
     init() {
-        if #available(iOS 26, *) { usesGlass = true } else { usesGlass = false }
         super.init(frame: .zero)
-
-        textView.font = .preferredFont(forTextStyle: .body)
-        textView.adjustsFontForContentSizeCategory = true
-        textView.backgroundColor = usesGlass ? .clear : .secondarySystemBackground
-        textView.layer.cornerRadius = 18
-        textView.layer.cornerCurve = .continuous
-        // On glass, no side inset: the text starts on the column edge, in line with the transcript.
-        // Before iOS 26 the field is its own grey bubble and keeps its padding.
-        let side: CGFloat = usesGlass ? 0 : 10
-        textView.textContainerInset = UIEdgeInsets(top: 9, left: side, bottom: 9, right: side)
-        if usesGlass { textView.textContainer.lineFragmentPadding = 0 }
-        textView.isScrollEnabled = false
-        textView.delegate = self
-        // The field's height depends on its width: follow rotation, Stage Manager and the sidebar.
-        textView.onWidthChange = { [weak self] in self?.updateHeight() }
-        textView.accessibilityLabel = "Message"
-
-        placeholder.font = textView.font
-        placeholder.adjustsFontForContentSizeCategory = true
-        placeholder.textColor = .placeholderText
-        placeholder.isAccessibilityElement = false
-        placeholder.translatesAutoresizingMaskIntoConstraints = false
-        textView.addSubview(placeholder)
-
-        modeButton.isPointerInteractionEnabled = true
-        modeButton.configuration?.cornerStyle = .capsule
-        modeButton.configuration?.imagePadding = 4
-        modeButton.setContentHuggingPriority(.required, for: .horizontal)
-        modeButton.setContentCompressionResistancePriority(.required, for: .horizontal)
-
-        sendButton.configuration?.contentInsets = .zero
-        sendButton.configuration?.cornerStyle = .capsule
-        sendButton.configuration?.background.cornerRadius = Self.sendDiameter / 2
-        sendButton.isPointerInteractionEnabled = true
-        sendButton.pointerStyleProvider = { button, _, _ in
-            UIPointerStyle(effect: .highlight(UITargetedPreview(view: button)), shape: .roundedRect(button.bounds, radius: button.bounds.height / 2))
-        }
-        sendButton.configurationUpdateHandler = { [weak self] button in self?.styleSend(button) }
-        #if targetEnvironment(macCatalyst)
-        sendButton.preferredBehavioralStyle = .pad  // drawn by UIKit: a circle, not an AppKit bezel
-        #endif
-        sendButton.setContentHuggingPriority(.required, for: .horizontal)
-        sendButton.setContentCompressionResistancePriority(.required, for: .horizontal)
-        sendButton.addAction(UIAction { [weak self] _ in
-            guard let self else { return }
-            // A light tap to confirm the button did something; the keyboard's Return needs none.
-            tap.impactOccurred(intensity: isRunning ? 0.8 : 0.5)
-            if isRunning { onStop?() } else { onSend?() }
-        }, for: .primaryActionTriggered)
-
-        let editLabel = UILabel()
-        editLabel.text = "Editing message. Sending replaces it and everything after."
-        editLabel.font = .preferredFont(forTextStyle: .footnote)
-        editLabel.adjustsFontForContentSizeCategory = true
-        editLabel.textColor = .secondaryLabel
-        editLabel.numberOfLines = 0
-        let cancelEdit = HitButton(configuration: .plain())
-        cancelEdit.configuration?.title = "Cancel"
-        cancelEdit.configuration?.buttonSize = .small
-        cancelEdit.isPointerInteractionEnabled = true
-        cancelEdit.setContentHuggingPriority(.required, for: .horizontal)
-        cancelEdit.setContentCompressionResistancePriority(.required, for: .horizontal)
-        cancelEdit.addAction(UIAction { [weak self] _ in self?.onCancelEdit?() }, for: .primaryActionTriggered)
-        let editIcon = UIImageView(image: UIImage(systemName: "pencil"))
-        editIcon.tintColor = .secondaryLabel
-        editIcon.setContentHuggingPriority(.required, for: .horizontal)
-        [editIcon, editLabel, cancelEdit].forEach(editBanner.addArrangedSubview)
-        editBanner.spacing = 6
-        editBanner.alignment = .center
-        editBanner.isHidden = true
-
-        attachButton.configuration?.image = UIImage(systemName: "paperclip")
-        attachButton.configuration?.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 2, bottom: 8, trailing: 2)
-        attachButton.configuration?.preferredSymbolConfigurationForImage = .init(textStyle: .body)
-        attachButton.showsMenuAsPrimaryAction = true
-        attachButton.isPointerInteractionEnabled = true
-        attachButton.accessibilityLabel = "Attach"
-        attachButton.setContentHuggingPriority(.required, for: .horizontal)
-        attachButton.setContentCompressionResistancePriority(.required, for: .horizontal)
-
-
-        chipStack.spacing = 6
-        chipStack.translatesAutoresizingMaskIntoConstraints = false
-        chipScroll.showsHorizontalScrollIndicator = false
-        chipScroll.addSubview(chipStack)
-        chipScroll.isHidden = true
-        NSLayoutConstraint.activate([
-            chipStack.topAnchor.constraint(equalTo: chipScroll.contentLayoutGuide.topAnchor),
-            chipStack.bottomAnchor.constraint(equalTo: chipScroll.contentLayoutGuide.bottomAnchor),
-            chipStack.leadingAnchor.constraint(equalTo: chipScroll.contentLayoutGuide.leadingAnchor),
-            chipStack.trailingAnchor.constraint(equalTo: chipScroll.contentLayoutGuide.trailingAnchor),
-            chipStack.heightAnchor.constraint(equalTo: chipScroll.frameLayoutGuide.heightAnchor),
-        ])
-
-        modeIconButton.isPointerInteractionEnabled = true
-        modeIconButton.isHidden = true
-        modeIconButton.configuration?.contentInsets = .zero
-        modeIconButton.configuration?.baseForegroundColor = .secondaryLabel
-        modeIconButton.configuration?.preferredSymbolConfigurationForImage = .init(textStyle: .body)
-        modeIconButton.setContentHuggingPriority(.required, for: .horizontal)
-        modeIconButton.setContentCompressionResistancePriority(.required, for: .horizontal)
-
-        // Expanded, the field gets the whole width and the controls sit in a row beneath it;
-        // collapsed, the field shares one row with the model's symbol and Stop.
-        fieldRow = UIStackView(arrangedSubviews: [modeIconButton, textView])
-        fieldRow.spacing = 8
-        fieldRow.alignment = .center
-        let spacer = UIView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        controls = UIStackView(arrangedSubviews: [modeButton, attachButton, spacer, sendButton])
-        controls.spacing = 8
-        controls.alignment = .center
-        // At accessibility text sizes the mode button is a bare symbol and the others are small
-        // for their text: touch and hold shows each one large, with its name.
-        controls.addInteraction(UILargeContentViewerInteraction())
-        fieldRow.addInteraction(UILargeContentViewerInteraction())
-        for button in [modeButton, modeIconButton, attachButton, sendButton] {
-            button.showsLargeContentViewer = true
-            button.scalesLargeContentImage = true
-        }
-        attachButton.largeContentTitle = "Attach"
-        let stack = UIStackView(arrangedSubviews: [editBanner, chipScroll, fieldRow, controls])
-        stack.setCustomSpacing(2, after: fieldRow)
-        stack.axis = .vertical
-        stack.spacing = 6
-        stack.translatesAutoresizingMaskIntoConstraints = false
-
-        addLayoutGuide(columnGuide)
-        columnLeading = columnGuide.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16)
-        columnTrailing = columnGuide.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16)
-        NSLayoutConstraint.activate([columnLeading, columnTrailing])
-        let pad = Self.glassPadding
-
-        if #available(iOS 26, *) {
-            // A floating glass panel just wider than the text column; the chat scrolls under it.
-            let glass = UIVisualEffectView(effect: UIGlassEffect(style: .regular))
-            glass.layer.cornerRadius = 26
-            glass.layer.cornerCurve = .continuous
-            glass.clipsToBounds = true
-            glass.contentView.addSubview(stack)
-            addSubview(glass)
-            glass.translatesAutoresizingMaskIntoConstraints = false
-            insets = (10, 8)
-            stackTop = stack.topAnchor.constraint(equalTo: glass.contentView.topAnchor, constant: insets.top)
-            stackBottom = stack.bottomAnchor.constraint(equalTo: glass.contentView.bottomAnchor, constant: -insets.bottom)
-            NSLayoutConstraint.activate([
-                glass.topAnchor.constraint(equalTo: topAnchor, constant: 4),
-                glass.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -Self.bottomPadding),
-                glass.leadingAnchor.constraint(equalTo: columnGuide.leadingAnchor, constant: -pad),
-                glass.trailingAnchor.constraint(equalTo: columnGuide.trailingAnchor, constant: pad),
-                stackTop, stackBottom,
-                stack.leadingAnchor.constraint(equalTo: columnGuide.leadingAnchor),
-                stack.trailingAnchor.constraint(equalTo: columnGuide.trailingAnchor),
-            ])
-        } else {
-            let blur = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
-            blur.translatesAutoresizingMaskIntoConstraints = false
-            addSubview(blur)
-            addSubview(stack)
-            NSLayoutConstraint.activate([
-                blur.topAnchor.constraint(equalTo: topAnchor),
-                blur.leadingAnchor.constraint(equalTo: leadingAnchor),
-                blur.trailingAnchor.constraint(equalTo: trailingAnchor),
-                blur.bottomAnchor.constraint(equalTo: bottomAnchor, constant: 100),  // under the home indicator too
-            ])
-            stackTop = stack.topAnchor.constraint(equalTo: topAnchor, constant: insets.top)
-            stackBottom = stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -insets.bottom)
-            NSLayoutConstraint.activate([
-                stackTop, stackBottom,
-                stack.leadingAnchor.constraint(equalTo: columnGuide.leadingAnchor),
-                stack.trailingAnchor.constraint(equalTo: columnGuide.trailingAnchor),
-            ])
-        }
-
-        heightConstraint = textView.heightAnchor.constraint(equalToConstant: 38)
-        sendSize = sendButton.widthAnchor.constraint(equalToConstant: Self.sendDiameter)
-        NSLayoutConstraint.activate([
-            heightConstraint,
-            sendSize,
-            sendButton.heightAnchor.constraint(equalTo: sendButton.widthAnchor),
-            modeButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 32),
-            modeIconButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 44),
-            modeIconButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
-            placeholder.leadingAnchor.constraint(equalTo: textView.leadingAnchor, constant: usesGlass ? 0 : 15),
-            // The visible width, not the trailing anchor: a text view's anchors are its content's
-            // edges, so in the collapsed row a long placeholder ran on under the mic.
-            placeholder.widthAnchor.constraint(lessThanOrEqualTo: textView.frameLayoutGuide.widthAnchor, constant: usesGlass ? 0 : -25),
-            placeholder.topAnchor.constraint(equalTo: textView.topAnchor, constant: 9),
-        ])
-        placeholder.numberOfLines = 1
-        updateButton()
+        setUpField()
+        setUpSend()
+        setUpAttach()
+        setUpEditBanner()
+        setUpChips()
+        layOut()
         updateForTextSize()
-        updateCollapsed(animated: false)
-        for name in [UIResponder.keyboardWillShowNotification, UIResponder.keyboardWillHideNotification] {
-            NotificationCenter.default.addObserver(self, selector: #selector(keyboardWillMove(_:)), name: name, object: nil)
-        }
-        // Dynamic Type changes the line height, and so the six-line limit, the send glyph and
-        // whether the mode button has room for its title.
+        updateButton()
+        // Dynamic Type changes the line height, and so the six-line limit.
         registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (self: Self, _) in
             self.updateForTextSize()
             self.updateHeight()
@@ -306,148 +101,258 @@ final class ComposerView: UIView, UITextViewDelegate {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    /// The mode button's title and symbol. At accessibility text sizes it shows only the symbol, so
-    /// the controls row keeps its room.
-    func setMode(title: String, symbol: String) {
-        modeTitle = title
-        modeButton.configuration?.image = UIImage(systemName: symbol)
-        modeIconButton.configuration?.image = UIImage(systemName: symbol)
-        modeIconButton.largeContentTitle = title
-        modeIconButton.largeContentImage = UIImage(systemName: symbol)
-        modeButton.largeContentTitle = title
-        modeButton.largeContentImage = UIImage(systemName: symbol)
-        updateModeTitle()
+    // MARK: - Pieces
+
+    private func setUpField() {
+        textView.font = .preferredFont(forTextStyle: .body)
+        textView.adjustsFontForContentSizeCategory = true
+        textView.backgroundColor = .clear
+        textView.textContainer.lineFragmentPadding = 0
+        textView.isScrollEnabled = false
+        textView.delegate = self
+        // The field's height depends on its width: follow rotation, Stage Manager and the sidebar.
+        textView.onWidthChange = { [weak self] in self?.updateHeight() }
+        textView.accessibilityLabel = "Message"
+
+        placeholder.font = textView.font
+        placeholder.adjustsFontForContentSizeCategory = true
+        placeholder.textColor = .quietLabel
+        placeholder.numberOfLines = 1
+        placeholder.isAccessibilityElement = false
+        placeholder.translatesAutoresizingMaskIntoConstraints = false
+        textView.addSubview(placeholder)
+    }
+
+    private func setUpSend() {
+        sendButton.configuration?.contentInsets = .zero
+        sendButton.configuration?.cornerStyle = .capsule
+        sendButton.isPointerInteractionEnabled = true
+        sendButton.pointerStyleProvider = { button, _, _ in
+            UIPointerStyle(effect: .highlight(UITargetedPreview(view: button)), shape: .roundedRect(button.bounds, radius: button.bounds.height / 2))
+        }
+        sendButton.configurationUpdateHandler = { [weak self] button in self?.styleSend(button) }
+        #if targetEnvironment(macCatalyst)
+        sendButton.preferredBehavioralStyle = .pad  // drawn by UIKit: a circle, not an AppKit bezel
+        #endif
+        sendButton.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            // A light tap to confirm the button did something; the keyboard's Return needs none.
+            tap.impactOccurred(intensity: isRunning ? 0.8 : 0.5)
+            if isRunning { onStop?() } else { onSend?() }
+        }, for: .primaryActionTriggered)
+    }
+
+    private func setUpAttach() {
+        if !Device.isMac {
+            if #available(iOS 26, *) {
+                attachButton.configuration = .glass()
+            } else {
+                attachButton.configuration = .gray()
+                attachButton.configuration?.background.visualEffect = UIBlurEffect(style: .systemThickMaterial)
+            }
+            attachButton.configuration?.cornerStyle = .capsule
+        }
+        attachButton.configuration?.image = UIImage(systemName: "paperclip")
+        attachButton.configuration?.contentInsets = .zero
+        attachButton.configuration?.baseForegroundColor = Device.isMac ? .quietLabel : .label
+        // One size, as its circle is; held at large text sizes, it's shown large with its name.
+        attachButton.configuration?.preferredSymbolConfigurationForImage = .init(pointSize: Device.isMac ? 14 : 18)
+        attachButton.showsMenuAsPrimaryAction = true
+        attachButton.isPointerInteractionEnabled = true
+        attachButton.accessibilityLabel = "Attach"
+        attachButton.toolTip = Device.isMac ? "Attach a File or Photo" : nil
+        #if targetEnvironment(macCatalyst)
+        attachButton.preferredBehavioralStyle = .pad
+        #endif
+    }
+
+    private func setUpEditBanner() {
+        let label = UILabel()
+        label.text = "Editing message. Sending replaces it and everything after."
+        label.font = .preferredFont(forTextStyle: .footnote)
+        label.adjustsFontForContentSizeCategory = true
+        label.textColor = .quietLabel
+        label.numberOfLines = 0
+        let cancel = HitButton(configuration: .plain())
+        cancel.configuration?.title = "Cancel"
+        cancel.configuration?.buttonSize = .small
+        cancel.isPointerInteractionEnabled = true
+        cancel.setContentHuggingPriority(.required, for: .horizontal)
+        cancel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        cancel.addAction(UIAction { [weak self] _ in self?.onCancelEdit?() }, for: .primaryActionTriggered)
+        let icon = UIImageView(image: UIImage(systemName: "pencil"))
+        icon.tintColor = .quietLabel
+        icon.setContentHuggingPriority(.required, for: .horizontal)
+        [icon, label, cancel].forEach(editBanner.addArrangedSubview)
+        editBanner.spacing = 6
+        editBanner.alignment = .center
+        editBanner.isLayoutMarginsRelativeArrangement = true
+        editBanner.directionalLayoutMargins = .init(top: 8, leading: 16, bottom: 0, trailing: 8)
+        editBanner.isHidden = true
+    }
+
+    private func setUpChips() {
+        chipStack.spacing = 6
+        chipStack.translatesAutoresizingMaskIntoConstraints = false
+        chipScroll.showsHorizontalScrollIndicator = false
+        chipScroll.contentInset = UIEdgeInsets(top: 0, left: 12, bottom: 0, right: 12)
+        chipScroll.addSubview(chipStack)
+        chipScroll.isHidden = true
+        NSLayoutConstraint.activate([
+            chipStack.topAnchor.constraint(equalTo: chipScroll.contentLayoutGuide.topAnchor, constant: 10),
+            chipStack.bottomAnchor.constraint(equalTo: chipScroll.contentLayoutGuide.bottomAnchor),
+            chipStack.leadingAnchor.constraint(equalTo: chipScroll.contentLayoutGuide.leadingAnchor),
+            chipStack.trailingAnchor.constraint(equalTo: chipScroll.contentLayoutGuide.trailingAnchor),
+            chipStack.heightAnchor.constraint(equalTo: chipScroll.frameLayoutGuide.heightAnchor, constant: -10),
+        ])
+    }
+
+    private func layOut() {
+        let panel: UIVisualEffectView
+        if #available(iOS 26, *) {
+            panel = UIVisualEffectView(effect: UIGlassEffect(style: .regular))
+        } else {
+            panel = UIVisualEffectView(effect: UIBlurEffect(style: .systemThickMaterial))
+            panel.layer.borderWidth = 0.5
+            panel.layer.borderColor = UIColor.separator.cgColor
+            panel.registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (panel: UIVisualEffectView, _) in
+                panel.layer.borderColor = UIColor.separator.resolvedColor(with: panel.traitCollection).cgColor
+            }
+        }
+        panel.layer.cornerRadius = Self.rowHeight / 2
+        panel.layer.cornerCurve = .continuous
+        panel.clipsToBounds = true
+
+        // The text, and what's inside the panel beside it: Send always at the last line.
+        let row = UIView()
+        var views: [UIView] = [textView, sendButton]
+        if Device.isMac { views.append(attachButton) }
+        for view in views {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            row.addSubview(view)
+        }
+        let content = UIStackView(arrangedSubviews: [editBanner, chipScroll, row])
+        content.axis = .vertical
+        content.translatesAutoresizingMaskIntoConstraints = false
+        panel.contentView.addSubview(content)
+        panel.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(panel)
+
+        addLayoutGuide(columnGuide)
+        columnLeading = columnGuide.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16)
+        columnTrailing = columnGuide.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16)
+        heightConstraint = textView.heightAnchor.constraint(equalToConstant: Self.rowHeight)
+        paddingTrailing = panel.trailingAnchor.constraint(equalTo: columnGuide.trailingAnchor, constant: sidePadding)
+        paddingLeading = (Device.isMac ? panel : attachButton).leadingAnchor.constraint(equalTo: columnGuide.leadingAnchor, constant: -sidePadding)
+        var constraints: [NSLayoutConstraint] = [
+            paddingLeading,
+            columnLeading!, columnTrailing!, heightConstraint!,
+            sendButton.widthAnchor.constraint(equalToConstant: Self.sendSize),
+            sendButton.heightAnchor.constraint(equalTo: sendButton.widthAnchor),
+            panel.topAnchor.constraint(equalTo: topAnchor, constant: 4),
+            panel.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -Self.bottomPadding),
+            paddingTrailing,
+            content.topAnchor.constraint(equalTo: panel.contentView.topAnchor),
+            content.bottomAnchor.constraint(equalTo: panel.contentView.bottomAnchor),
+            content.leadingAnchor.constraint(equalTo: panel.contentView.leadingAnchor),
+            content.trailingAnchor.constraint(equalTo: panel.contentView.trailingAnchor),
+            textView.topAnchor.constraint(equalTo: row.topAnchor),
+            textView.bottomAnchor.constraint(equalTo: row.bottomAnchor),
+            textView.trailingAnchor.constraint(equalTo: sendButton.leadingAnchor, constant: -8),
+            sendButton.trailingAnchor.constraint(equalTo: row.trailingAnchor, constant: -Self.sendInset),
+            sendButton.bottomAnchor.constraint(equalTo: row.bottomAnchor, constant: -Self.sendInset),
+            placeholder.leadingAnchor.constraint(equalTo: textView.leadingAnchor),
+            // The visible width, not the trailing anchor: a text view's anchors are its content's
+            // edges, so a long placeholder ran on under the button.
+            placeholder.widthAnchor.constraint(lessThanOrEqualTo: textView.frameLayoutGuide.widthAnchor),
+            placeholder.centerYAnchor.constraint(equalTo: textView.frameLayoutGuide.centerYAnchor),
+        ]
+        if Device.isMac {
+            constraints += [
+                attachButton.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 8),
+                attachButton.bottomAnchor.constraint(equalTo: row.bottomAnchor, constant: -6),
+                attachButton.widthAnchor.constraint(equalToConstant: 32),
+                attachButton.heightAnchor.constraint(equalToConstant: 32),
+                textView.leadingAnchor.constraint(equalTo: attachButton.trailingAnchor, constant: 6),
+            ]
+        } else {
+            attachButton.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(attachButton)
+            constraints += [
+                attachButton.bottomAnchor.constraint(equalTo: panel.bottomAnchor),
+                attachButton.widthAnchor.constraint(equalToConstant: Self.rowHeight),
+                attachButton.heightAnchor.constraint(equalToConstant: Self.rowHeight),
+                panel.leadingAnchor.constraint(equalTo: attachButton.trailingAnchor, constant: 8),
+                textView.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 18),
+            ]
+        }
+        NSLayoutConstraint.activate(constraints)
+
+        // At accessibility text sizes the symbols are small for their text: touch and hold shows
+        // each one large, with its name.
+        addInteraction(UILargeContentViewerInteraction())
+        for button in [attachButton, sendButton] {
+            button.showsLargeContentViewer = true
+            button.scalesLargeContentImage = true
+        }
+        attachButton.largeContentTitle = "Attach"
     }
 
     private var isAccessibilitySize: Bool { traitCollection.preferredContentSizeCategory.isAccessibilityCategory }
 
-    private func updateModeTitle() {
-        modeButton.configuration?.title = isAccessibilitySize ? nil : modeTitle
-        // Alone, the symbol can be bigger than beside a title, but not so big it outgrows the button.
-        modeButton.configuration?.preferredSymbolConfigurationForImage = isAccessibilitySize
-            ? .init(pointSize: 24) : .init(textStyle: .footnote)
-    }
+    private var lineHeight: CGFloat { textView.font?.lineHeight ?? 20 }
 
+    /// One line sits in the middle of a row at least `rowHeight` tall.
     private func updateForTextSize() {
-        updateModeTitle()
-        // The circle grows with the text, up to a point, its glyph with it.
-        let base = Self.sendDiameter
-        let size = min(base * 1.6, UIFontMetrics(forTextStyle: .body).scaledValue(for: base, compatibleWith: traitCollection))
-        sendSize.constant = size
-        sendButton.configuration?.background.cornerRadius = size / 2
-        sendButton.setNeedsUpdateConfiguration()
+        let inset = max(10, ((Self.rowHeight - lineHeight) / 2).rounded(.down))
+        textView.textContainerInset = UIEdgeInsets(top: inset, left: 0, bottom: inset, right: 0)
     }
 
-    /// The send circle's look for its state: pale amber with a deep amber glyph when it can act,
-    /// a grey circle with a faint glyph when there's nothing to send, a little darker pressed.
+    /// The send circle's look for its state: amber with a dark glyph when it can act (never white
+    /// on amber: 2.3:1), a grey circle with a faint glyph when there's nothing to send.
     private func styleSend(_ button: UIButton) {
         guard var config = button.configuration else { return }
-        let diameter = sendSize?.constant ?? Self.sendDiameter
-        let glyph: CGFloat = isRunning ? diameter * 0.34 : diameter * 0.5
+        let diameter = Self.sendSize
         config.image = UIImage(systemName: isRunning ? "stop.fill" : "arrow.up")
-        config.preferredSymbolConfigurationForImage = .init(pointSize: glyph, weight: isRunning ? .regular : .semibold)
+        config.preferredSymbolConfigurationForImage = .init(pointSize: diameter * (isRunning ? 0.36 : 0.46), weight: isRunning ? .regular : .semibold)
         if button.isEnabled {
-            // A pale amber, as the question bubbles are, with a deep amber glyph (bright amber in
-            // the dark): the accent without a loud disc. Never white on amber (2.3:1).
-            let pressed = button.isHighlighted
-            config.baseBackgroundColor = UIColor { traits in
-                GlowView.amber.resolvedColor(with: traits)
-                    .withAlphaComponent(pressed ? 0.36 : traits.userInterfaceStyle == .dark ? 0.24 : 0.2)
-            }
-            config.baseForegroundColor = UIColor { traits in
-                let amber = GlowView.amber.resolvedColor(with: traits)
-                return traits.userInterfaceStyle == .dark ? amber : amber.withBrightness(0.55)
-            }
+            config.baseBackgroundColor = GlowView.amber.withAlphaComponent(button.isHighlighted ? 0.7 : 1)
+            config.baseForegroundColor = .black
         } else {
-            config.baseBackgroundColor = .tertiarySystemFill
-            config.baseForegroundColor = .tertiaryLabel
+            config.baseBackgroundColor = .secondarySystemFill
+            config.baseForegroundColor = .quietLabel
         }
         config.background.backgroundColorTransformer = nil
         config.imageColorTransformer = nil
         button.configuration = config
     }
 
+    // MARK: - Text
+
     func textViewDidChange(_ textView: UITextView) { textDidChange(notify: true) }
-    func textViewDidBeginEditing(_ textView: UITextView) { updateCollapsed() }
-    func textViewDidEndEditing(_ textView: UITextView) { updateCollapsed() }
 
     private func textDidChange(notify: Bool) {
         placeholder.isHidden = !textView.text.isEmpty
         updateHeight()
         updateButton()
-        updateCollapsed()
         if notify { onTextChange?(textView.text) }
     }
 
-    /// Copies the mode button's menu, state and VoiceOver text onto the collapsed row's symbol
-    /// button. The chat calls it after setting up `modeButton`.
-    func syncModeIcon() {
-        modeIconButton.isEnabled = modeButton.isEnabled
-        modeIconButton.accessibilityLabel = modeButton.accessibilityLabel
-        modeIconButton.accessibilityValue = modeButton.accessibilityValue
-    }
-
-    @objc private func keyboardWillMove(_ note: Notification) {
-        let info = note.userInfo ?? [:]
-        let duration = (info[UIResponder.keyboardAnimationDurationUserInfoKey] as? NSNumber)?.doubleValue ?? 0.25
-        let curve = (info[UIResponder.keyboardAnimationCurveUserInfoKey] as? NSNumber)
-            .flatMap { UIView.AnimationCurve(rawValue: $0.intValue) } ?? .easeInOut
-        keyboardAnimation = (duration, curve, Date())
-        updateCollapsed()
-    }
-
-    /// Collapsed while the field isn't focused and holds nothing: no text, no files, no edit.
-    private var wantsCollapsed: Bool {
-        !textView.isFirstResponder && textView.text.isEmpty && attachments.isEmpty && !isEditingMessage
-    }
-
-    /// Switches between the one-row and the full layout, moving with the keyboard when it's the
-    /// keyboard that caused it (its notification and the field's focus change arrive together).
-    private func updateCollapsed(animated: Bool = true) {
-        let collapse = wantsCollapsed
-        // Collapsed there's never anything to send, so its button is only ever Stop.
-        let sendHidden = collapse && !isRunning
-        if sendButton.isHidden != sendHidden, collapse == isCollapsed {
-            sendButton.isHidden = sendHidden
-        }
-        guard collapse != isCollapsed || !animated else { return }
-        isCollapsed = collapse
-        let apply = { [self] in
-            modeIconButton.isHidden = !collapse
-            controls.isHidden = collapse
-            // Send/Stop moves to whichever row is showing.
-            (collapse ? fieldRow : controls)!.addArrangedSubview(sendButton)
-            sendButton.isHidden = sendHidden
-            stackTop.constant = collapse ? 3 : insets.top
-            stackBottom.constant = -(collapse ? 3 : insets.bottom)
-        }
-        guard animated, window != nil, !UIAccessibility.isReduceMotionEnabled else {
-            apply()
-            return
-        }
-        let keyboard = keyboardAnimation.flatMap { Date().timeIntervalSince($0.at) < 0.3 ? $0 : nil }
-        let animator = UIViewPropertyAnimator(duration: keyboard?.duration ?? 0.25, curve: keyboard?.curve ?? .easeInOut) {
-            apply()
-            self.superview?.layoutIfNeeded()
-        }
-        animator.startAnimation()
-    }
-
     private func updateHeight() {
-        let line = textView.font?.lineHeight ?? 20
-        let minHeight = max(38, ceil(line) + 18)
+        let insets = textView.textContainerInset.top + textView.textContainerInset.bottom
+        let minHeight = max(Self.rowHeight, ceil(lineHeight + insets))
         // Six lines, but at the largest text sizes six lines would cover most of an iPhone over
         // the keyboard: no more than a third of the window there, and always at least two lines.
-        var maxHeight = line * 6 + 18
+        var maxHeight = lineHeight * 6 + insets
         if let window, isAccessibilitySize {
-            maxHeight = max(line * 2 + 18, min(maxHeight, window.bounds.height / 3))
+            maxHeight = max(lineHeight * 2 + insets, min(maxHeight, window.bounds.height / 3))
         }
         guard textView.bounds.width > 0 else {
             heightConstraint.constant = minHeight
             return
         }
         let fitting = textView.sizeThatFits(CGSize(width: textView.bounds.width, height: .greatestFiniteMagnitude)).height
-        heightConstraint.constant = min(max(minHeight, fitting), maxHeight)
+        heightConstraint.constant = min(max(minHeight, ceil(fitting)), maxHeight)
         textView.isScrollEnabled = fitting > maxHeight
     }
 
@@ -504,15 +409,6 @@ final class ComposerView: UIView, UITextViewDelegate {
 
 /// The message field. Tells the composer when its width changes, which only it knows for sure:
 /// the composer's own layout runs before the stack view inside it has resized the field.
-private extension UIColor {
-    /// The same color, its brightness scaled (pressed states).
-    func withBrightness(_ factor: CGFloat) -> UIColor {
-        var h: CGFloat = 0, sat: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
-        guard getHue(&h, saturation: &sat, brightness: &b, alpha: &a) else { return self }
-        return UIColor(hue: h, saturation: sat, brightness: b * factor, alpha: a)
-    }
-}
-
 final class ComposerTextView: UITextView {
     var onWidthChange: (() -> Void)?
     /// Paste with an image or a PDF (and no text) on the pasteboard attaches it instead.

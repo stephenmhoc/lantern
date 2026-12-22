@@ -93,6 +93,15 @@ final class Conversation {
         messages[min(historyStart, index)..<index].compactMap { $0.chatMessage }
     }
 
+    /// Goes back to just before message `index` (Edit & Resend): it and everything after it go. If
+    /// it was among the turns dropped to fit the context, what's left may fit again, so all of it
+    /// counts once more; left where it was, `historyStart` would be past the end and the model
+    /// would be sent no question at all.
+    func rewind(to index: Int) {
+        messages.removeSubrange(index...)
+        if historyStart > index { historyStart = 0 }
+    }
+
     /// The note to put before a new question when the day has changed since the model last heard
     /// the date (in the system prompt or an earlier note), else nil. "(Today is Monday, 23 November
     /// 2026.)" Stored on the message, so the turn is rendered the same every time it's sent.

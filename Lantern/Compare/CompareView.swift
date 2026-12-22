@@ -175,7 +175,7 @@ struct CompareView: View {
         } else if answer.content.isEmpty {
             Text("No answer").foregroundStyle(.secondary)
         } else {
-            MarkdownText(text: answer.content)
+            MarkdownText(text: answer.content).id(answer.content)  // A's scrolled code isn't B's
         }
     }
 
@@ -235,23 +235,35 @@ struct CompareView: View {
     }
 }
 
-/// An answer's Markdown, drawn by the transcript's own renderer and text view: selectable, with
-/// code blocks, tables and tappable links, at the current Dynamic Type size.
+/// An answer's Markdown, drawn by the transcript's own renderer and view: selectable, with code
+/// blocks, tables and tappable links, at the current Dynamic Type size.
 struct MarkdownText: UIViewRepresentable {
     let text: String
 
-    final class Coordinator { var key: String? }
+    /// Opens only the links an answer may (`Markdown.opens`).
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var key: String?
+
+        func textView(_ textView: UITextView, primaryActionFor textItem: UITextItem, defaultAction: UIAction) -> UIAction? {
+            AssistantCell.allows(textItem) ? defaultAction : nil
+        }
+
+        func textView(_ textView: UITextView, menuConfigurationFor textItem: UITextItem, defaultMenu: UIMenu) -> UITextItem.MenuConfiguration? {
+            AssistantCell.allows(textItem) ? .init(menu: defaultMenu) : nil
+        }
+    }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
-    func makeUIView(context: Context) -> UITextView {
-        let view = makeAnswerTextView()
+    func makeUIView(context: Context) -> AnswerView {
+        let view = AnswerView()
+        view.textDelegate = context.coordinator
         view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         view.setContentHuggingPriority(.defaultLow, for: .horizontal)
         return view
     }
 
-    func updateUIView(_ view: UITextView, context: Context) {
+    func updateUIView(_ view: AnswerView, context: Context) {
         let size = context.environment.dynamicTypeSize
         let key = "\(size)|\(text)"
         guard key != context.coordinator.key else { return }
@@ -259,13 +271,11 @@ struct MarkdownText: UIViewRepresentable {
         let traits = view.traitCollection.modifyingTraits {
             $0.preferredContentSizeCategory = UIContentSizeCategory(size)
         }
-        view.attributedText = Markdown.render(text, traits: traits)
-        view.accessibilityTraits.remove(.updatesFrequently)
+        view.show(Markdown.render(text, traits: traits))
     }
 
-    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: AnswerView, context: Context) -> CGSize? {
         let width = proposal.width.flatMap { $0.isFinite && $0 > 0 ? $0 : nil } ?? 320
-        let fitted = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
-        return CGSize(width: width, height: ceil(fitted.height))
+        return CGSize(width: width, height: uiView.height(forWidth: width))
     }
 }

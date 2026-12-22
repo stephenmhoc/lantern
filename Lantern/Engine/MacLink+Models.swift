@@ -233,8 +233,9 @@ extension MacLink {
 
     /// Runs a lookup a model asked for in this Mac's library (`POST /lantern/v1/library/search` or
     /// `/read`, on this link's route and session) and returns it with what came back, or why it
-    /// failed. Never throws: a failed lookup is told to the model, which answers anyway.
-    func lookUp(_ asked: LibraryLookup) async -> LibraryLookup {
+    /// failed. Never throws: a failed lookup is told to the model, which answers anyway. `length`:
+    /// a read's characters, more for a person (`ArticleReader`) than for a model.
+    func lookUp(_ asked: LibraryLookup, length: Int = LibraryLookup.readLength) async -> LibraryLookup {
         var lookup = asked
         let path = asked.isSearch ? "/lantern/v1/library/search" : "/lantern/v1/library/read"
         // The bridge's own deadlines are 6 s for a search and 10 s for a read; the rest is the trip.
@@ -247,7 +248,7 @@ extension MacLink {
         do {
             request.httpBody = asked.isSearch
                 ? try JSONEncoder().encode(BridgeAPI.LibrarySearchRequest(query: asked.query ?? ""))
-                : try JSONEncoder().encode(BridgeAPI.LibraryReadRequest(id: asked.id ?? "", section: asked.section))
+                : try JSONEncoder().encode(BridgeAPI.LibraryReadRequest(id: asked.id ?? "", section: asked.section, length: length))
             let (data, response) = try await session.data(for: request)
             let code = (response as? HTTPURLResponse)?.statusCode ?? 0
             guard code == 200 else {

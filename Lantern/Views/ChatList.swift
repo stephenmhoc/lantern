@@ -58,33 +58,22 @@ enum ChatDefaults {
 }
 
 /// One chat in the side panel: its title (a few words from Apple Intelligence, or the first
-/// question) on up to two lines, then when it was last used.
+/// question), under the heading that says when it was last used.
 struct ChatRow: View {
     let conversation: Conversation
     let answering: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(conversation.title)
-                .font(.body)
-                .lineLimit(2)
-                .multilineTextAlignment(.leading)
-            Group {
-                if answering {
-                    // Animates on its own: the row isn't redrawn while the reply streams.
-                    HStack(spacing: 4) {
-                        Text("Answering")
-                        Image(systemName: "ellipsis")
-                            .symbolEffect(.variableColor.iterative, options: .repeat(.continuous))
-                            .accessibilityHidden(true)
-                    }
-                } else {
-                    Text(Self.when(conversation.lastActive))
-                }
+        HStack(spacing: 8) {
+            Text(conversation.title).lineLimit(1)
+            if answering {
+                Spacer(minLength: 0)
+                // Animates on its own: the row isn't redrawn while the reply streams.
+                Image(systemName: "ellipsis")
+                    .symbolEffect(.variableColor.iterative, options: .repeat(.continuous))
+                    .foregroundStyle(.tint)
+                    .accessibilityLabel("Answering")
             }
-            .font(.caption)
-            .foregroundStyle(.secondary)  // tertiary is under 3:1 in dark mode
-            .lineLimit(1)
         }
         .accessibilityElement(children: .combine)
     }

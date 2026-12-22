@@ -79,7 +79,7 @@ final class ModelSelection {
         }
         #if DEBUG
         let args = ProcessInfo.processInfo.arguments
-        if args.contains("-e2e"), args.contains("-mac") {
+        if args.contains("-e2e") || args.contains("-ask"), args.contains("-mac") {
             choice = Device.isMac && !MacLink.isConfigured ? .thisMac : .pairedMac
         } else if let model = CatalogModel.launchModel {
             choice = .device(model.id)

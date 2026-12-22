@@ -32,6 +32,12 @@ import UIKit
 ///   menu bar), so each state can be seen without causing it (`DebugLibrary`).
 /// - The Mac: `-libraryFolder <path>` hands this Mac's bridge that folder at launch (as Choose
 ///   Folder… does; `""` stops using it).
+/// - `-ui ask -ask <text> [-mac]`: asks it in the open chat, to watch the answer being written.
+/// - `-ui pairlink -link <lantern://pair…>`: that link, as if opened from another app.
+/// - `-ui open -open <title>`: that chat. The Mac: `-ui modelclick` clicks the model button with the
+///   mouse and prints `CLICK PASS|FAIL`.
+/// - `-ui article`: the library chat with the article it read open (with `-libraryState ready`, a sample).
+/// - iPad: `-landscape`. The Mac: `-noBridge` runs only the window: no helper registered or asked, and no iCloud.
 /// - `-testflight`: show the build's expiry date in Settings.
 /// - `-e2e [-mac] [-library]`: the app's end-to-end check (`scripts/e2e.sh`): a chat through `Engine`; `-mac`
 ///   picks the paired Mac (on a Mac with none, this Mac) for the run; `-library` also asks a
@@ -102,6 +108,8 @@ enum DebugLaunch {
         var search: (String) -> Void
         var open: (_ title: String) -> Void
         var newChat: () -> Void
+        var link: (URL) -> Void
+        var ask: (String) -> Void
     }
 
     static func open(in hooks: Hooks) {
@@ -121,12 +129,19 @@ enum DebugLaunch {
             }
         }
         #endif
+        #if !targetEnvironment(macCatalyst)
+        if arguments.contains("-landscape") {
+            for case let scene as UIWindowScene in UIApplication.shared.connectedScenes {
+                scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight))
+            }
+        }
+        #endif
         guard let ui else { return }
         Task {
             try? await Task.sleep(for: .seconds(1))
             switch ui {
             case "library": hooks.settings(.library)
-            case "librarychat": hooks.open(libraryTitle)
+            case "librarychat", "article": hooks.open(libraryTitle)
             case "librarymenu":
                 // The line under the answer, its menu open (UIKit's: on the Mac it's AppKit's,
                 // which a snapshot doesn't draw).
@@ -145,11 +160,18 @@ enum DebugLaunch {
             case "sidebarhidden": hooks.toggleSidebar()
             case "sidebarstress": await stressSidebar(hooks)
             case "sidebarframes": await sidebarFrames(hooks)
+            #if targetEnvironment(macCatalyst)
+            case "modelclick": await clickModel(hooks)
+            #endif
+            case "pairlink": if let url = value(after: "-link").flatMap(URL.init(string:)) { hooks.link(url) }
+            case "ask": if let text = value(after: "-ask") { hooks.ask(text) }
+            case "open": if let title = value(after: "-open") { hooks.open(title) }
             case "chat", "picker", "compare", "comparepicker": hooks.open(sampleTitle)
             case "chathidden": hooks.open(sampleTitle); hooks.toggleSidebar()
-            case "composer", "composerstop":
+            case "composer", "composerstop", "newtyping":
                 // The message box with something to send, or showing Stop (as while answering).
-                hooks.open(sampleTitle)
+                // `newtyping`: a new chat with the keyboard up.
+                if ui != "newtyping" { hooks.open(sampleTitle) }
                 try? await Task.sleep(for: .seconds(1.5))
                 let windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
                 var queue: [UIView] = windows
@@ -157,7 +179,9 @@ enum DebugLaunch {
                     let view = queue.removeFirst()
                     queue += view.subviews
                     guard let composer = view as? ComposerView else { continue }
-                    if ui == "composer" {
+                    if ui == "newtyping" {
+                        composer.textView.becomeFirstResponder()
+                    } else if ui == "composer" {
                         composer.text = "And in summer?"
                     } else {
                         // The chat sets it from the engine as it redraws: hold it on.
@@ -326,6 +350,20 @@ enum DebugLaunch {
         print("FRAME done")
     }
 
+    #if targetEnvironment(macCatalyst)
+    /// `-ui modelclick`: clicks the title bar's model button with the mouse: prints `CLICK PASS` if its menu opened.
+    private static func clickModel(_ hooks: Hooks) async {
+        setvbuf(stdout, nil, _IOLBF, 0)
+        hooks.open(sampleTitle)
+        try? await Task.sleep(for: .seconds(1.5))
+        let hit = MacUpdater.support?.click(right: 100, top: 26) ?? "no support"
+        try? await Task.sleep(for: .seconds(1))
+        let roots = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows).compactMap(\.rootViewController)
+        func presents(_ c: UIViewController) -> Bool { c.presentedViewController != nil || c.children.contains(where: presents) }
+        print("CLICK \(roots.contains(where: presents) ? "PASS" : "FAIL"): landed on \(hit)")
+    }
+    #endif
+
     /// Opens the lowest button `matching` finds as a tap does, and leaves it open.
     private static func openMenu(matching: (UIButton) -> Bool) async {
         let windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
@@ -387,6 +425,7 @@ enum DebugLaunch {
 
     static func seed(_ context: ModelContext) {
         seedLibraryChat(context)
+        seedCodeChat(context)
         let sample = sampleTitle
         guard arguments.contains("-seedChats"),
               (try? context.fetchCount(FetchDescriptor<Conversation>(predicate: #Predicate { $0.title == sample }))) == 0 else { return }
@@ -488,6 +527,48 @@ enum DebugLaunch {
 }
 
 extension DebugLaunch {
+    /// Code (with a line too long for any screen), a table, a quote and a link no answer may open.
+    static func seedCodeChat(_ context: ModelContext) {
+        let title = "Batch rename in Python"
+        guard arguments.contains("-seedChats"),
+              (try? context.fetchCount(FetchDescriptor<Conversation>(predicate: #Predicate { $0.title == title }))) == 0 else { return }
+        let c = Conversation(mode: .device)
+        c.title = title
+        c.lastActive = Date(timeIntervalSinceNow: -7_200)
+        c.created = c.lastActive
+        c.messages = [
+            StoredMessage(isUser: true, content: "How do I rename a folder of photos by date?"),
+            StoredMessage(isUser: false, content: """
+            Use `pathlib` and each file's own date:
+
+            ```python
+            from datetime import datetime
+            from pathlib import Path
+
+            for photo in sorted(Path("photos").glob("*.jpg")):
+                taken = datetime.fromtimestamp(photo.stat().st_mtime)
+                photo.rename(photo.with_name(f"{taken:%Y-%m-%d %H.%M.%S} {photo.stem}{photo.suffix.lower()}"))
+            ```
+
+            Then check the first few:
+
+            ```sh
+            ls photos | head
+            ```
+
+            | Part | Meaning |
+            |---|---|
+            | `%Y-%m-%d` | Year, month, day |
+            | `%H.%M` | Hour and minute |
+
+            > Try it on a copy of the folder first.
+
+            See [pathlib](https://docs.python.org/3/library/pathlib.html), not [this](lantern://pair?x=1).
+            """, footnote: CatalogModel.recommended.name),
+        ]
+        context.insert(c)
+    }
+
     /// A chat answered by a Mac's model that searched the library, read an article's section, and
     /// searched again: the line under the answer and its menu. Seeded once, beside the others.
     static func seedLibraryChat(_ context: ModelContext) {
@@ -540,6 +621,37 @@ extension DebugLaunch {
 /// so Settings › Library, the picker's row and the menu bar can be seen in each state: the
 /// sources are the library Lantern was planned against.
 enum DebugLibrary {
+    /// The sample chat's article, for the reader.
+    static func article(_ id: String) -> LibraryLookup? {
+        guard id == "mdwiki_en_all/Frostbite" else { return nil }
+        var found = LibraryLookup.read(id)
+        found.title = "Frostbite"
+        found.sourceTitle = "MDWiki Medical Encyclopedia"
+        found.text = """
+        Frostbite is a skin injury that occurs when exposed to extreme low temperatures, causing the freezing of the skin or other tissues, commonly affecting the fingers, toes, nose, ears, cheeks and chin areas.
+
+        ## Signs and symptoms
+        Areas that are usually affected include cheeks, ears, nose, fingers and toes. Frostbite is often preceded by frostnip.
+        ### First degree
+        - Superficial damage to the skin
+        - White, stiff areas over a red, swollen base
+
+        ## Prevention
+        Factors that can contribute to frostbite include extreme cold, inadequate clothing, wet clothes and wind chill. Cover the skin and scalp, keep moving, and change out of wet clothing.
+
+        ## Treatment
+        Rewarming should be done in water at 37–39 °C for 15–30 minutes. It should not be started if there is a chance of the part freezing again before reaching care.
+
+        Rubbing, massaging or applying snow to the area is not recommended. Ibuprofen and tetanus vaccination may be given if they aren't contraindicated.
+        ### Surgery
+        Debridement or amputation of dead tissue is usually delayed, so its extent can be seen.
+
+        ## Prognosis
+        A number of long-term effects can occur, including sensitivity to cold, numbness and joint pain.
+        """
+        return found
+    }
+
     static let fake: LibraryInfo? = {
         guard let raw = DebugLaunch.value(after: "-libraryState") else { return nil }
         let state = LibraryInfo.State(rawValue: raw) ?? .ready
@@ -669,6 +781,14 @@ enum EndToEnd {
         engine.send("Now say that in French.", in: chat)
         await idle()
         check("the reopened chat answers a follow-up", answered() && chat.messages.count == 4)
+
+        // Edit & Resend, on a chat whose start had left the model's context: the history begins
+        // again from what's left (it began past the end, and the chat could never answer again).
+        chat.historyStart = 3
+        chat.rewind(to: 2)
+        engine.send("Now say that in German.", in: chat)
+        await idle()
+        check("an edited message in a long chat is answered", answered() && chat.messages.count == 4)
         engine.forgetState(for: chat)
 
         if mac, DebugLaunch.arguments.contains("-library") { await library(engine, container: container, check: check) }

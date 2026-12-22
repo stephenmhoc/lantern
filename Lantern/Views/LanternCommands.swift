@@ -46,6 +46,8 @@ extension EnvironmentValues {
     /// Settings › Library.
     @Entry var showLibrary = OpenSheetAction()
     @Entry var openChat = OpenChatAction()
+    /// Asks for a chat's new title.
+    @Entry var renameChat = OpenChatAction()
 }
 
 extension FocusedValues {

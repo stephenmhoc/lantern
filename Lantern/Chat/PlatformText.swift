@@ -41,8 +41,6 @@ extension PlatformColor {
     /// The table header's line and a thematic break: the separator, or with Increase Contrast
     /// something that reads.
     nonisolated static let lanternHairline = UIColor { $0.accessibilityContrast == .high ? .tertiaryLabel : .separator }
-    /// In dark mode a code block's or table's fill is close to the background, so a hairline edges it.
-    nonisolated static let lanternBlockEdge = UIColor { $0.userInterfaceStyle == .dark ? .separator : .clear }
 }
 
 extension PlatformBezierPath {

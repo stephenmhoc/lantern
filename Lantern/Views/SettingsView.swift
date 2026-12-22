@@ -107,10 +107,12 @@ struct SettingsView: View {
             }
         }
         .navigationTitle("Settings")
-        // A header of its own, as the Settings app has: the large title, under the bar with Done.
+        // A header of its own, as the Settings app has: the large title, under the bar with Close.
         .navigationBarTitleDisplayMode(.large)
         .toolbar {
-            ToolbarItem(placement: .confirmationAction) { DoneButton { dismiss() } }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Close", systemImage: "xmark") { dismiss() }.tint(.primary)
+            }
         }
     }
 
@@ -132,7 +134,8 @@ struct SettingsAbout: View {
 
     var body: some View {
         VStack(spacing: 4) {
-            Text("Lantern \(Self.version)")
+            Image(systemName: "flame.fill").font(.title).foregroundStyle(.tint).accessibilityHidden(true)
+            Text("Lantern \(Self.version)").font(.subheadline.bold()).foregroundStyle(.primary)
             Text("Free software under the GNU GPL 3.0 or later, with no warranty.")
             HStack(spacing: 16) {
                 Link("Source Code", destination: Self.source)

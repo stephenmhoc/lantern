@@ -46,13 +46,21 @@ Apple Intelligence only names chats (`ChatTitler`).
   downloads; `MacLink`/`MacLink+Models`/`BridgeAPI`/`MacPairing`/`Tailnet` the Macs; `WebSearcher`
   Tavily; `ChatTitler` titles.
 - `Lantern/Chat`: the chat screen, in UIKit (`ChatViewController`; `ChatScreen` at its end is the
-  SwiftUI wrapper with the title and `ChatBanner`). `ComposerView` (Send and Stop one filled
-  circle, 26 pt on the Mac and 30 on iPhone, pale amber with a deep amber glyph, grey with nothing to send;
-  its glass `Chrome.sideInset` from the sides, where the header's outer items end: 20 pt on the Mac
-  and iPad, 16 on iPhone; at least that from the bottom; its text and the transcript's 12 pt further
-  in, `columnInsets`, centred at `maxTextWidth` 720 when there's room),
-  `MessageCells` (the ⋯ menu is iPad-style on the Mac: an AppKit pull-down lost its symbol), `Markdown`,
-  `Attachments`, `ModelPicker` (the model's row, Think First, Search the Web), `EmptyChatView`.
+  SwiftUI wrapper with the title and `ChatBanner`). `ComposerView` (one row, a
+  glass capsule 48 pt high, 44 on the Mac, that grows to six lines; attach is a circle beside it, on
+  the Mac a paperclip inside it; Send and Stop one filled circle, amber with a black glyph, grey with
+  nothing to send; `Chrome.sideInset` from the sides, where the header's outer items end: 20 pt on the
+  Mac and iPad, 16 on iPhone; `columnInsets`, the text centred at `maxTextWidth` 680 when there's room),
+  `MessageCells` (an answer: the web searches' line, the text, a `SourceCard` per library article read,
+  then the footer: model, Copy, Try Again on the last one, ⋯; the ⋯ menu is iPad-style on the Mac: an
+  AppKit pull-down lost its symbol), `AnswerView` (an answer's text and code blocks as views of their
+  own, the unchanged ones left alone while it streams; also Compare's), `Markdown`, `ArticleReader`
+  (a library article beside the chat, a sheet where it's narrow; the Mac away, the text the reply
+  kept), `Attachments`, `ModelPicker` (`ModelButton`, the top bar's: iPhone's has the chat's title
+  over the model; `ModelMenu`: the model's row, Think First, Search the Web, Search Your Library;
+  `MacModelItem`), `EmptyChatView` (the flame, "Ask anything" and the glow), `Palette` (its colours).
+  The look is "Clear, lit": a white or black page, the glow only on a new chat, amber for what's
+  yours or can act, neutral cards for the rest.
 - `Lantern/Data`: `Conversation` (the one stored model) and `ChatStore` (its container).
 - `Lantern/Compare`: `CompareView`, two answers side by side with Continue With.
 - `Lantern/Views`: `RootView` (one window: sidebar column on iPad, drawer on iPhone; chats with
@@ -114,15 +122,15 @@ scripts/e2e.sh --mac    # the paired Mac, if the simulator is paired
 ```
 
 Debug launch arguments (`DebugLaunch.swift`): `-model e2b|e4b`, `-seedChats`,
-`-ui welcome|modelpage|settings|general|mac|othermac|pairsheet|personalization|sidebar|sidebarhidden|sidebarstress|sidebarframes|search:<text>|chat|chathidden|picker|compare|comparepicker|answermenu|composer|composerstop`
-(`modelpage` is Models, `mac` Connections; `pairsheet` (the Mac) opens Connections › Another Mac and presents the pairing sheet for a typed code; `sidebarstress` hides and shows the sidebar 40 times, resizing and changing chats, and prints `STRESS done`;
+`-ui welcome|modelpage|settings|general|mac|othermac|pairsheet|personalization|sidebar|sidebarhidden|sidebarstress|sidebarframes|search:<text>|chat|chathidden|picker|compare|comparepicker|article|answermenu|composer|composerstop|newtyping|modelclick|open|ask|pairlink`
+(`open -open <title>`, `ask -ask <text> [-mac]`, `pairlink -link <url>`; `article` with `-libraryState ready`; `modelpage` is Models, `mac` Connections; `pairsheet` (the Mac) opens Connections › Another Mac and presents the pairing sheet for a typed code; `sidebarstress` hides and shows the sidebar 40 times, resizing and changing chats, and prints `STRESS done`;
 `sidebarframes` opens a chat, then hides and shows the sidebar once, printing the sidebar buttons every 5 ms as `FRAME` lines; on the
 Mac it clicks the title bar's sidebar button and ends with `FRAME check PASS|FAIL` (one view, one place ±0.5 pt, opaque), and
 `-frameshots <path>` saves the window as drawn mid-animation;
 `answermenu` opens and closes the last answer's ⋯ menu and prints `MENU` lines; `composer` types in the message box, `composerstop` shows its Stop),
 `-testflight`, `-initCloudSchema` (Debug; see the iCloud rule), `-e2e [-mac]` (`-mac` picks the Mac for the run), `-pairCode <code> [-pairAt host:port@fingerprint]`.
 `-model` picks that Gemma for the run, not stored. The Mac also takes
-`-ui pair`, `-freshMac` (Debug: unregisters the agent and forgets both pairings, as a first launch), `-light`/`-dark` and `-snapshot <path> [-snapshotDelay s]`
+`-noBridge` (only the window: no helper registered, no iCloud; what an ad hoc signed build needs), `-ui pair`, `-freshMac` (Debug: unregisters the agent and forgets both pairings, as a first launch), `-light`/`-dark` and `-snapshot <path> [-snapshotDelay s]`
 (saves the windows and any sheet as PNGs, then quits). Launch the Mac app with
 `open -n --stdout <log> <Lantern.app> --args …` (e.g. `-e2e -mac`), not its binary: run
 from a shell, the CloudKit store's setup waits forever on RunningBoard.
@@ -146,8 +154,10 @@ DEVELOPER_ID_CERT_PASSWORD and SPARKLE_PRIVATE_KEY.
   `#if targetEnvironment(macCatalyst)` (Catalyst is `os(iOS)`).
 - **The title bar** (`RootView.splitView`, `MacTitleBar`) is an NSToolbar of our own, set on the
   scene: AppKit's sidebar button (`.toggleSidebar`, retargeted to the column visibility) right after
-  the window's buttons, the primary sidebar tracking separator, a flexible space, New Chat (AppKit's
-  item, 8 pt from the edge, as the user asked). Its items never change, so the sidebar button is one
+  the window's buttons, the primary sidebar tracking separator, a flexible space, the model button
+  (`NSUIViewToolbarItem`; `MacModelItem` keeps its words and opens its menu) and New Chat (AppKit's
+  item, 8 pt from the edge, as the user asked). **AppKit's toolbar takes every click in the title
+  bar**, so nothing of the chat's can be a button up there (`-ui modelclick`: `CLICK PASS`). Its items never change, so the sidebar button is one
   view in one place through hiding and showing (`-ui sidebarframes`: `FRAME check PASS`). UIKit's
   own toolbar, built from the columns' bars, is rebuilt on every hide and show: its sidebar button
   was two (the sidebar's bar's, then the chat's) and flashed with every click, so the
@@ -202,8 +212,8 @@ DEVELOPER_ID_CERT_PASSWORD and SPARKLE_PRIVATE_KEY.
 - **Never update UI per token.** `Engine.live` (a plain `LiveReply`) collects tokens; the chat
   reads it on a ~15 Hz display link. SwiftData is written when a turn starts and ends and every ~5 s.
 - **One generation at a time, owned by `Engine`.** Views never hold the task. Stop cancels it.
-- **One pick, every chat.** Settings › Models' pick answers every chat on this device; the picker
-  in the chat holds only its row (leading there) and the two switches.
+- **One pick, every chat.** Settings › Models' pick answers every chat on this device; the
+  model button's menu holds only its row (leading there) and the chat's switches.
 - **Resolution, never substitution.** The paired Mac with no Mac paired resolves to the default
   Gemma (the first downloaded, else `CatalogModel.recommended`; on a Mac, this Mac). One
   downloaded Gemma never silently stands in for another. Use `answeringMode`, not `mode`, to
@@ -284,7 +294,9 @@ DEVELOPER_ID_CERT_PASSWORD and SPARKLE_PRIVATE_KEY.
 - **`Conversation.stateID` never changes** once set.
 - **The system prompt is neutral**: no disaster framing in the prompt or copy.
 - **Offline first.** Nothing may need the network to launch or to open an existing chat.
-- **The only `lantern://` link is `pair`** (`PairOffer`), from the Mac's QR code.
+- **The only `lantern://` link is `pair`** (`PairOffer`), from the Mac's QR code. One opened from
+  outside the app asks first (`PairingSheet.asksFirst`): anyone can make one.
+- **Answers open only web, mail and phone links** (`Markdown.opens`), found addresses aside.
 - **The amber accent takes black text** (`ProminentLabel`): white on it is about 2.3:1.
 - Distributed by TestFlight with a monthly rebuild; a build stops launching 90 days after upload
   and Settings shows the date (`LanternBuildDate`, stamped at build time). CI signs the one target

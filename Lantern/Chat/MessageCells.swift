@@ -3,151 +3,10 @@
 import LlamaKit
 import UIKit
 
-/// A non-scrolling, selectable text view: partial selection, Copy, Look Up, and tappable phone
-/// numbers and addresses.
 private func makeTextView(style: UIFont.TextStyle = .body, color: UIColor = .label) -> UITextView {
-    styled(UITextView(), style: style, color: color)
-}
-
-private func styled<T: UITextView>(_ view: T, style: UIFont.TextStyle, color: UIColor) -> T {
-    view.isEditable = false
-    view.isScrollEnabled = false
-    view.backgroundColor = .clear
-    view.textContainerInset = .zero
-    view.textContainer.lineFragmentPadding = 0
-    view.font = .preferredFont(forTextStyle: style)
-    view.textColor = color
-    view.adjustsFontForContentSizeCategory = true
-    view.dataDetectorTypes = [.phoneNumber, .address, .link]
+    let view = UITextView()
+    styleReadOnly(view, style: style, color: color)
     return view
-}
-
-/// A selectable, non-scrolling text view that draws Markdown like an answer in the transcript
-/// (code blocks with their Copy buttons, tables), for showing answers elsewhere (CompareView).
-func makeAnswerTextView() -> UITextView {
-    styled(AnswerTextView(), style: .body, color: .label)
-}
-
-/// The answer's text view, on TextKit 1 with `BlockLayoutManager` so code blocks and tables get
-/// one even background each. Each code block gets a real Copy button at the end of its first line,
-/// placed after layout, so it stays put while the reply streams.
-private final class AnswerTextView: UITextView {
-    private let storage = NSTextStorage()  // the text view doesn't keep its own storage alive
-    private var copyButtons: [HitButton] = []
-    private var copied: Int?
-    private var copiedReset: Task<Void, Never>?
-
-    init() {
-        let layout = BlockLayoutManager()
-        storage.addLayoutManager(layout)
-        let container = NSTextContainer(size: CGSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
-        container.widthTracksTextView = true
-        layout.addTextContainer(container)
-        super.init(frame: .zero, textContainer: container)
-        registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (self: Self, _) in
-            self.copyButtons.forEach { $0.setNeedsUpdateConfiguration() }
-            self.setNeedsLayout()
-        }
-    }
-
-    required init?(coder: NSCoder) { fatalError() }
-
-    override var attributedText: NSAttributedString! {
-        didSet { setNeedsLayout() }
-    }
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        placeCopyButtons()
-    }
-
-    /// For a reused cell: no button still says "Copied".
-    func resetCopied() {
-        copiedReset?.cancel()
-        copied = nil
-        for button in copyButtons { style(button, copied: false) }
-    }
-
-    /// The character ranges of the code blocks' first lines, in order.
-    private var codeHeaders: [NSRange] {
-        var headers: [NSRange] = []
-        textStorage.enumerateAttribute(.lanternCode, in: NSRange(location: 0, length: textStorage.length)) { value, range, _ in
-            if value != nil { headers.append(range) }
-        }
-        return headers
-    }
-
-    private func placeCopyButtons() {
-        let headers = codeHeaders
-        while copyButtons.count < headers.count { copyButtons.append(makeCopyButton(index: copyButtons.count)) }
-        for (i, button) in copyButtons.enumerated() {
-            button.isHidden = i >= headers.count
-            guard i < headers.count else { continue }
-            let glyph = layoutManager.glyphIndexForCharacter(at: headers[i].location)
-            let line = layoutManager.lineFragmentUsedRect(forGlyphAt: glyph, effectiveRange: nil)
-            let size = button.intrinsicContentSize
-            button.frame = CGRect(
-                x: bounds.width - Markdown.blockInset - size.width,
-                y: textContainerInset.top + line.midY - size.height / 2,
-                width: size.width, height: size.height
-            ).integral
-        }
-        // The text view is one accessibility element, so VoiceOver can't reach the buttons inside it.
-        let actions = headers.indices.map { i in
-            UIAccessibilityCustomAction(name: headers.count == 1 ? "Copy code" : "Copy code block \(i + 1)") { [weak self] _ in
-                self?.copyCode(i)
-                return true
-            }
-        }
-        if accessibilityCustomActions?.count != actions.count { accessibilityCustomActions = actions }
-    }
-
-    private func makeCopyButton(index: Int) -> HitButton {
-        let button = HitButton(configuration: .plain())
-        button.isPointerInteractionEnabled = true
-        button.showsHover()
-        style(button, copied: false)
-        button.addAction(UIAction { [weak self] _ in self?.copyCode(index) }, for: .primaryActionTriggered)
-        addSubview(button)
-        return button
-    }
-
-    private func style(_ button: UIButton, copied: Bool) {
-        var config = UIButton.Configuration.plain()
-        config.title = copied ? "Copied" : "Copy"
-        config.image = UIImage(systemName: copied ? "checkmark" : "doc.on.doc")
-        config.imagePadding = 4
-        config.contentInsets = NSDirectionalEdgeInsets(top: 2, leading: 6, bottom: 2, trailing: 6)
-        config.baseForegroundColor = copied ? .tintColor : .secondaryLabel
-        config.preferredSymbolConfigurationForImage = .init(textStyle: .caption1, scale: .small)
-        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
-            var attributes = attributes
-            attributes.font = UIFont.preferredFont(forTextStyle: .caption1).bold()
-            return attributes
-        }
-        button.configuration = config
-        button.accessibilityLabel = copied ? "Copied" : "Copy code"
-    }
-
-    private func copyCode(_ index: Int) {
-        let headers = codeHeaders
-        guard headers.indices.contains(index),
-              let code = textStorage.attribute(.lanternCode, at: headers[index].location, effectiveRange: nil) as? String
-        else { return }
-        UIPasteboard.general.string = code
-        UIAccessibility.post(notification: .announcement, argument: "Code copied")
-        if let old = copied, copyButtons.indices.contains(old) { style(copyButtons[old], copied: false) }
-        copied = index
-        style(copyButtons[index], copied: true)
-        setNeedsLayout()  // "Copied" is wider than "Copy"
-        copiedReset?.cancel()
-        copiedReset = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(1.5))
-            guard !Task.isCancelled, let self else { return }
-            resetCopied()
-            setNeedsLayout()
-        }
-    }
 }
 
 final class UserCell: UICollectionViewCell {
@@ -164,7 +23,7 @@ final class UserCell: UICollectionViewCell {
         contentView.directionalLayoutMargins.leading = 0
         contentView.directionalLayoutMargins.trailing = 0  // the section's readable-width insets are the margins
         bubble.backgroundColor = .userBubble
-        bubble.layer.cornerRadius = 18
+        bubble.layer.cornerRadius = 20
         bubble.layer.cornerCurve = .continuous
         bubble.translatesAutoresizingMaskIntoConstraints = false
         // The bubble takes the touches, so long-press and right-click open the message's menu.
@@ -175,7 +34,7 @@ final class UserCell: UICollectionViewCell {
         // The date note the model was given, shown small above the bubble.
         dateLabel.font = .preferredFont(forTextStyle: .caption2)
         dateLabel.adjustsFontForContentSizeCategory = true
-        dateLabel.textColor = .secondaryLabel  // tertiary is under 3:1 in dark mode
+        dateLabel.textColor = .quietLabel  // tertiary is under 3:1 in dark mode
         dateLabel.textAlignment = .right
         let content = UIStackView(arrangedSubviews: [files, textView])
         content.axis = .vertical
@@ -197,8 +56,8 @@ final class UserCell: UICollectionViewCell {
             bubble.leadingAnchor.constraint(greaterThanOrEqualTo: contentView.layoutMarginsGuide.leadingAnchor, constant: 48),
             content.topAnchor.constraint(equalTo: bubble.topAnchor, constant: 10),
             content.bottomAnchor.constraint(equalTo: bubble.bottomAnchor, constant: -10),
-            content.leadingAnchor.constraint(equalTo: bubble.leadingAnchor, constant: 14),
-            content.trailingAnchor.constraint(equalTo: bubble.trailingAnchor, constant: -14),
+            content.leadingAnchor.constraint(equalTo: bubble.leadingAnchor, constant: 16),
+            content.trailingAnchor.constraint(equalTo: bubble.trailingAnchor, constant: -16),
         ])
         isAccessibilityElement = true
         accessibilityTraits = .staticText
@@ -236,6 +95,8 @@ struct AssistantContent {
     var live: LiveReply?
     var status: ReplyStatus?
     var thinkingExpanded = false
+    /// The chat's last answer, with nothing else being written: Try Again is offered.
+    var canRetry = false
     /// Buttons under an error: Retry, Download, Check the Mac.
     var errorActions: [UIAction] = []
 }
@@ -246,33 +107,39 @@ final class AssistantCell: UICollectionViewCell, UITextViewDelegate {
     private let progress = UIProgressView(progressViewStyle: .default)
     private let thoughtTail = UILabel()
     private let thinkingButton = UIButton(configuration: .plain())
-    private let thinkingText = makeTextView(style: .callout, color: .secondaryLabel)
+    private let thinkingText = makeTextView(style: .callout, color: .quietLabel)
     /// The thought process, set off from the answer by a bar down its leading edge.
     private let thinkingBox = UIView()
-    /// "Searched for “…”", "Searched your library for “…”": its menu lists each search's sources
-    /// (web pages open in the browser) and each library lookup's articles.
+    /// "Searched for “…”", "Searched your library for “…”": its menu lists each search's sources,
+    /// which open in the browser, or for the library in the article reader. A reply that only read
+    /// articles doesn't have it: they're `sources`, under the answer.
     private let searchButton = UIButton(configuration: .plain())
     private var renderedSearches: ([WebSearch], [LibraryLookup])?
-    private let answer = styled(AnswerTextView(), style: .body, color: .label)
+    private let answer = AnswerView()
+    /// The library articles the answer was written from, a card each.
+    private let sources = UIStackView()
     private let errorLabel = UILabel()
     private let errorRow = UIStackView()
     private let footnote = UILabel()
     private let previousButton = HitButton(configuration: .plain())
     private let nextButton = HitButton(configuration: .plain())
     private let versionLabel = UILabel()
+    private let copyButton = HitButton(configuration: .plain())
+    /// Try Again, on the chat's last answer.
+    private let retryButton = HitButton(configuration: .plain())
     private let moreButton = HitButton(configuration: .plain())
     /// Opens the comparison, on an answer that has one.
     private let compareButton = HitButton(configuration: .plain())
     private lazy var statusRow = UIStackView(arrangedSubviews: [glow, status])
     private lazy var versionRow = HitStackView(arrangedSubviews: [previousButton, versionLabel, nextButton])
-    private lazy var footerButtons = HitStackView(arrangedSubviews: [compareButton, moreButton])
+    private lazy var footerButtons = HitStackView(arrangedSubviews: [compareButton, copyButton, retryButton, moreButton])
     /// Keeps the buttons at the trailing edge while the footnote is on its own line below.
     private let footerSpacer = UIView()
     /// One row, or at accessibility text sizes a column (pager, then footnote, then buttons), so the
     /// footnote never gets squeezed down to a sliver beside 44 pt buttons.
     private lazy var footerRow = UIStackView(arrangedSubviews: [versionRow, footnote, footerSpacer, footerButtons])
     private lazy var body = UIStackView(arrangedSubviews: [
-        statusRow, progress, thoughtTail, thinkingButton, thinkingBox, searchButton, answer, errorLabel, errorRow, footerRow,
+        statusRow, progress, thoughtTail, thinkingButton, thinkingBox, searchButton, answer, sources, errorLabel, errorRow, footerRow,
     ])
     /// The footnote moves under the row when beside the pager and buttons it would take more than two lines.
     private var footnoteBelow = false
@@ -281,6 +148,8 @@ final class AssistantCell: UICollectionViewCell, UITextViewDelegate {
     /// -1 for the previous answer to this question, +1 for the next.
     var onSwitchVersion: ((Int) -> Void)?
     var onCompare: (() -> Void)?
+    var onRetry: (() -> Void)?
+    var onOpenArticle: ((ArticleRequest) -> Void)?
     /// The message's actions, built when a menu opens so they're never stale.
     var menuItems: (() -> [UIMenuElement])?
 
@@ -296,7 +165,7 @@ final class AssistantCell: UICollectionViewCell, UITextViewDelegate {
         contentView.directionalLayoutMargins.trailing = 0  // the section's readable-width insets are the margins
 
         status.font = .preferredFont(forTextStyle: .callout)
-        status.textColor = .secondaryLabel
+        status.textColor = .quietLabel
         status.adjustsFontForContentSizeCategory = true
         status.numberOfLines = 0
         statusRow.spacing = 8
@@ -308,7 +177,7 @@ final class AssistantCell: UICollectionViewCell, UITextViewDelegate {
 
         thoughtTail.font = .preferredFont(forTextStyle: .footnote)
         thoughtTail.adjustsFontForContentSizeCategory = true
-        thoughtTail.textColor = .secondaryLabel  // tertiary is too faint for text read while it streams
+        thoughtTail.textColor = .quietLabel  // tertiary is too faint for text read while it streams
         thoughtTail.numberOfLines = 2
         thoughtTail.accessibilityLabel = "Latest thought"
 
@@ -316,7 +185,7 @@ final class AssistantCell: UICollectionViewCell, UITextViewDelegate {
         config.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0)
         config.imagePlacement = .trailing
         config.imagePadding = 4
-        config.baseForegroundColor = .secondaryLabel
+        config.baseForegroundColor = .quietLabel
         config.preferredSymbolConfigurationForImage = .init(textStyle: .caption1)
         thinkingButton.configuration = config
         thinkingButton.contentHorizontalAlignment = .leading
@@ -354,19 +223,28 @@ final class AssistantCell: UICollectionViewCell, UITextViewDelegate {
             thinkingText.bottomAnchor.constraint(equalTo: thinkingBox.bottomAnchor),
         ])
 
-        answer.delegate = self
+        answer.textDelegate = self
+        thinkingText.delegate = self
+        sources.axis = .vertical
+        sources.alignment = .leading
+        sources.spacing = 8
 
         footnote.font = .preferredFont(forTextStyle: .caption2)
-        footnote.textColor = .secondaryLabel  // tertiary is under 3:1 in dark mode
+        footnote.textColor = .quietLabel  // tertiary is under 3:1 in dark mode
         footnote.adjustsFontForContentSizeCategory = true
         footnote.numberOfLines = 0
 
-        for (button, symbol, label) in [(moreButton, "ellipsis.circle", "More"),
+        for (button, symbol, label) in [(copyButton, "square.on.square", "Copy"),
+                                        (retryButton, "arrow.clockwise", "Try Again"),
+                                        (moreButton, "ellipsis", "More"),
                                         (previousButton, "chevron.left", "Previous answer"),
                                         (nextButton, "chevron.right", "Next answer")] {
             button.configuration?.image = UIImage(systemName: symbol)
             button.configuration?.contentInsets = .zero
-            button.configuration?.preferredSymbolConfigurationForImage = .init(textStyle: .footnote)
+            // Grows with the text, but not past its 44 pt target.
+            button.configuration?.preferredSymbolConfigurationForImage = .init(font: UIFontMetrics(forTextStyle: .footnote)
+                .scaledFont(for: .systemFont(ofSize: Device.isMac ? 11 : 13), maximumPointSize: 24))
+            button.configuration?.baseForegroundColor = .quietLabel
             button.isPointerInteractionEnabled = true
             button.accessibilityLabel = label
             button.setContentHuggingPriority(.required, for: .horizontal)
@@ -375,17 +253,21 @@ final class AssistantCell: UICollectionViewCell, UITextViewDelegate {
             button.heightAnchor.constraint(greaterThanOrEqualToConstant: minimumTarget).isActive = true
             button.showsHover()
         }
-        // Narrow frames so the pager and ⋯ sit compactly, each with a 44 × 44 pt touch area that
-        // reaches into the space beside it but never into a neighbour's: ‹ covers 0–44 (over the
-        // start of "1/2"), › starts after the label and reaches into the gap before the footnote,
-        // ⋯ reaches back into the 12 pt gap before it.
+        // The pager's frames are narrow, each with a 44 pt touch area that reaches into the space
+        // beside it but never into a neighbour's: ‹ covers 0–44 (over the start of "1/2"), › starts
+        // after the label and reaches into the gap before the footnote.
         for button in [previousButton, nextButton] {
             button.widthAnchor.constraint(equalToConstant: 24).isActive = true
         }
         previousButton.hitOutsets = UIEdgeInsets(top: 0, left: 0, bottom: 0, right: 20)
         nextButton.hitOutsets = UIEdgeInsets(top: 0, left: 4, bottom: 0, right: 16)
-        moreButton.widthAnchor.constraint(equalToConstant: 32).isActive = true
-        moreButton.hitOutsets = UIEdgeInsets(top: 0, left: 12, bottom: 0, right: 0)
+        for button in [copyButton, retryButton, moreButton] {
+            button.widthAnchor.constraint(equalToConstant: Device.isMac ? 30 : 44).isActive = true
+        }
+        copyButton.toolTip = Device.isMac ? "Copy" : nil
+        retryButton.toolTip = Device.isMac ? "Try Again" : nil
+        copyButton.addAction(UIAction { [weak self] _ in self?.copyAnswer() }, for: .primaryActionTriggered)
+        retryButton.addAction(UIAction { [weak self] _ in self?.onRetry?() }, for: .primaryActionTriggered)
         moreButton.showsMenuAsPrimaryAction = true
         moreButton.menu = UIMenu(children: [UIDeferredMenuElement.uncached { [weak self] done in
             done(self?.menuItems?() ?? [])
@@ -400,8 +282,8 @@ final class AssistantCell: UICollectionViewCell, UITextViewDelegate {
         // highlighted, and a plain button fades its symbol for that, to nothing on the Mac.
         moreButton.configurationUpdateHandler = { button in
             guard var config = button.configuration else { return }
-            config.image = UIImage(systemName: "ellipsis.circle")
-            config.imageColorTransformer = UIConfigurationColorTransformer { [weak button] color in button?.tintColor ?? color }
+            config.image = UIImage(systemName: "ellipsis")
+            config.imageColorTransformer = UIConfigurationColorTransformer { _ in .quietLabel }
             button.configuration = config
         }
         var compare = UIButton.Configuration.plain()
@@ -409,7 +291,7 @@ final class AssistantCell: UICollectionViewCell, UITextViewDelegate {
         compare.image = UIImage(systemName: "rectangle.split.2x1")
         compare.imagePadding = 4
         compare.contentInsets = .zero
-        compare.baseForegroundColor = .secondaryLabel
+        compare.baseForegroundColor = .quietLabel
         compare.preferredSymbolConfigurationForImage = .init(textStyle: .caption1, scale: .small)
         compare.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
             var attributes = attributes
@@ -419,6 +301,11 @@ final class AssistantCell: UICollectionViewCell, UITextViewDelegate {
         compareButton.configuration = compare
         compareButton.isPointerInteractionEnabled = true
         if Device.isMac { compareButton.configuration?.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 6, bottom: 4, trailing: 6) }
+        // On iPhone the row also holds the pager, the model and three buttons: the symbol alone.
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            compareButton.configuration?.title = nil
+            compareButton.configuration?.preferredSymbolConfigurationForImage = .init(textStyle: .footnote)
+        }
         compareButton.showsHover()
         compareButton.accessibilityLabel = "Compare answers"
         compareButton.setContentHuggingPriority(.required, for: .horizontal)
@@ -433,12 +320,17 @@ final class AssistantCell: UICollectionViewCell, UITextViewDelegate {
         nextButton.addAction(UIAction { [weak self] _ in self?.onSwitchVersion?(1) }, for: .primaryActionTriggered)
         versionLabel.font = .monospacedDigitSystemFont(
             ofSize: UIFont.preferredFont(forTextStyle: .caption1).pointSize, weight: .regular)
-        versionLabel.textColor = .secondaryLabel
+        versionLabel.textColor = .quietLabel
         versionLabel.setContentHuggingPriority(.required, for: .horizontal)
         versionLabel.setContentCompressionResistancePriority(.required, for: .horizontal)  // or the footnote squeezes "1/2" out
         versionRow.spacing = 4
         versionRow.alignment = .center
-        footerButtons.spacing = 12
+        footerButtons.spacing = Device.isMac ? 2 : 0
+        footerButtons.setCustomSpacing(8, after: compareButton)
+        // On the Mac a plain button's symbol takes the tint, not its foreground colour.
+        for button in [thinkingButton, searchButton, previousButton, nextButton, compareButton, copyButton, retryButton] {
+            button.tintColor = .quietLabel
+        }
         footerButtons.alignment = .center
         footerSpacer.isHidden = true
         for row in [versionRow, footerButtons] {
@@ -460,8 +352,10 @@ final class AssistantCell: UICollectionViewCell, UITextViewDelegate {
         stack.spacing = 8
         stack.alignment = .fill
         stack.setCustomSpacing(4, after: statusRow)
-        stack.setCustomSpacing(2, after: thinkingButton)
+        stack.setCustomSpacing(Device.isMac ? 8 : 2, after: thinkingButton)
         stack.setCustomSpacing(14, after: thinkingBox)
+        stack.setCustomSpacing(14, after: answer)
+        stack.setCustomSpacing(4, after: sources)
         stack.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(stack)
         NSLayoutConstraint.activate([
@@ -537,7 +431,9 @@ final class AssistantCell: UICollectionViewCell, UITextViewDelegate {
         super.prepareForReuse()
         renderedKey = nil
         renderedSearches = nil
-        answer.resetCopied()
+        answer.reset()
+        copied?.cancel()
+        showCopied(false)
     }
 
     func configure(_ content: AssistantContent) {
@@ -545,8 +441,6 @@ final class AssistantCell: UICollectionViewCell, UITextViewDelegate {
         let live = content.live
         let thinking = live?.thinking ?? message.thinking
         text = live?.text ?? message.content
-        #if DEBUG
-        #endif
 
         // While it's being written: the glow, what it's doing and for how long, and progress.
         let statusText = content.status?.text ?? (message.finished ? nil : "Interrupted: Lantern closed before this finished.")
@@ -582,11 +476,7 @@ final class AssistantCell: UICollectionViewCell, UITextViewDelegate {
         let before = renderedKey
         renderAnswer()
         if live != nil, renderedKey != before { glow.flicker() }
-        if live != nil {
-            answer.accessibilityTraits.insert(.updatesFrequently)
-        } else {
-            answer.accessibilityTraits.remove(.updatesFrequently)
-        }
+        answer.isUpdating = live != nil
 
         errorLabel.isHidden = message.error == nil
         errorLabel.text = message.error
@@ -622,19 +512,29 @@ final class AssistantCell: UICollectionViewCell, UITextViewDelegate {
         nextButton.accessibilityValue = previousButton.accessibilityValue
 
         compareButton.isHidden = message.comparison == nil || live != nil
-        moreButton.isHidden = live != nil
+        copyButton.isHidden = text.isEmpty
+        retryButton.isHidden = !content.canRetry
         footerRow.isHidden = live != nil
         footnote.isHidden = live != nil  // also when it's below the row
         placeFootnote(width: body.bounds.width)
     }
 
-    /// One line for the searches and library lookups the model ran, with their sources in its
-    /// menu: a section per search or lookup, a row per page or article (its site or source
-    /// underneath), or why it failed.
+    /// The articles the model read as cards under the answer, and one line over it for its web
+    /// searches and for library lookups that read nothing: the sources are in its menu, a section
+    /// per search or lookup, a row per page or article, or why it failed.
     private func showSearches(_ searches: [WebSearch], lookups: [LibraryLookup]) {
-        searchButton.isHidden = searches.isEmpty && lookups.isEmpty
         if let rendered = renderedSearches, rendered.0 == searches, rendered.1 == lookups { return }
         renderedSearches = (searches, lookups)
+        let read = Self.articlesRead(lookups)
+        sources.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        for article in read {
+            let request = ArticleRequest(read: article)
+            sources.addArrangedSubview(SourceCard(request) { [weak self] in self?.onOpenArticle?(request) })
+        }
+        sources.isHidden = read.isEmpty
+        // With cards, the line is only the web's.
+        let lookups = read.isEmpty ? lookups : []
+        searchButton.isHidden = searches.isEmpty && lookups.isEmpty
         guard !searchButton.isHidden else { return }
         let title = Self.searchTitle(searches, lookups: lookups)
         let failed = searches.allSatisfy { $0.error != nil } && lookups.allSatisfy { $0.error != nil }
@@ -658,7 +558,7 @@ final class AssistantCell: UICollectionViewCell, UITextViewDelegate {
                 [UIAction(title: "No results", attributes: .disabled) { _ in }]
             } else {
                 search.results.compactMap { result in
-                    guard let url = URL(string: result.url) else { return nil }
+                    guard let url = URL(string: result.url), Markdown.opens(url) else { return nil }
                     let site = url.host()?.replacingOccurrences(of: "www.", with: "") ?? result.url
                     return UIAction(title: result.title, subtitle: result.published.map { "\(site) · \($0)" } ?? site, image: UIImage(systemName: "safari")) { _ in
                         UIApplication.shared.open(url)
@@ -667,13 +567,12 @@ final class AssistantCell: UICollectionViewCell, UITextViewDelegate {
             }
             return UIMenu(title: "“\(search.query)”", options: .displayInline, children: rows)
         }
-        searchButton.menu = UIMenu(children: web + Self.libraryMenu(lookups))
+        searchButton.menu = UIMenu(children: web + Self.libraryMenu(lookups) { [weak self] in self?.onOpenArticle?($0) })
     }
 
-    /// The line's words. The web: "Searched for “…”", "Searched the web 3 times". The library: the
-    /// article read, "Read “Frostbite” in MDWiki Medical Encyclopedia", or "Read 2 articles"; with
-    /// nothing read, "Searched your library for “…”". Both: "Searched the web and your library".
-    /// Or that it couldn't.
+    /// The line's words. The web: "Searched for “…”", "Searched the web 3 times". The library, with
+    /// nothing read: "Searched your library for “…”". Both: "Searched the web and your library". Or
+    /// that it couldn't.
     static func searchTitle(_ searches: [WebSearch], lookups: [LibraryLookup]) -> String {
         let failed = searches.allSatisfy { $0.error != nil } && lookups.allSatisfy { $0.error != nil }
         if lookups.isEmpty {
@@ -683,12 +582,6 @@ final class AssistantCell: UICollectionViewCell, UITextViewDelegate {
         }
         guard searches.isEmpty else { return failed ? "Couldn't search" : "Searched the web and your library" }
         if failed { return "Couldn't search your library" }
-        let read = articlesRead(lookups)
-        if read.count == 1, let article = read.first {
-            let title = article.title ?? article.id ?? "an article"
-            return article.sourceTitle.map { "Read “\(title)” in \($0)" } ?? "Read “\(title)”"
-        }
-        if read.count > 1 { return "Read \(read.count) articles" }
         let searched = lookups.filter(\.isSearch)
         switch searched.count {
         case 1: return "Searched your library for “\(searched[0].query ?? "")”"
@@ -697,47 +590,50 @@ final class AssistantCell: UICollectionViewCell, UITextViewDelegate {
         }
     }
 
-    /// The articles a reply read, each once (two sections of one article are one article).
-    private static func articlesRead(_ lookups: [LibraryLookup]) -> [LibraryLookup] {
+    /// The articles a reply read, each once (two sections of one article are one article; the same
+    /// title in two of the library's sources is two).
+    static func articlesRead(_ lookups: [LibraryLookup]) -> [LibraryLookup] {
         var seen: Set<String> = []
-        return lookups.filter { $0.isRead && $0.error == nil && seen.insert(($0.title ?? $0.id ?? "").lowercased()).inserted }
+        return lookups.filter { $0.isRead && $0.error == nil && seen.insert($0.id ?? $0.title ?? "").inserted }
     }
 
-    /// The library's part of the menu: what was read, then what the searches also found (each
-    /// article once), with each one's source under it. Plain rows: an article opens nowhere.
-    private static func libraryMenu(_ lookups: [LibraryLookup]) -> [UIMenuElement] {
+    /// What the library searches found and the reply didn't read, each article once, opening in the
+    /// reader; and what failed.
+    static func libraryMenu(_ lookups: [LibraryLookup], open: @escaping (ArticleRequest) -> Void) -> [UIMenuElement] {
         guard !lookups.isEmpty else { return [] }
-        let book = UIImage(systemName: "book.closed")
-        func row(_ title: String, _ subtitle: String?, image: UIImage? = book) -> UIAction {
-            UIAction(title: title, subtitle: subtitle, image: image, attributes: .disabled) { _ in }
-        }
-        var read: [UIMenuElement] = []
-        var shown: Set<String> = []
-        for lookup in lookups where lookup.isRead {
-            let name = lookup.title ?? lookup.id ?? "Article"
+        let warning = UIImage(systemName: "exclamationmark.triangle")
+        var shown = Set(articlesRead(lookups).map { $0.id ?? $0.title ?? "" })
+        var rows: [UIMenuElement] = []
+        for lookup in lookups {
             if let error = lookup.error {
-                read.append(row(name, error, image: UIImage(systemName: "exclamationmark.triangle")))
-            } else if shown.insert(name.lowercased()).inserted {
-                read.append(row(name, lookup.sourceTitle))
+                let what = lookup.isSearch ? "Couldn't search for “\(lookup.query ?? "")”" : lookup.title ?? lookup.id ?? "Article"
+                rows.append(UIAction(title: what, subtitle: error, image: warning, attributes: .disabled) { _ in })
+            }
+            for result in lookup.results where shown.insert(result.id).inserted {
+                rows.append(UIAction(title: result.title, subtitle: result.source, image: UIImage(systemName: "book.closed")) { _ in
+                    open(ArticleRequest(id: result.id, title: result.title, source: result.source))
+                })
             }
         }
-        var found: [UIMenuElement] = []
-        for lookup in lookups where lookup.isSearch {
-            if let error = lookup.error {
-                found.append(row("Couldn't search for “\(lookup.query ?? "")”", error, image: UIImage(systemName: "exclamationmark.triangle")))
-                continue
-            }
-            for result in lookup.results where shown.insert(result.title.lowercased()).inserted {
-                found.append(row(result.title, result.source))
-            }
+        if rows.isEmpty, shown.isEmpty { rows = [UIAction(title: "Nothing matched", attributes: .disabled) { _ in }] }
+        return rows.isEmpty ? [] : [UIMenu(title: shown.isEmpty ? "" : "Found in Your Library", options: .displayInline, children: rows)]
+    }
+
+    private var copied: Task<Void, Never>?
+
+    private func showCopied(_ done: Bool) {
+        copyButton.configuration?.image = UIImage(systemName: done ? "checkmark" : "square.on.square")
+    }
+
+    private func copyAnswer() {
+        UIPasteboard.general.string = text
+        UIAccessibility.post(notification: .announcement, argument: "Copied")
+        showCopied(true)
+        copied?.cancel()
+        copied = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1.5))
+            if !Task.isCancelled { self?.showCopied(false) }
         }
-        if read.isEmpty && found.isEmpty { found = [row("Nothing matched", nil, image: nil)] }
-        var sections: [UIMenuElement] = []
-        if !read.isEmpty { sections.append(UIMenu(title: "Read", options: .displayInline, children: read)) }
-        if !found.isEmpty {
-            sections.append(UIMenu(title: read.isEmpty ? "Found in Your Library" : "Also Found", options: .displayInline, children: found))
-        }
-        return sections
     }
 
     /// The last line or two of the thought stream, for under the status while it thinks.
@@ -753,16 +649,102 @@ final class AssistantCell: UICollectionViewCell, UITextViewDelegate {
         let key = "\(traitCollection.preferredContentSizeCategory.rawValue)|\(text)"
         guard key != renderedKey else { return }
         renderedKey = key
-        answer.attributedText = Markdown.render(text, traits: traitCollection)
+        answer.show(Markdown.render(text, traits: traitCollection))
+    }
+
+    // MARK: - Links
+
+    /// Only links that open a page, a message or a call (`Markdown.opens`), or that the system
+    /// found itself (an address): the text views detect any scheme written out in the text.
+    static func allows(_ item: UITextItem) -> Bool {
+        guard case .link(let url) = item.content else { return true }
+        return Markdown.opens(url) || url.scheme == "x-apple-data-detectors"
+    }
+
+    func textView(_ textView: UITextView, primaryActionFor textItem: UITextItem, defaultAction: UIAction) -> UIAction? {
+        Self.allows(textItem) ? defaultAction : nil
+    }
+
+    func textView(_ textView: UITextView, menuConfigurationFor textItem: UITextItem, defaultMenu: UIMenu) -> UITextItem.MenuConfiguration? {
+        Self.allows(textItem) ? .init(menu: defaultMenu) : nil
     }
 
     // MARK: - The answer's own actions in its text menu
 
     /// Long-press or right-click on the answer's text selects it; its menu gets the answer's actions too.
     func textView(_ textView: UITextView, editMenuForTextIn range: NSRange, suggestedActions: [UIMenuElement]) -> UIMenu? {
-        let extra = menuItems?() ?? []
+        let extra = textView === thinkingText ? [] : menuItems?() ?? []
         guard !extra.isEmpty else { return nil }
         return UIMenu(children: suggestedActions + [UIMenu(title: "Answer", options: .displayInline, children: extra)])
+    }
+}
+
+/// A library article an answer was written from: a book, its title and where it's from. Opens the
+/// article beside the chat (`ArticleReader`).
+final class SourceCard: UIButton {
+    init(_ article: ArticleRequest, open: @escaping () -> Void) {
+        super.init(frame: .zero)
+        var config = UIButton.Configuration.plain()
+        config.background.backgroundColor = .card
+        config.background.cornerRadius = 14
+        config.image = Self.book(traitCollection)
+        config.imagePadding = 10
+        config.title = article.title
+        config.subtitle = article.place
+        config.titleAlignment = .leading
+        config.titlePadding = 1
+        config.titleLineBreakMode = .byTruncatingTail
+        config.subtitleLineBreakMode = .byTruncatingTail
+        config.baseForegroundColor = .label
+        config.contentInsets = NSDirectionalEdgeInsets(top: 9, leading: 9, bottom: 9, trailing: 38)
+        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
+            var attributes = attributes
+            attributes.font = UIFont.preferredFont(forTextStyle: .subheadline).bold()
+            return attributes
+        }
+        config.subtitleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
+            var attributes = attributes
+            attributes.font = .preferredFont(forTextStyle: .footnote)
+            attributes.uiKit.foregroundColor = .quietLabel
+            return attributes
+        }
+        configuration = config
+        configurationUpdateHandler = { button in
+            button.configuration?.background.backgroundColor = button.isHighlighted ? .tertiarySystemFill : .card
+            button.configuration?.image = Self.book(button.traitCollection)  // called when they change, too
+        }
+        isPointerInteractionEnabled = true
+        #if targetEnvironment(macCatalyst)
+        preferredBehavioralStyle = .pad
+        #endif
+        addAction(UIAction { _ in open() }, for: .primaryActionTriggered)
+        accessibilityLabel = "\(article.title), \(article.place)"
+        accessibilityHint = "Opens the article"
+
+        let chevron = UIImageView(image: UIImage(systemName: "chevron.right", withConfiguration: UIImage.SymbolConfiguration(textStyle: .caption1).applying(UIImage.SymbolConfiguration(weight: .semibold))))
+        chevron.tintColor = .quietLabel
+        chevron.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(chevron)
+        NSLayoutConstraint.activate([
+            chevron.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
+            chevron.centerYAnchor.constraint(equalTo: centerYAnchor),
+            widthAnchor.constraint(lessThanOrEqualToConstant: 440),
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    /// A dark book on an amber square.
+    private static func book(_ traits: UITraitCollection) -> UIImage {
+        let size = CGSize(width: 32, height: 32)
+        return UIGraphicsImageRenderer(size: size).image { _ in
+            GlowView.amber.resolvedColor(with: traits).setFill()
+            UIBezierPath(roundedRect: CGRect(origin: .zero, size: size), cornerRadius: 8).fill()
+            let glyph = UIImage(systemName: "book", withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold))?
+                .withTintColor(.black, renderingMode: .alwaysOriginal)
+            guard let glyph else { return }
+            glyph.draw(at: CGPoint(x: (size.width - glyph.size.width) / 2, y: (size.height - glyph.size.height) / 2))
+        }
     }
 }
 
@@ -817,20 +799,3 @@ final class HitStackView: UIStackView {
         }
     }
 }
-
-extension UIColor {
-    /// The question's bubble: a warm tint of the amber, fixed rather than the tint colour at 15%,
-    /// which was a muddy brown on black in dark mode and went grey while a sheet dimmed the tint.
-    static let userBubble = UIColor { traits in
-        let high = traits.accessibilityContrast == .high
-        return traits.userInterfaceStyle == .dark
-            ? UIColor(rgb: high ? 0x4D3821 : 0x3B2A17)
-            : UIColor(rgb: high ? 0xF9DDBA : 0xFDEFDF)
-    }
-
-    convenience init(rgb: UInt32) {
-        self.init(red: CGFloat((rgb >> 16) & 0xFF) / 255, green: CGFloat((rgb >> 8) & 0xFF) / 255,
-                  blue: CGFloat(rgb & 0xFF) / 255, alpha: 1)
-    }
-}
-

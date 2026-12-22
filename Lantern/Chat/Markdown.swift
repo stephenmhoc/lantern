@@ -3,9 +3,9 @@
 import UIKit
 
 extension NSAttributedString.Key {
-    /// Marks a code block or table, so `BlockLayoutManager` can draw one even background behind it.
+    /// Marks a table, so `BlockLayoutManager` can draw one even background behind it.
     nonisolated static let lanternBlock = NSAttributedString.Key("LanternBlock")
-    /// On a code block's first line (its language): the code its Copy button copies.
+    /// A code block, all of it: its `CodeBlock`. `AnswerView` gives each a view of its own.
     nonisolated static let lanternCode = NSAttributedString.Key("LanternCode")
     /// A block quote, drawn with a bar down its leading edge.
     nonisolated static let lanternQuote = NSAttributedString.Key("LanternQuote")
@@ -15,17 +15,52 @@ extension NSAttributedString.Key {
     nonisolated static let lanternTableHeader = NSAttributedString.Key("LanternTableHeader")
 }
 
+/// What a code block is, on its text as `.lanternCode`. An object, one per block, so two blocks one
+/// after the other stay two.
+nonisolated final class CodeBlock: NSObject {
+    /// As the model wrote it after the fence: "swift". Nil without one.
+    let language: String?
+    /// What Copy copies.
+    let code: String
+
+    init(language: String?, code: String) {
+        self.language = language
+        self.code = code
+    }
+
+    /// The language as people write it: "Swift", "JavaScript", "JSON".
+    var title: String {
+        guard let language, !language.isEmpty else { return "Code" }
+        let names = ["js": "JavaScript", "javascript": "JavaScript", "ts": "TypeScript", "typescript": "TypeScript",
+                     "py": "Python", "sh": "Shell", "zsh": "Shell", "bash": "Bash", "cpp": "C++", "c++": "C++",
+                     "cs": "C#", "csharp": "C#", "objc": "Objective-C", "objective-c": "Objective-C", "md": "Markdown",
+                     "yml": "YAML", "rb": "Ruby", "rs": "Rust", "kt": "Kotlin", "golang": "Go", "tex": "TeX", "latex": "LaTeX",
+                     "php": "PHP", "plaintext": "Text", "txt": "Text"]
+        let key = language.lowercased()
+        if let name = names[key] { return name }
+        if ["json", "html", "css", "scss", "sql", "xml", "yaml", "toml", "csv", "ini", "svg"].contains(key) { return key.uppercased() }
+        return language.prefix(1).uppercased() + language.dropFirst()
+    }
+}
+
 /// Renders a model's Markdown (headings, lists, code, tables, quotes, emphasis, links) for a
 /// UITextView. Foundation parses it; this turns the parsed block and inline intents into fonts and
 /// paragraph styles. Cheap enough to redo on every streaming tick: a long answer parses in a
 /// millisecond or two. An unclosed code fence mid-stream parses as a code block running to the end,
 /// so a half-written block already looks like one.
 enum Markdown {
-    /// How far code blocks' and tables' text sits inside their background.
+    /// How far a table's text sits inside its background.
     nonisolated static let blockInset: CGFloat = 12
     /// How far each level of a list is indented.
     private static let listIndent: CGFloat = 24
     private static let paragraphGap: CGFloat = 10
+
+    /// The links an answer may open: web pages, mail and phone numbers. A model's answer, or a page
+    /// it read, can hold any link at all, and another app's (or Lantern's own `lantern://pair`)
+    /// would act on a tap that looked like opening a page.
+    nonisolated static func opens(_ url: URL) -> Bool {
+        ["http", "https", "mailto", "tel"].contains(url.scheme?.lowercased() ?? "")
+    }
 
     static func render(_ text: String, color: PlatformColor = .lanternLabel, traits: TextTraits = .current) -> NSAttributedString {
         let body = PlatformFont.lanternStyle(.body, traits)
@@ -57,7 +92,6 @@ enum Markdown {
         var markedItem: Int?
         var markedBlock: PresentationIntent?
         var table: TableBuilder?
-        var codeBlocks = 0
 
         for run in parsed.runs {
             let block = run.presentationIntent
@@ -189,11 +223,7 @@ enum Markdown {
             }
 
             if let hint = codeHint {
-                if startsBlock {
-                    appendCodeHeader(to: out, hint: hint, code: piece, index: codeBlocks, traits: traits)
-                }
-                appendCode(to: out, piece, index: codeBlocks, color: color, traits: traits)
-                codeBlocks += 1
+                appendCode(to: out, piece, language: hint, color: color, traits: traits)
                 previousBlock = block
                 previousQuote = nil
                 previousGroup = .none
@@ -224,7 +254,7 @@ enum Markdown {
                 }
                 if inline.contains(.strikethrough) { attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
             }
-            if let link = run.link { attributes[.link] = link }
+            if let link = run.link, opens(link) { attributes[.link] = link }
             attributes[.font] = font
             attributes[.paragraphStyle] = paragraph
             let start = out.length
@@ -235,7 +265,6 @@ enum Markdown {
             previousGroup = group
         }
         table?.finish(in: out, inset: blockInset)
-        padBlocksAtEdges(out)
         return out
     }
 
@@ -252,7 +281,7 @@ enum Markdown {
 
     /// A text view clips to its text, and a block's background reaches a little past it: give a
     /// block at the very start or end a hairline paragraph to draw into.
-    private static func padBlocksAtEdges(_ out: NSMutableAttributedString) {
+    static func padBlocksAtEdges(_ out: NSMutableAttributedString) {
         guard out.length > 0 else { return }
         let hairline: [NSAttributedString.Key: Any] = [.font: PlatformFont.systemFont(ofSize: 1)]
         if out.attribute(.lanternBlock, at: out.length - 1, effectiveRange: nil) != nil {
@@ -301,51 +330,20 @@ enum Markdown {
         PlatformFont.lanternTextScale(traits)
     }
 
-    private static func blockParagraph(before: CGFloat = 0, after: CGFloat = 0) -> NSMutableParagraphStyle {
-        let p = NSMutableParagraphStyle()
-        p.firstLineHeadIndent = blockInset
-        p.headIndent = blockInset
-        p.tailIndent = -blockInset
-        p.paragraphSpacingBefore = before
-        p.paragraphSpacing = after
-        return p
-    }
-
-    /// The block's first line: its language, if given. `AnswerTextView` puts a Copy button at the
-    /// line's trailing end, which is why the line is there even without a language.
-    private static func appendCodeHeader(
-        to out: NSMutableAttributedString, hint: String?, code: String, index: Int, traits: TextTraits
-    ) {
-        let small = PlatformFont.lanternStyle(.caption1, traits)
-        var trimmed = code
-        if trimmed.hasSuffix("\n") { trimmed.removeLast() }
-        let label = hint.flatMap { $0.isEmpty ? nil : $0 } ?? "\u{200B}"
-        out.append(NSAttributedString(string: label + "\n", attributes: [
-            .font: small, .foregroundColor: PlatformColor.lanternSecondaryLabel, .paragraphStyle: blockParagraph(before: 10, after: 6),
-            .lanternBlock: "code-\(index)", .lanternCode: trimmed,
-        ]))
-    }
-
+    /// A code block, one colour, its lines as written: `CodeBlockView` scrolls the long ones
+    /// sideways rather than wrapping them.
     private static func appendCode(
-        to out: NSMutableAttributedString, _ code: String, index: Int, color: PlatformColor, traits: TextTraits
+        to out: NSMutableAttributedString, _ code: String, language: String?, color: PlatformColor, traits: TextTraits
     ) {
         var code = code
         if code.hasSuffix("\n") { code.removeLast() }
-        let font = codeFont(size: 14, traits: traits)
-        let column = ("0" as NSString).size(withAttributes: [.font: font]).width
-        let lines = code.components(separatedBy: "\n")
-        for (i, line) in lines.enumerated() {
-            let last = i == lines.count - 1
-            // A line too long for the width wraps two columns deeper than its own indentation, so
-            // it reads as one line rather than as the next.
-            let leading = line.prefix { $0 == " " || $0 == "\t" }.reduce(0) { $0 + ($1 == "\t" ? 4 : 1) }
-            let paragraph = blockParagraph(after: last ? 20 : 0)
-            paragraph.headIndent = blockInset + CGFloat(leading + 2) * column
-            paragraph.lineSpacing = 2
-            out.append(NSAttributedString(string: last ? line : line + "\n", attributes: [
-                .font: font, .foregroundColor: color, .lanternBlock: "code-\(index)", .paragraphStyle: paragraph,
-            ]))
-        }
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = 3
+        paragraph.lineBreakMode = .byClipping
+        out.append(NSAttributedString(string: code.isEmpty ? " " : code, attributes: [
+            .font: codeFont(size: Device.isMac ? 12 : 14, traits: traits), .foregroundColor: color, .paragraphStyle: paragraph,
+            .lanternCode: CodeBlock(language: language, code: code),
+        ]))
     }
 
     // MARK: - Tables
@@ -425,13 +423,11 @@ enum Markdown {
     }
 }
 
-/// Draws what sits behind the answer's text: one even, rounded background behind each code block
-/// and table (the full width of the text, instead of a ragged highlight behind each line's
-/// characters), a hairline under a table's header row, a bar beside each block quote and a hairline
+/// Draws what sits behind the answer's text: one even, rounded background behind each table (the
+/// full width of the text), a hairline under a table's header row, a bar beside each block quote and a hairline
 /// for each thematic break.
 nonisolated final class BlockLayoutManager: NSLayoutManager {
     private static var hairlineColor: PlatformColor { .lanternHairline }
-    private static var blockEdge: PlatformColor { .lanternBlockEdge }
 
     override func drawBackground(forGlyphRange glyphsToShow: NSRange, at origin: CGPoint) {
         super.drawBackground(forGlyphRange: glyphsToShow, at: origin)
@@ -442,13 +438,10 @@ nonisolated final class BlockLayoutManager: NSLayoutManager {
 
         eachRun(of: .lanternBlock, in: characters, storage: storage) { used in
             let rect = CGRect(x: 0, y: used.minY - 8, width: width, height: used.height + 16)
-            PlatformColor.secondarySystemFill.setFill()
+            PlatformColor.card.setFill()
             let path = PlatformBezierPath.lanternRounded(rect.offsetBy(dx: origin.x, dy: origin.y).insetBy(dx: 0.25, dy: 0.25),
-                                                         radius: 10)
+                                                         radius: 14)
             path.fill()
-            Self.blockEdge.setStroke()
-            path.lineWidth = hairline
-            path.stroke()
         }
         eachRun(of: .lanternTableHeader, in: characters, storage: storage) { used in
             let inset = Markdown.blockInset

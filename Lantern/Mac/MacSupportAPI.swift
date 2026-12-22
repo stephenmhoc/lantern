@@ -17,5 +17,9 @@ import Foundation
     /// others (popovers), largest first. `contents` are the windows as UIKit drew them, in that
     /// order; this adds the title bar and toolbar, which are AppKit's.
     func snapshot(_ path: String, contents: [Data])
+    /// A mouse click in the main window, `right` and `top` from its top right corner, through
+    /// AppKit's own event queue: what's under the title bar gets it only if a person's would.
+    /// Returns the AppKit view it lands on.
+    func click(right: CGFloat, top: CGFloat) -> String
     #endif
 }

@@ -442,7 +442,7 @@ nonisolated struct PairOffer: Equatable, Sendable, Identifiable {
     let fingerprint: String
     let code: String
     let addresses: [String]
-    var id: String { code }
+    var id: String { ([code, fingerprint] + addresses).joined(separator: "|") }
 
     init?(url: URL) {
         guard ["lantern", "lantern-dev"].contains(url.scheme?.lowercased() ?? ""), url.host()?.lowercased() == "pair",

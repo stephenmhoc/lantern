@@ -34,8 +34,8 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
     var onGetModel: (() -> Void)?
     /// Opens Settings: the Mac's pairing, the web search key.
     var onOpenSettings: (() -> Void)?
-    /// Opens Settings › Library (Search Your Library's Set Up ›).
-    var onOpenLibrary: (() -> Void)?
+    /// Opens a library article an answer used.
+    var onOpenArticle: ((ArticleRequest) -> Void)?
     /// Shows another chat in this window ("Continue in New Chat").
     var onOpenChat: ((Conversation) -> Void)?
     /// Called when typing starts in a chat whose model isn't loaded (or whose Mac route isn't known),
@@ -52,9 +52,11 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
     /// What each cell last showed, to reconfigure only the ones that changed.
     private var rendered: [UUID: StoredMessage] = [:]
     private var renderedLive: UUID?
+    private var renderedRetryable: UUID?
     private var expanded: Set<UUID> = []
     private var isPinned = true
     private var ticker: CADisplayLink?
+    private let emptyRoom = EmptyChat.Room()
     private var clock = PhaseClock()
     private var announcedSlow: UUID?
 
@@ -76,14 +78,16 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
     required init?(coder: NSCoder) { fatalError() }
 
     /// The widest the transcript's text gets.
-    static let maxTextWidth: CGFloat = 720
+    static let maxTextWidth: CGFloat = 680
 
     /// The text column's distance from each side of a view this wide: the composer's text inside
     /// its glass, whose edges are `Chrome.sideInset` from the window's, where the header's items
     /// end; or centered at `maxTextWidth` when there's room. The transcript and the composer's
     /// field and controls share it.
     func columnInsets(width: CGFloat) -> (leading: CGFloat, trailing: CGFloat) {
-        let side = Chrome.sideInset + ComposerView.sidePadding
+        // By the room there is, not the device: an iPad's narrow window is laid out as an iPhone.
+        composer?.sidePadding = !Device.isMac && traitCollection.horizontalSizeClass == .compact ? 4 : 20
+        let side = Chrome.sideInset + (composer?.sidePadding ?? 4)
         let safe = view.safeAreaInsets
         let leading = safe.left + side, trailing = safe.right + side
         let extra = max(0, (width - leading - trailing - Self.maxTextWidth) / 2)
@@ -133,14 +137,11 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
         composer.onTextChange = { [unowned self] text in textChanged(text) }
         composer.onCancelEdit = { [unowned self] in cancelEditing() }
         composer.textView.onPasteFiles = { [unowned self] providers in attach(providers) }
-        for button in [composer.modeButton, composer.modeIconButton] {
-            button.addAction(UIAction { [unowned self, unowned button] _ in showModelPicker(from: button) }, for: .primaryActionTriggered)
-        }
         composer.text = conversation.draft
         wasTyping = !conversation.draft.isEmpty
         view.addSubview(composer)
 
-        let empty = host(EmptyChat())
+        let empty = host(EmptyChat(room: emptyRoom))
         collectionView.backgroundView = empty.view
 
         jumpButton.configuration?.image = UIImage(systemName: "chevron.down")
@@ -202,13 +203,14 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
         }
         engine.prepare(conversation)  // load the model before the first message
         #if DEBUG
-        // -ui picker | compare | comparepicker: that sheet, once the chat has settled.
-        if let ui = DebugLaunch.ui, ["picker", "compare", "comparepicker"].contains(ui) {
+        // -ui compare | comparepicker | article: that, once the chat has settled.
+        if let ui = DebugLaunch.ui, ["compare", "comparepicker", "article"].contains(ui) {
             Task { [weak self] in
                 try? await Task.sleep(for: .seconds(1))
                 guard let self, let reply = conversation.messages.last else { return }
                 switch ui {
-                case "picker": showModelPicker(from: composer.modeIconButton)
+                case "article":
+                    if let read = AssistantCell.articlesRead(reply.lookups ?? []).first { onOpenArticle?(ArticleRequest(read: read)) }
                 case "compare" where reply.comparison != nil: showComparison(reply.id)
                 case "comparepicker" where !reply.isUser: showComparePicker(for: reply.id)
                 default: break
@@ -223,6 +225,13 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
         saveDraft()
     }
 
+    /// Another chat takes this one's place, maybe mid-answer: the display link holds on to its
+    /// target, which would keep this screen, redrawing, for good.
+    func stopTicking() {
+        ticker?.invalidate()
+        ticker = nil
+    }
+
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         let side = columnInsets(width: view.bounds.width)
@@ -230,6 +239,8 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
             composer.columnInsets = side
             collectionView.collectionViewLayout.invalidateLayout()
         }
+        let keyboard = max(0, view.bounds.maxY - composer.frame.maxY - max(view.safeAreaInsets.bottom, Chrome.sideInset))
+        if emptyRoom.keyboard != keyboard { emptyRoom.keyboard = keyboard }
         let overlap = max(0, view.bounds.maxY - composer.frame.minY - view.safeAreaInsets.bottom)
         guard collectionView.contentInset.bottom != overlap else { return }
         collectionView.contentInset.bottom = overlap
@@ -269,6 +280,10 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
         snapshot.appendItems(ids)
         var changed = conversation.messages.filter { m in rendered[m.id].map { $0 != m } ?? false }.map(\.id)
         if renderedLive != live?.id { changed += [renderedLive, live?.id].compactMap { $0 }.filter(ids.contains) }
+        // Try Again is on the last answer only, and while nothing is being written.
+        let retryable = engine.isBusy ? nil : ids.last
+        if retryable != renderedRetryable { changed += [renderedRetryable, retryable].compactMap { $0 }.filter(ids.contains) }
+        renderedRetryable = retryable
         snapshot.reconfigureItems(Array(Set(changed)))
         dataSource.apply(snapshot, animatingDifferences: !rendered.isEmpty)
         rendered = Dictionary(conversation.messages.map { ($0.id, $0) }, uniquingKeysWith: { $1 })
@@ -281,8 +296,7 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
         composer.canSend = !engine.isBusy
         composer.isEditingMessage = editingID != nil
         composer.placeholderText = engine.isBusy && !runningHere ? "Another chat is answering…"
-            : "Ask \(conversation.modelTitle)"
-        updateModeButton()
+            : ids.isEmpty ? "Message" : "Ask a follow-up"
         updateAttachMenu()
 
         if runningHere, ticker == nil {
@@ -348,6 +362,7 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
         }
         content.thinkingExpanded = expanded.contains(id)
         content.errorActions = errorActions(for: m)
+        content.canRetry = isLast(id) && !engine.isBusy && content.errorActions.isEmpty
         cell.configure(content)
         cell.menuItems = { [unowned self] in answerMenuItems(id) }
         cell.onToggleThinking = { [unowned self] in
@@ -358,6 +373,8 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
         }
         cell.onSwitchVersion = { [unowned self] delta in switchVersion(id, by: delta) }
         cell.onCompare = { [unowned self] in showComparison(id) }
+        cell.onRetry = { [unowned self] in retry() }
+        cell.onOpenArticle = { [unowned self] in onOpenArticle?($0) }
     }
 
     @objc private func tappedTranscript() {
@@ -371,7 +388,7 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
         let attachments = composer.attachments
         guard !text.isEmpty || !attachments.isEmpty, !engine.isBusy else { return }
         // Edit & Resend: the conversation goes back to just before the edited message.
-        if let id = editingID, let i = conversation.index(of: id) { conversation.messages.removeSubrange(i...) }
+        if let id = editingID, let i = conversation.index(of: id) { conversation.rewind(to: i) }
         editingID = nil
         composer.text = ""
         composer.attachments = []
@@ -457,82 +474,17 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
         dataSource.apply(snapshot, animatingDifferences: false)
     }
 
-    private func updateModeButton() {
-        let selection = ModelSelection.shared
-        let title = conversation.modelTitle
-        let symbol = switch selection.place {
-        case .device: CatalogModel.deviceSymbol
-        case .pairedMac: "desktopcomputer"
-        case .thisMac: "laptopcomputer"
-        }
-        composer.setMode(title: title, symbol: symbol)
-        composer.modeButton.accessibilityLabel = "Model"
-        let place = switch selection.place {
-        case .device: "this \(Device.name)"
-        case .pairedMac: engine.mac.computerName
-        case .thisMac: "this Mac"
-        }
-        var value = "\(title), on \(place)"
-        if conversation.thinking != .off { value += ", thinks first" }
-        if conversation.webSearch, WebSearcher.hasKey { value += ", searches the web" }
-        if conversation.librarySearch, case .toggle = LibraryInfo.pickerRow(selection.link) { value += ", searches your library" }
-        composer.modeButton.accessibilityValue = value
-        composer.modeButton.isEnabled = live == nil
-        composer.syncModeIcon()
+    // MARK: - The model button's menu
+
+    /// Puts the keyboard away for the model button's sheet on iPhone, and says whether it was up.
+    func pauseTyping() -> Bool {
+        guard traitCollection.horizontalSizeClass == .compact, composer.textView.isFirstResponder else { return false }
+        return composer.textView.resignFirstResponder()
     }
 
-    // MARK: - Model picker
+    func resumeTyping() { composer.textView.becomeFirstResponder() }
 
-    /// The model button's picker (`ModelPicker`). On iPhone the keyboard goes down while it's up,
-    /// or it would sit over the sheet, and comes back after.
-    private func showModelPicker(from source: UIView) {
-        guard live == nil, presentedViewController == nil else { return }
-        let compact = traitCollection.horizontalSizeClass == .compact
-        let refocus = compact && composer.textView.isFirstResponder
-        if refocus { composer.textView.resignFirstResponder() }
-
-        weak var host: UIViewController?
-        let close: (@escaping () -> Void) -> Void = { then in
-            guard let host else { return then() }
-            host.dismiss(animated: true, completion: then)
-        }
-        let thinking = Binding(
-            get: { [unowned self] in conversation.thinking != .off },
-            set: { [unowned self] on in
-                conversation.thinking = on ? .high : .off
-                ChatDefaults.remember(conversation)
-                refresh()
-            })
-        let search = Binding(
-            get: { [unowned self] in conversation.webSearch },
-            set: { [unowned self] on in
-                conversation.webSearch = on
-                ChatDefaults.remember(conversation)
-                engine.prepare(conversation)  // the system turn changed: read it while the question is typed
-                refresh()
-            })
-        // Only a Mac's model looks things up, and the Mac runs the lookups: nothing on this device
-        // to prepare when it flips.
-        let library = Binding(
-            get: { [unowned self] in conversation.librarySearch },
-            set: { [unowned self] on in
-                conversation.librarySearch = on
-                ChatDefaults.remember(conversation)
-                refresh()
-            })
-        let picker = ModelPicker(
-            openModels: { [unowned self] in close { self.onGetModel?() } },
-            thinking: thinking,
-            search: search,
-            setUpSearch: { [unowned self] in close { self.onOpenSettings?() } },
-            library: library,
-            setUpLibrary: { [unowned self] in close { self.onOpenLibrary?() } },
-            close: { close {} })
-        let controller = PickerHost(rootView: AnyView(picker.environment(engine).environment(engine.store).environment(engine.mac)))
-        controller.onClose = { [weak self] in if refocus { self?.composer.textView.becomeFirstResponder() } }
-        host = controller
-        presentPicker(controller, from: source)
-    }
+    // MARK: - Compare With
 
     /// A sheet on iPhone (half height, pulls up to full), a popover from `source` on iPad. Opaque:
     /// as glass over a dark transcript the grouped list turned a muddy grey.
@@ -545,7 +497,6 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
             popover.sourceRect = rect ?? source.bounds
             popover.permittedArrowDirections = [.down, .up]
             let sheet = popover.adaptiveSheetPresentationController
-            // Tall enough for the model and both switches without scrolling at the default text size.
             sheet.detents = [.custom { context in min(460, context.maximumDetentValue) }, .large()]
             sheet.prefersGrabberVisible = true
             sheet.prefersScrollingExpandsWhenScrolledToEdge = true
@@ -578,11 +529,11 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
                 compare(with: choice, thinking: thinking ? .high : .off)
             },
             close: { host?.dismiss(animated: true) })
-        let controller = PickerHost(rootView: AnyView(picker.environment(engine).environment(engine.store).environment(engine.mac)))
+        let controller = UIHostingController(rootView: picker.environment(engine).environment(engine.store).environment(engine.mac))
         host = controller
         // From the answer's bubble on iPad.
         let cell = dataSource.indexPath(for: id).flatMap { collectionView.cellForItem(at: $0) }
-        presentPicker(controller, from: cell ?? composer.modeButton)
+        presentPicker(controller, from: cell ?? composer)
     }
 
     /// The models that can answer now: this device's downloaded Gemmas and each Mac's running model.
@@ -637,7 +588,7 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
         var items: [UIMenuElement] = []
         if !m.content.isEmpty {
             items.append(UIMenu(options: .displayInline, children: [
-                UIAction(title: "Copy", image: UIImage(systemName: "doc.on.doc")) { _ in
+                UIAction(title: "Copy", image: UIImage(systemName: "square.on.square")) { _ in
                     UIPasteboard.general.string = m.content
                 },
                 UIAction(title: "Share…", image: UIImage(systemName: "square.and.arrow.up")) { [unowned self] _ in
@@ -650,9 +601,13 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
                 [unowned self] _ in showComparison(id)
             })
         }
+        // With the articles read as cards under the answer, what else the search found is here.
+        if !AssistantCell.articlesRead(m.lookups ?? []).isEmpty {
+            items += AssistantCell.libraryMenu(m.lookups ?? []) { [unowned self] in onOpenArticle?($0) }
+        }
         if isLast(id), !engine.isBusy {
             var retries: [UIMenuElement] = [
-                UIAction(title: "Retry", image: UIImage(systemName: "arrow.clockwise")) { [unowned self] _ in retry() },
+                UIAction(title: "Try Again", image: UIImage(systemName: "arrow.clockwise")) { [unowned self] _ in retry() },
             ]
             // A second answer, from the other model or the same one with thinking the other way,
             // kept beside this one (see CompareView). In a sheet: a menu has no room for the switch.
@@ -670,7 +625,7 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
     private func userMenuItems(_ id: UUID) -> [UIMenuElement] {
         guard let m = message(id), m.isUser else { return [] }
         return [
-            UIAction(title: "Copy", image: UIImage(systemName: "doc.on.doc")) { _ in UIPasteboard.general.string = m.content },
+            UIAction(title: "Copy", image: UIImage(systemName: "square.on.square")) { _ in UIPasteboard.general.string = m.content },
             UIAction(title: "Edit & Resend", image: UIImage(systemName: "pencil"),
                      attributes: engine.isBusy ? .disabled : []) { [unowned self] _ in beginEditing(id) },
         ]
@@ -688,7 +643,7 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
         guard m.error != nil, !m.isUser else { return [] }
         var actions: [UIAction] = []
         if isLast(m.id) {
-            actions.append(UIAction(title: "Retry", image: UIImage(systemName: "arrow.clockwise"),
+            actions.append(UIAction(title: "Try Again", image: UIImage(systemName: "arrow.clockwise"),
                                     attributes: engine.isBusy ? .disabled : []) { [unowned self] _ in
                 retry()
             })
@@ -748,7 +703,7 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate {
     ) -> UITargetedPreview? {
         guard let cell = collectionView.cellForItem(at: indexPath) as? UserCell else { return nil }
         let parameters = UIPreviewParameters()
-        parameters.visiblePath = UIBezierPath(roundedRect: cell.previewView.bounds, cornerRadius: 18)
+        parameters.visiblePath = UIBezierPath(roundedRect: cell.previewView.bounds, cornerRadius: 20)
         return UITargetedPreview(view: cell.previewView, parameters: parameters)
     }
 
@@ -1026,16 +981,22 @@ extension ChatViewController: UIDocumentPickerDelegate, PHPickerViewControllerDe
 
 /// The chat screen as SwiftUI sees it. `revision` changes whenever something the UIKit side shows
 /// (other than streaming text) changes, which is what makes SwiftUI call `refresh()`. Around the
-/// UIKit controller: the editable title, and a banner when this chat can't answer yet (another
-/// chat is answering, or this device's model isn't here).
+/// UIKit controller: the title and the model button at the top, a banner when this chat can't answer
+/// yet (another chat is answering, or this device's model isn't here), and a library article beside
+/// it (in a sheet where there's no room).
 struct ChatScreen: View {
     @Bindable var conversation: Conversation
+    /// The iPhone's layout, of the window (`RootView`), not of the column this is in.
+    let isPhone: Bool
     @Environment(Engine.self) private var engine
     @Environment(\.showModel) private var showModel
     @Environment(\.showSettings) private var showSettings
-    @Environment(\.showLibrary) private var showLibrary
     @Environment(\.openChat) private var openChat
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var comparing: ComparisonRequest?
+    @State private var article: ArticleRequest?
+    @State private var width: CGFloat = 0
+    @State private var controller = ControllerRef()
 
     /// The reply `CompareView` shows.
     struct ComparisonRequest: Identifiable {
@@ -1043,21 +1004,62 @@ struct ChatScreen: View {
         var id: UUID { reply }
     }
 
+    /// The UIKit side, for the model button to put its keyboard away.
+    final class ControllerRef {
+        weak var controller: ChatViewController?
+        var wasTyping = false
+    }
+
+    private static let articleWidth: CGFloat = 320
+    /// Room for an article beside a chat that's still comfortable to read.
+    private var hasRoom: Bool { width >= 360 + Self.articleWidth }
+
     var body: some View {
-        ChatControllerView(conversation: conversation, engine: engine, revision: revision, showModel: showModel,
-                           showSettings: showSettings, showLibrary: showLibrary, openChat: openChat,
-                           showComparison: { comparing = ComparisonRequest(reply: $0) })
-            .ignoresSafeArea(.keyboard)  // the UIKit side follows the keyboard itself
-            .safeAreaInset(edge: .top, spacing: 0) { ChatBanner(conversation: conversation) }
-            .navigationTitle(title)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbarTitleMenu { RenameButton() }
-            // Here rather than presented from UIKit: the screen is rebuilt per chat (`.id`), so the
-            // sheet can't outlive it and act on the chat it came from.
-            .sheet(item: $comparing) { request in
-                CompareView(conversation: conversation, replyID: request.reply)
-                    .presentationDetents([.large])
+        HStack(spacing: 0) {
+            chat
+            if let article, hasRoom {
+                Divider().ignoresSafeArea()
+                ArticleReader(article: article) { show(nil) }
+                    .frame(width: Self.articleWidth)
+                    .transition(reduceMotion ? .opacity : .move(edge: .trailing))
             }
+        }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+        .navigationBarTitleDisplayMode(.inline)
+        .modifier(ChatBar(conversation: conversation, isPhone: isPhone, title: title, button: modelButton))
+        // Here rather than presented from UIKit: the screen is rebuilt per chat (`.id`), so the
+        // sheet can't outlive it and act on the chat it came from.
+        .sheet(item: $comparing) { request in
+            CompareView(conversation: conversation, replyID: request.reply)
+                .presentationDetents([.large])
+        }
+        .sheet(item: Binding(get: { hasRoom ? nil : article }, set: { if !hasRoom { article = $0 } })) { shown in
+            ArticleReader(article: shown, inSheet: true) { article = nil }
+                .environment(engine)
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
+        }
+    }
+
+    private var chat: some View {
+        ChatControllerView(conversation: conversation, engine: engine, revision: revision, ref: controller, showModel: showModel,
+                           showSettings: showSettings, openChat: openChat,
+                           showComparison: { comparing = ComparisonRequest(reply: $0) }, showArticle: { show($0) })
+            // To the screen's bottom, under the message box; the UIKit side follows the keyboard.
+            .ignoresSafeArea(edges: .bottom)
+            .safeAreaInset(edge: .top, spacing: 0) { ChatBanner(conversation: conversation) }
+    }
+
+    private var modelButton: ModelButton {
+        ModelButton(
+            conversation: conversation, isPhone: isPhone, title: isPhone && !conversation.messages.isEmpty ? conversation.title : nil,
+            willOpen: { controller.wasTyping = controller.controller?.pauseTyping() ?? false },
+            didClose: { if controller.wasTyping { controller.controller?.resumeTyping() } })
+    }
+
+    private func show(_ new: ArticleRequest?) {
+        guard hasRoom else { article = new; return }
+        withAnimation(.smooth(duration: 0.3)) { article = new }
     }
 
     /// Renaming to nothing keeps the old title.
@@ -1205,40 +1207,62 @@ private struct ChatBanner: View {
     }
 }
 
+/// The chat's title and, on iPhone, its bar's middle: one capsule, the title over the model. The
+/// iPad has the title at the left (renamed from its menu) and the model button at the right, with
+/// New Chat (`RootView`'s, as they never change with the chat).
+private struct ChatBar: ViewModifier {
+    let conversation: Conversation
+    let isPhone: Bool
+    let title: Binding<String>
+    let button: ModelButton
+    @Environment(\.renameChat) private var renameChat
+
+    func body(content: Content) -> some View {
+        if isPhone {
+            // A plain title: a binding adds a rename menu, a second chevron beside the capsule.
+            content.navigationTitle(conversation.title).toolbar {
+                ToolbarItem(placement: .principal) {
+                    button.contextMenu {
+                        if !conversation.messages.isEmpty {
+                            Button("Rename…", systemImage: "pencil") { renameChat(conversation) }
+                        }
+                    }
+                }
+            }
+        } else {
+            content.navigationTitle(title)
+        }
+    }
+}
+
 private struct ChatControllerView: UIViewControllerRepresentable {
     let conversation: Conversation
     let engine: Engine
     let revision: Int
+    let ref: ChatScreen.ControllerRef
     let showModel: OpenSheetAction
     let showSettings: OpenSheetAction
-    let showLibrary: OpenSheetAction
     let openChat: OpenChatAction
     let showComparison: (UUID) -> Void
+    let showArticle: (ArticleRequest) -> Void
 
     func makeUIViewController(context: Context) -> ChatViewController {
         let controller = ChatViewController(conversation: conversation, engine: engine)
         controller.onGetModel = { showModel() }
         controller.onOpenSettings = { showSettings() }
-        controller.onOpenLibrary = { showLibrary() }
+        controller.onOpenArticle = { showArticle($0) }
         controller.onOpenChat = { openChat($0) }
         controller.onShowComparison = { showComparison($0) }
+        ref.controller = controller
         controller.onBeginTyping = { [conversation, engine] in engine.prepare(conversation) }
         return controller
     }
 
+    static func dismantleUIViewController(_ controller: ChatViewController, coordinator: ()) {
+        controller.stopTicking()
+    }
+
     func updateUIViewController(_ controller: ChatViewController, context: Context) {
         controller.refresh()
-    }
-}
-
-/// The model picker's controller: says when it's gone, whichever way it went (Done, a pick, or a
-/// swipe down).
-private final class PickerHost: UIHostingController<AnyView> {
-    var onClose: (() -> Void)?
-
-    override func viewDidDisappear(_ animated: Bool) {
-        super.viewDidDisappear(animated)
-        onClose?()
-        onClose = nil
     }
 }

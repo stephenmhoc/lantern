@@ -33,6 +33,13 @@ enum ChatStore {
         #if DEBUG
         initializeCloudSchema()  // -initCloudSchema
         #endif
+        #if DEBUG
+        // `-noBridge` (only the window, to look at): nothing goes to iCloud, sample chats included,
+        // and a build signed without the entitlement, which CloudKit stops, still opens.
+        if DebugLaunch.arguments.contains("-noBridge"), let local = try? ModelContainer(for: schema, configurations: configuration(.none)) {
+            return local
+        }
+        #endif
         do {
             SyncStatus.shared.watch()
             let container = try ModelContainer(for: schema, configurations: configuration(.private(cloudContainer)))
