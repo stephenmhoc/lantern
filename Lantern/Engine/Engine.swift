@@ -279,10 +279,11 @@ final class Engine {
                     live.trimmed = true
                 }
                 try Task.checkCancellation()
-                // A search on device keeps three short results: the context is 8K, not the computer's 16K.
-                let search: (@Sendable (WebSearch) async -> WebSearch)? = system.declaresWebSearch
-                    ? { @Sendable asked in await WebSearcher.search(asked.query, topic: asked.topic, results: 3, excerpt: 700) } : nil
-                let lookUp: (@Sendable (LibraryLookup, Int) async -> LibraryLookup)? = system.declaresLibrary ? self.lookUp(for: history) : nil
+                // Closures in a `? :` here are more than Xcode 26's compiler can take.
+                var search: (@Sendable (WebSearch) async -> WebSearch)?
+                if system.declaresWebSearch { search = Self.searchForDevice }
+                var lookUp: (@Sendable (LibraryLookup, Int) async -> LibraryLookup)?
+                if system.declaresLibrary { lookUp = self.lookUp(for: history) }
                 stream = llama.generate(
                     history, sampling: model.sampling, thinking: thinking, checkpoint: checkpoint,
                     search: search, lookUp: lookUp)
@@ -471,6 +472,11 @@ final class Engine {
             #endif
         }
         return ChatMessage(role: .system, content: frozenSystemPrompt(of: conversation), tools: tools)
+    }
+
+    /// Runs a Gemma's web search. It keeps three short results: the context is 8K, not the computer's 16K.
+    @Sendable private nonisolated static func searchForDevice(_ asked: WebSearch) async -> WebSearch {
+        await WebSearcher.search(asked.query, topic: asked.topic, results: 3, excerpt: 700)
     }
 
     /// Runs a Gemma's searches of this device's library: the passages that answer the question, as
