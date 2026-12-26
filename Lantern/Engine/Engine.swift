@@ -13,6 +13,10 @@ import SwiftData
 @Observable
 final class Engine {
     let store = ModelStore.shared
+    #if !targetEnvironment(macCatalyst)
+    /// This device's library, which its Gemmas look things up in.
+    let library = LibraryStore.shared
+    #endif
     /// Computed: the pick is first read after `init` has moved a Mac's own pairing out of the paired slot.
     var selection: ModelSelection { .shared }
     /// The paired Mac.
@@ -36,6 +40,8 @@ final class Engine {
     @ObservationIgnored private var loadedID: String?
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var pendingLoad: PendingLoad?
+    /// A model on its way out of memory.
+    @ObservationIgnored private var freeing: Task<Void, Never>?
     @ObservationIgnored private var prepared: Conversation?
     @ObservationIgnored private var prepareCount = 0
     @ObservationIgnored private var inBackground = false
@@ -51,6 +57,9 @@ final class Engine {
         mac = MacLink(slot: .paired)
         thisMac = Device.isMac ? MacLink(slot: .own) : nil
         selection.attach(paired: mac, own: thisMac)
+        #if !targetEnvironment(macCatalyst)
+        Downloads.shared.attach([store, library])
+        #endif
         // A Gemma that no longer answers is freed: one model in memory.
         selection.didChange = { [weak self] in
             guard let self else { return }
@@ -273,9 +282,10 @@ final class Engine {
                 // A search on device keeps three short results: the context is 8K, not the computer's 16K.
                 let search: (@Sendable (WebSearch) async -> WebSearch)? = system.declaresWebSearch
                     ? { @Sendable asked in await WebSearcher.search(asked.query, topic: asked.topic, results: 3, excerpt: 700) } : nil
+                let lookUp: (@Sendable (LibraryLookup, Int) async -> LibraryLookup)? = system.declaresLibrary ? self.lookUp(for: history) : nil
                 stream = llama.generate(
                     history, sampling: model.sampling, thinking: thinking, checkpoint: checkpoint,
-                    search: search)
+                    search: search, lookUp: lookUp)
             }
             for try await event in stream {
                 switch event {
@@ -290,6 +300,9 @@ final class Engine {
                 case .looked(let l):
                     live.add(lookup: l)
                     write(live, to: conversation, finished: false)
+                    if l.passages == true, let first = l.results.first {
+                        live.phase = .looking(l.results.count == 1 ? "Reading “\(first.title)”" : "Reading \(l.results.count) articles")
+                    }
                 case .done(let s): stats = s
                 }
                 if Date().timeIntervalSince(lastSave) > 5 {  // so a crash keeps most of the answer
@@ -358,6 +371,7 @@ final class Engine {
                         conversation.messages[i].updateMetrics(ofVersion: v) { $0?.compareID = nil; $0?.preferred = nil }
                     }
                     conversation.messages[i].showVersion(c.a)
+                    if live.text.isEmpty { conversation.messages[i].dropLastVersion() }
                 }
                 conversation.thinking = pair.thinking
                 try? conversation.modelContext?.save()
@@ -443,16 +457,36 @@ final class Engine {
             """
     }
 
-    /// The chat's own prompt; chats from before prompts were stored get one dated when they began.
-    /// The chat's system message for `mode`: its frozen prompt, declaring web search to a model on
-    /// this device when the chat searches (and there's a key) (the templates put tools in the system turn; a model on a
-    /// computer is offered it with each request instead). Built the same way for `prepare`, so the
-    /// cache it readies is the one the reply starts from.
+    /// The chat's system message for `mode`: its frozen prompt, declaring to a model on this device
+    /// web search, when the chat searches and there's a key, and the library, when the chat looks
+    /// there and there is one (the templates put tools in the system turn; a Mac's model is
+    /// offered them with each request instead). Built the same way for `prepare`, so the cache it
+    /// readies is the one the reply starts from.
     private func systemMessage(of conversation: Conversation, mode: Mode) -> ChatMessage {
-        let tools = mode.isOnDevice && conversation.webSearch && WebSearcher.hasKey ? [WebSearch.toolName] : []
+        var tools: [String] = []
+        if mode.isOnDevice {
+            if conversation.webSearch && WebSearcher.hasKey { tools.append(WebSearch.toolName) }
+            #if !targetEnvironment(macCatalyst)
+            if conversation.librarySearch && library.isReady { tools.append(LibraryLookup.searchToolName) }
+            #endif
+        }
         return ChatMessage(role: .system, content: frozenSystemPrompt(of: conversation), tools: tools)
     }
 
+    /// Runs a Gemma's searches of this device's library: the passages that answer the question, as
+    /// many as there's room for.
+    private func lookUp(for history: [ChatMessage]) -> (@Sendable (LibraryLookup, Int) async -> LibraryLookup)? {
+        #if targetEnvironment(macCatalyst)
+        return nil
+        #else
+        let local = library.local, question = LibraryLookup.question(in: history)
+        return { @Sendable asked, room in
+            await local.passages(asked, question: question, length: min(room, LibraryLookup.passageLength))
+        }
+        #endif
+    }
+
+    /// The chat's own prompt; chats from before prompts were stored get one dated when they began.
     private func frozenSystemPrompt(of conversation: Conversation) -> String {
         if conversation.systemPrompt.isEmpty { conversation.systemPrompt = Self.systemPrompt(now: conversation.created) }
         return conversation.systemPrompt
@@ -486,8 +520,9 @@ final class Engine {
         generate(in: conversation, trim: true)
     }
 
-    /// The other way out of a full chat: a new one that starts with the last
-    /// exchange, so the thread isn't lost. Inserted next to `conversation`; the caller selects it.
+    /// The other way out of a full chat: a new one that starts with the last exchange, so the
+    /// thread isn't lost, and a question that didn't get its answer in the message box, to send.
+    /// Inserted next to `conversation`; the caller selects it.
     func continueInNewChat(from conversation: Conversation) -> Conversation {
         let next = Conversation(mode: conversation.mode)
         next.thinking = conversation.thinking
@@ -495,7 +530,11 @@ final class Engine {
         next.librarySearch = conversation.librarySearch
         next.title = conversation.title
         // The last question and its answer, if they're short enough to be worth carrying over.
-        let usable = conversation.messages.filter { $0.error == nil && !$0.content.isEmpty && $0.finished }
+        var usable = conversation.messages.filter { $0.error == nil && !$0.content.isEmpty && $0.finished }
+        if let last = usable.last, last.isUser {
+            next.draft = last.content
+            usable.removeLast()
+        }
         var tail = Array(usable.suffix(2))
         if tail.first?.isUser == false { tail.removeFirst() }
         if tail.count == 2, tail.reduce(0, { $0 + $1.content.utf8.count }) < 8000 {
@@ -569,7 +608,7 @@ final class Engine {
         prepareCount += 1
         let turn = prepareCount
         Task {
-            guard let llama = try? await load(model), turn == prepareCount, !isBusy,
+            guard let llama = try? await load(model), turn == prepareCount, !isBusy, !inBackground,
                   conversation.modelContext != nil, !conversation.isDeleted else { return }
             let checkpoint = self.checkpoint(for: conversation, model: model, llama: llama)
             await llama.prepare(history, thinking: thinking, checkpoint: checkpoint)
@@ -621,6 +660,17 @@ final class Engine {
         Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: directory) }
     }
 
+    /// Deletes the states of chats that are gone: deleted on another device.
+    func forgetStates(except chats: [Conversation]) {
+        let kept = Set(chats.map(\.stateID)), root = Self.stateRoot
+        Task.detached(priority: .utility) {
+            for name in (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
+            where UUID(uuidString: name) != nil && !kept.contains(name) {
+                try? FileManager.default.removeItem(at: root.appending(path: name))
+            }
+        }
+    }
+
     private func pruneStates() {
         let root = Self.stateRoot, budget = Self.stateBudget
         Task.detached(priority: .utility) {
@@ -654,9 +704,11 @@ final class Engine {
                 live.stopNote = "Stopped when you left Lantern"
                 stop()
             } else {
+                endBackgroundTask()  // one from leaving before, during the same reply
                 backgroundTask = UIApplication.shared.beginBackgroundTask { [weak self] in
                     self?.live?.stopNote = "Stopped when you left Lantern"
                     self?.stop()
+                    self?.endBackgroundTask()  // now, or iOS ends the app
                 }
             }
         }
@@ -670,11 +722,14 @@ final class Engine {
         Task {
             await stopping?.value
             if inBackground {  // not back in front already
-                pendingLoad?.cancel.set()
-                if let old = llama {
-                    llama = nil
-                    await old.flush()
+                if let pendingLoad {
+                    pendingLoad.cancel.set()
+                    _ = try? await pendingLoad.task.value
                 }
+                if inBackground, let old = llama { await free(old).value }
+                #if !targetEnvironment(macCatalyst)
+                library.local.close()  // its indexes and caches; opened again when it's asked
+                #endif
             }
             if release != .invalid { UIApplication.shared.endBackgroundTask(release) }
         }
@@ -684,6 +739,7 @@ final class Engine {
     /// Back in front: load the model for the chat that was open again.
     func didBecomeActive() {
         inBackground = false
+        endBackgroundTask()
         // Connections, and Lantern's own tailnet node's paths, may not have survived suspension:
         // check the route again while the user reads and types.
         if selection.mode == .mac { answeringLink.cameToFront() }
@@ -718,9 +774,22 @@ final class Engine {
     /// when next needed. Called on a memory warning.
     func unload() {
         guard !isBusy, let old = llama else { return }
+        free(old)
+    }
+
+    /// Lets go of the loaded model once its state is saved. The next load waits for it: two models
+    /// at once are more than a phone has room for.
+    @discardableResult
+    private func free(_ old: LlamaModel) -> Task<Void, Never> {
         llama = nil
         loadedID = nil
-        Task { await old.flush() }  // `old` is freed when this is done
+        let before = freeing
+        let task = Task {
+            await before?.value
+            await old.flush()
+        }
+        freeing = task
+        return task
     }
 
     /// Removes one of this device's models: stops any reply on it, frees it, deletes its files.
@@ -735,11 +804,7 @@ final class Engine {
                 pending.cancel.set()
                 _ = try? await pending.task.value
             }
-            if let old = llama, loadedID == model.id {
-                llama = nil
-                loadedID = nil
-                await old.flush()
-            }
+            if let old = llama, loadedID == model.id { await free(old).value }
         }
         store.remove(model)
     }
@@ -748,22 +813,20 @@ final class Engine {
     /// still loading). Cancelling the caller's task (Stop) abandons the load. Another model
     /// loaded already is freed first: one in memory.
     private func load(_ model: CatalogModel) async throws -> LlamaModel {
+        try Task.checkCancellation()
         if let llama, loadedID == model.id { return llama }
-        if let old = llama {  // another Gemma: free it first
-            llama = nil
-            loadedID = nil
-            await old.flush()
-            if llama != nil || pendingLoad != nil { return try await load(model) }
+        if let old = llama { free(old) }  // another Gemma: free it first
+        if let freeing {
+            await freeing.value
+            if self.freeing == freeing { self.freeing = nil }
+            return try await load(model)
         }
-        if let current = pendingLoad, current.modelID != model.id {
+        // Another model's load, or one that was given up on: out of the way first.
+        if let current = pendingLoad, current.modelID != model.id || current.cancel.isSet {
             current.cancel.set()
             _ = try? await current.task.value
             if pendingLoad === current { pendingLoad = nil }
-            if let loaded = llama, loadedID != model.id {
-                llama = nil
-                loadedID = nil
-                await loaded.flush()
-            }
+            return try await load(model)
         }
         let pending: PendingLoad
         if let current = pendingLoad {
@@ -793,6 +856,8 @@ final class Engine {
             }
             if pendingLoad === pending {
                 pendingLoad = nil
+                // Given up on as it finished (the app left, another model was picked): not kept.
+                if pending.cancel.isSet { throw CancellationError() }
                 llama = loaded
                 loadedID = model.id
             }
@@ -831,7 +896,7 @@ final class LiveReply {
         case loading(Double), waiting, reading(Double), thinking, answering
         /// Waiting for a web search the model asked for.
         case searching(String)
-        /// Waiting for a library lookup a Mac's model asked for: the words to show
+        /// Waiting for a library lookup the model asked for, or reading what it found: the words to show
         /// ("Searching your library for “frostbite”", "Reading “Frostbite”"), from `Generation.looking`.
         case looking(String)
 

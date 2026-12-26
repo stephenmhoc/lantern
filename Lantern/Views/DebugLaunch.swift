@@ -30,6 +30,8 @@ import UIKit
 ///   (`-libraryWaiting <n>`: that many files still copying)
 ///   stands a fake library in for the Mac's everywhere the UI reads one (Settings, the picker, the
 ///   menu bar), so each state can be seen without causing it (`DebugLibrary`).
+/// - iPhone and iPad: `-pack <id>` downloads that library pack from Kiwix at launch, printing `PACK`
+///   lines as its state changes, and `PACK done` or `PACK failed`; `-packPause` pauses it part-way first.
 /// - The Mac: `-libraryFolder <path>` hands this Mac's bridge that folder at launch (as Choose
 ///   Folder… does; `""` stops using it).
 /// - `-ui ask -ask <text> [-mac]`: asks it in the open chat, to watch the answer being written.
@@ -142,7 +144,7 @@ enum DebugLaunch {
             try? await Task.sleep(for: .seconds(1))
             switch ui {
             case "library": hooks.settings(.library)
-            case "librarychat", "article": hooks.open(libraryTitle)
+            case "librarychat", "article": hooks.open(value(after: "-open") ?? libraryTitle)
             case "librarymenu":
                 // The line under the answer, its menu open (UIKit's: on the Mac it's AppKit's,
                 // which a snapshot doesn't draw).
@@ -811,3 +813,59 @@ enum EndToEnd {
 }
 #endif
 
+#if DEBUG && !targetEnvironment(macCatalyst)
+/// `-pack <pack or model id>`: its download as its buttons do it, or watched (`-packWatch`).
+@MainActor
+enum DebugPack {
+    static func run() async {
+        guard let id = DebugLaunch.value(after: "-pack") else { return }
+        setvbuf(stdout, nil, _IOLBF, 0)
+        let store = LibraryStore.shared, args = DebugLaunch.arguments
+        if let model = CatalogModel.all.first(where: { $0.id == id }) {
+            let models = ModelStore.shared
+            return await watch("\(id)", watchOnly: args.contains("-packWatch"), start: { models.download(model) }) {
+                let state = models.state(of: model)
+                return ("\(state)", models.isDownloaded(model))
+            }
+        }
+        guard let pack = LibraryPack.all.first(where: { $0.id == id }) else { return print("PACK none called \(id)") }
+        if args.contains("-packPause") || args.contains("-packCancel") {
+            store.download(pack, cellular: true)
+            while true {
+                if case .downloading(let p) = store.state(of: pack), p > 0.1 { break }
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            if args.contains("-packPause") { store.pause(pack) } else { store.cancel(pack) }
+            try? await Task.sleep(for: .seconds(1))
+            print("PACK stopped as \(store.state(of: pack))")
+        }
+        await watch(id, watchOnly: args.contains("-packWatch"), start: { store.download(pack, cellular: true) }) {
+            let state = store.state(of: pack)
+            return ("\(state)", state == .ready)
+        }
+        guard store.state(of: pack) == .ready else { return }
+        let found = await store.local.search("travel", limit: 2).map(\.title)
+        print("PACK found: \(store.files) \(store.sources.map(\.title)) \(found)")
+        if args.contains("-packRemove") {
+            store.remove(pack)
+            try? await Task.sleep(for: .seconds(1))
+            let left = (try? FileManager.default.contentsOfDirectory(atPath: Folders.library.path)) ?? []
+            print("PACK removed: \(store.state(of: pack)), left \(left)")
+        }
+    }
+
+    private static func watch(_ name: String, watchOnly: Bool, start: () -> Void, state: () -> (text: String, done: Bool)) async {
+        print("PACK \(name): \(state().text)")
+        if !watchOnly { start() }
+        var last = "", quiet = 0
+        while quiet < 150 {
+            let now = state()
+            if now.text != last { print("PACK \(now.text)"); last = now.text; quiet = 0 } else { quiet += 1 }
+            if now.done { return print("PACK \(name) done") }
+            if now.text.hasPrefix("failed") { return }
+            try? await Task.sleep(for: .milliseconds(200))
+        }
+        print("PACK \(name) unchanged for 30 s")
+    }
+}
+#endif

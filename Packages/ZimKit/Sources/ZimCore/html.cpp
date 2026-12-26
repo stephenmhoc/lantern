@@ -45,7 +45,7 @@ const std::unordered_set<std::string> kVoid = {"area", "base", "br", "col", "emb
                                                "link", "meta", "param", "source", "track", "wbr"};
 // Elements whose whole content is dropped.
 const std::unordered_set<std::string> kDropTags = {
-    "script", "style", "noscript", "svg", "math", "figure", "figcaption", "sup", "button", "form",
+    "script", "style", "noscript", "svg", "math", "figure", "figcaption", "button", "form",
     "select", "textarea", "nav", "header", "footer", "aside", "template", "iframe", "object", "video",
     "audio", "canvas", "map", "dialog", "head", "title"};
 // Class tokens whose element is dropped: Wikipedia (mwoffliner), MDN, Stack Overflow (sotoki), Kiwix.
@@ -251,6 +251,51 @@ std::string decodeEntities(const std::string& s) {
 }
 
 namespace {
+// Where the tag at `i` closes: past any ">" inside a quoted attribute (alt="x > 0"). A quote left
+// open would swallow the page, so then it's the first ">" after all.
+size_t tagEnd(const std::string& html, size_t i) {
+    size_t plain = html.find('>', i);
+    char quote = 0;
+    for (size_t k = i + 1, stop = std::min(html.size(), i + 8192); k < stop; k++) {
+        char c = html[k];
+        if (quote) { if (c == quote) quote = 0; }
+        else if ((c == '"' || c == '\'') && html[k - 1] == '=') quote = c;
+        else if (c == '>') return k;
+    }
+    return plain;
+}
+
+// What a <sup> reads as in plain text: 10⁹, m², 1st, 2^(n+1). Nothing for a footnote's mark.
+std::string superscript(const std::string& inner) {
+    std::string t;
+    for (size_t i = 0; i < inner.size(); i++) {
+        if (inner[i] == '<') {
+            size_t e = inner.find('>', i);
+            if (e == std::string::npos) break;
+            i = e;
+        } else t += inner[i];
+    }
+    t = decodeEntities(t);
+    size_t a = t.find_first_not_of(" \n\t"), b = t.find_last_not_of(" \n\t");
+    if (a == std::string::npos) return "";
+    t = t.substr(a, b - a + 1);
+    if (t[0] == '[') return "";
+    static const std::unordered_set<std::string> plain = {"st", "nd", "rd", "th", "TM", "SM"};
+    if (plain.count(t)) return t;
+    static const std::unordered_map<std::string, std::string> raised = {
+        {"0", "⁰"}, {"1", "¹"}, {"2", "²"}, {"3", "³"}, {"4", "⁴"}, {"5", "⁵"}, {"6", "⁶"}, {"7", "⁷"}, {"8", "⁸"},
+        {"9", "⁹"}, {"+", "⁺"}, {"-", "⁻"}, {"−", "⁻"}, {"–", "⁻"}, {"n", "ⁿ"}};
+    std::string up;
+    for (size_t i = 0; i < t.size();) {
+        size_t len = (t[i] & 0x80) == 0 ? 1 : (t[i] & 0xE0) == 0xC0 ? 2 : (t[i] & 0xF0) == 0xE0 ? 3 : 4;
+        auto it = raised.find(t.substr(i, len));
+        if (it == raised.end()) return t.size() > 1 ? "^(" + t + ")" : "^" + t;
+        up += it->second;
+        i += len;
+    }
+    return up;
+}
+
 std::vector<Section> parse(const std::string& html, bool useMain) {
     std::vector<Section> parts{{"", ""}};
     try {
@@ -301,7 +346,7 @@ std::vector<Section> parse(const std::string& html, bool useMain) {
                 continue;
             }
             size_t lt = i;
-            size_t e = html.find('>', i);
+            size_t e = tagEnd(html, i);
             if (e == std::string::npos) break;
             std::string tag = html.substr(i + 1, e - i - 1);
             i = e + 1;
@@ -334,6 +379,19 @@ std::vector<Section> parse(const std::string& html, bool useMain) {
                     continue;
                 }
                 bool isVoid = kVoid.count(name) || selfClose;
+                if (name == "sup" && !isVoid && emitting()) {
+                    // Read whole: an exponent changes what a number means, a footnote's mark is noise.
+                    size_t f = html.find("</sup>", i);
+                    if (f != std::string::npos && f - i < 2000) {
+                        std::string cls = attr(tag, "class");
+                        std::string t = anyDropClass(cls) ? "" : superscript(html.substr(i, f - i));
+                        if (inHeading) headingText += t;
+                        else if (preDepth > 0) w.raw(t);
+                        else if (!t.empty()) w.text(t);
+                        i = f + 6;
+                        continue;
+                    }
+                }
                 if (emitting()) {
                     if (name == "br") w.block();
                     else if (name == "hr") w.block();

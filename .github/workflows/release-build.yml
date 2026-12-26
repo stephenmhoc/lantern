@@ -69,6 +69,17 @@ jobs:
           go-version: stable
           cache: false
 
+      # libzim with Xapian and ICU, for the library on the device, built from pinned, checked
+      # sources and cached until the script changes. (The Mac's cache has only the Mac's build.)
+      - name: Cache libzim
+        uses: actions/cache@v4
+        with:
+          path: Vendor/libzim
+          key: libzim-ios-${{ runner.os }}-${{ hashFiles('scripts/fetch-libzim.sh') }}
+
+      - name: Build libzim
+        run: scripts/fetch-libzim.sh ios
+
       - name: Fetch Frameworks and Generate Project
         run: |
           brew install xcodegen

@@ -23,9 +23,9 @@ public struct ChatMessage: Sendable, Hashable, Codable {
     /// templates put in the system turn. Part of the message, so a chat whose tools change no
     /// longer matches its cache or saved state, exactly as its prompt wouldn't. Nil for none.
     public var tools: [String]?
-    /// On a reply from a Mac's model: the library lookups it made (`LibraryLookup`), which go back
-    /// to the Mac after the web searches. The on-device templates ignore them. Nil when there were
-    /// none, so saved transcripts from before the library existed still decode and compare equal.
+    /// On a reply: the library lookups the model made (`LibraryLookup`), sent back as `searches` are.
+    /// Nil when there were none, so saved transcripts from before the library existed still decode
+    /// and compare equal.
     public var lookups: [LibraryLookup]?
     public init(
         role: Role, content: String, images: [Data] = [], searches: [WebSearch] = [], tools: [String] = [],
@@ -41,6 +41,8 @@ public struct ChatMessage: Sendable, Hashable, Codable {
 
     /// Whether this (system) message declares web search.
     public var declaresWebSearch: Bool { tools?.contains(WebSearch.toolName) == true }
+    /// Whether it declares the library on this device.
+    public var declaresLibrary: Bool { tools?.contains(LibraryLookup.searchToolName) == true }
 
     public var hasImages: Bool { !(images ?? []).isEmpty }
     /// The same turn, text only: what a model without vision sees.
@@ -134,6 +136,8 @@ public struct GenerationStats: Sendable {
     /// Tokens the MTP draft model guessed, and how many of them the model kept.
     public var draftedTokens = 0
     public var acceptedDraftTokens = 0
+    /// With the library declared: how likely a search was as the first thing in the answer.
+    public var lookupOdds: Double?
     public init() {}
     public var tokensPerSecond: Double { generateSeconds > 0 ? Double(generatedTokens) / generateSeconds : 0 }
 }
@@ -146,9 +150,8 @@ public enum Generation: Sendable {
     /// The model asked to search the web for this; the results follow as `.searched`.
     case searching(String)
     case searched(WebSearch)
-    /// A Mac's model asked to look in the library: what it's doing, ready to show ("Searching your
-    /// library for “frostbite”", "Reading “Frostbite”"); the lookup follows as `.looked`. Never
-    /// sent by `LlamaModel`: only `MacLink.stream` sends these.
+    /// The model asked to look in the library: what it's doing, ready to show ("Searching your
+    /// library for “frostbite”", "Reading “Frostbite”"); the lookup follows as `.looked`.
     case looking(String)
     case looked(LibraryLookup)
     case done(GenerationStats)
@@ -349,12 +352,14 @@ public final class LlamaModel: @unchecked Sendable {
     /// already hold the conversation, a matching state found there is loaded instead of reading
     /// the chat again, and the new state is saved there once the reply ends cleanly.
     ///
-    /// When the system message declares web search (`ChatMessage.tools`), a call the model writes
-    /// is answered with `search` (reported as `.searching` and `.searched`), its result added to
-    /// the end of the cache, and the reply carries on: nothing is ever rewound for it.
+    /// When the system message declares tools (`ChatMessage.tools`), a call the model writes is
+    /// answered with `search` or `lookUp` (reported as `.searching` and `.searched`, `.looking` and
+    /// `.looked`), its result added to the end of the cache, and the reply carries on: nothing is
+    /// ever rewound for it. `lookUp` is told how many characters of result there's room for.
     public func generate(
         _ messages: [ChatMessage], sampling: Sampling, thinking: Thinking = .off, maxTokens: Int = 2048,
-        checkpoint: URL? = nil, search: (@Sendable (WebSearch) async -> WebSearch)? = nil
+        checkpoint: URL? = nil, search: (@Sendable (WebSearch) async -> WebSearch)? = nil,
+        lookUp: (@Sendable (LibraryLookup, Int) async -> LibraryLookup)? = nil
     ) -> AsyncThrowingStream<Generation, Error> {
         let stopped = OSAllocatedUnfairLock(initialState: false)
         return AsyncThrowingStream { continuation in
@@ -363,7 +368,7 @@ public final class LlamaModel: @unchecked Sendable {
                 do {
                     let stats = try self.run(
                         messages, sampling: sampling, thinking: thinking, maxTokens: maxTokens, checkpoint: checkpoint,
-                        search: search, isStopped: { stopped.withLock { $0 } }, emit: { continuation.yield($0) })
+                        search: search, lookUp: lookUp, isStopped: { stopped.withLock { $0 } }, emit: { continuation.yield($0) })
                     continuation.yield(.done(stats))
                     continuation.finish()
                 } catch {
@@ -416,14 +421,18 @@ public final class LlamaModel: @unchecked Sendable {
 
     private func run(
         _ input: [ChatMessage], sampling: Sampling, thinking: Thinking, maxTokens: Int, checkpoint: URL?,
-        search: (@Sendable (WebSearch) async -> WebSearch)?, isStopped: () -> Bool, emit: (Generation) -> Void
+        search: (@Sendable (WebSearch) async -> WebSearch)?,
+        lookUp: (@Sendable (LibraryLookup, Int) async -> LibraryLookup)?, isStopped: () -> Bool, emit: (Generation) -> Void
     ) throws -> GenerationStats {
         var stats = GenerationStats()
         let batch = llama_batch_ext_init(ctx)!
         defer { llama_batch_ext_free(batch) }
-        let limit = promptLimit
         var start = Date()
         let messages = visible(input)
+        // A chat with the library is read again, its old searches cut to what they found, while
+        // there's still room for a new one.
+        let limit = promptLimit
+        let appendLimit = limit - (messages.first?.declaresLibrary == true ? Self.lookupRoom : 0)
         // A chat with images is always rendered in full: the images' stand-in tokens let the
         // shared prefix be reused, so only new turns (and new images) are processed. Only models
         // that can rewind have projectors here (Gemma).
@@ -449,7 +458,7 @@ public final class LlamaModel: @unchecked Sendable {
             // Append only. Hybrid models (Qwen 3.5's Gated DeltaNet layers) can't roll their state back,
             // so never rewinding is what makes multi-turn chat cheap on them.
             let tokens = try tokenize(template.renderContinuation(rest, thinking: thinking))
-            if cached.count + tokens.count <= limit {
+            if cached.count + tokens.count <= appendLimit {
                 stats.reusedTokens = cached.count
                 stats.promptTokens = cached.count + tokens.count
                 try feed(tokens, batch: batch, isStopped: isStopped, emit: emit)
@@ -489,9 +498,11 @@ public final class LlamaModel: @unchecked Sendable {
         var ended = false
         // Tool calls: only where the system turn declared the tool. A call's tokens are collected
         // (never shown) until it closes; then it's answered before the next token is picked.
-        let tools = messages.first?.declaresWebSearch == true
+        let tools = messages.first?.tools?.isEmpty == false
         var searches: [WebSearch] = []
+        var lookups: [LibraryLookup] = []
         var call: [UInt8]?
+        var full = false  // no room for even a failed call's result
         var closedCall: String?
         func send(_ text: String, marker: Bool, control: Bool = false) {
             switch parser.consume(text, marker: marker, control: control) {
@@ -511,6 +522,7 @@ public final class LlamaModel: @unchecked Sendable {
                 return false
             }
             stats.generatedTokens += 1
+            answerStarts = false
             let attr = llama_vocab_get_attr(vocab, token).rawValue
             let control = attr & LLAMA_TOKEN_ATTR_CONTROL.rawValue != 0
             let marker = control || attr & LLAMA_TOKEN_ATTR_USER_DEFINED.rawValue != 0
@@ -532,6 +544,7 @@ public final class LlamaModel: @unchecked Sendable {
                 }
             }
             if marker {
+                if answer.isEmpty, thinking.isOn, String(decoding: piece(token, special: true), as: UTF8.self) == template.thoughtEnd { answerStarts = true }
                 if let rest = utf8.flush() { send(rest, marker: false) }
                 send(String(decoding: piece(token, special: true), as: UTF8.self), marker: true, control: control)
             } else if let text = utf8.append(piece(token, special: false)) {
@@ -545,45 +558,123 @@ public final class LlamaModel: @unchecked Sendable {
         // differs is the next step's token, and the drafts after it are removed from the cache.
         // With greedy decoding that's the reply one token at a time would give; with sampling,
         // every token is still sampled from the model's own distribution.
-        var next = llama_sampler_sample(smpl, ctx, -1)
+        // A call is written without chance (greedy): a query is no place for a lucky word. And once
+        // a reply has used up its calls, it can't start another.
+        let exact = llama_sampler_init_greedy()!
+        defer { llama_sampler_free(exact) }
+        let callStart = tools ? (try? tokenize(template.toolCallStart)).flatMap { $0.count == 1 ? $0[0] : nil } : nil
+        // An answer from passages is mostly told, not made up: less chance, so a dose stays a dose.
+        var told = sampling
+        told.temperature = min(sampling.temperature, 0.4)
+        let grounded = makeSampler(told)
+        defer { llama_sampler_free(grounded) }
+        // The next token is the answer's first: after the thoughts, if there are any.
+        var answerStarts = !thinking.isOn
+        // Asked to think, it may still answer straight away.
+        var opening = thinking.isOn && template.thoughtStart != nil
+        let mayLookUp = messages.first?.declaresLibrary == true, maySearch = messages.first?.declaresWebSearch == true
+        func pick(_ i: Int32) -> llama_token {
+            if call != nil { return llama_sampler_sample(exact, ctx, i) }
+            if let callStart, !(mayLookUp && lookups.count < Self.lookupLimit), !(maySearch && searches.count < Self.searchLimit),
+               let logits = llama_get_logits_ith(ctx, i) {
+                logits[Int(callStart)] = -.infinity
+            }
+            if opening {
+                opening = false
+                let token = llama_sampler_sample(smpl, ctx, i)
+                if String(decoding: piece(token, special: true), as: UTF8.self) == template.thoughtStart { return token }
+                answerStarts = true
+            }
+            if answerStarts, mayLookUp, lookups.isEmpty, searches.isEmpty, let callStart, let logits = llama_get_logits_ith(ctx, i) {
+                let all = UnsafeBufferPointer(start: logits, count: Int(llama_vocab_n_tokens(vocab)))
+                let top = all.max() ?? 0
+                let odds = Double(exp(all[Int(callStart)] - top)) / all.reduce(0.0) { $0 + Double(exp($1 - top)) }
+                stats.lookupOdds = odds
+                if odds >= Self.lookupOdds { return callStart }
+            }
+            return llama_sampler_sample(lookups.isEmpty ? smpl : grounded, ctx, i)
+        }
+        var next = pick(-1)
         var state = drafter?.targetState(ctx, -1) ?? []
         /// Answers the call that just closed (its last token is in the cache): runs the search,
         /// adds the result after it and picks the next token from there.
         func answerCall() throws {
             guard let text = closedCall else { return }
             closedCall = nil
-            var result: WebSearch
-            if let query = template.searchQuery(inCall: text) {
-                // The search asked for (query and topic, no results yet). Every outcome keeps its
-                // topic, so the call renders back as the model wrote it.
-                let request = WebSearch(query: query, topic: template.searchTopic(inCall: text))
-                func failed(_ reason: String) -> WebSearch { WebSearch(query: query, topic: request.topic, error: reason) }
+            let round = searches.count + lookups.count + 1
+            var result: ToolStep
+            switch template.step(inCall: text) {
+            case .web(var asked):
+                // Every outcome keeps the query and topic, so the call renders back as it was written.
+                asked.round = round
                 if searches.count >= Self.searchLimit {
-                    result = failed("That's as many searches as one answer can run.")
+                    asked.error = "That's as many searches as one answer can run."
                 } else if let search {
-                    emit(.searching(query))
-                    result = Self.wait(isStopped: isStopped) { await search(request) } ?? failed("The search was stopped.")
-                    result.topic = request.topic
+                    emit(.searching(asked.query))
+                    let found = Self.wait(isStopped: isStopped) { [asked] in await search(asked) }
+                    asked.results = found?.results ?? []
+                    asked.error = found == nil ? "The search was stopped." : found?.error
                 } else {
-                    result = failed("Searching isn't available right now.")
+                    asked.error = "Searching isn't available right now."
                 }
-            } else {
-                result = WebSearch(query: "", error: "The search couldn't be read: give the query as the query parameter.")
+                result = .web(asked)
+            case .library(var asked):
+                asked.round = round
+                if lookups.count >= Self.lookupLimit {
+                    asked.error = "That's as many lookups as one answer can make."
+                } else if let lookUp {
+                    emit(.looking(asked.activity))
+                    // English is 4 characters a token and more; 3 leaves room for the rest.
+                    let room = max(0, promptLimit - cached.count) * 3
+                    if room < 900 {
+                        asked.error = "There's no room left in this chat for what it finds."
+                    } else if let found = Self.wait(isStopped: isStopped, { [asked] in await lookUp(asked, room) }) {
+                        asked = found
+                        asked.round = round
+                    } else {
+                        asked.error = "It was stopped."
+                    }
+                } else {
+                    asked.error = "The library isn't available right now."
+                }
+                result = .library(asked)
+            case nil:
+                let web = maySearch && (!mayLookUp || text.contains(WebSearch.toolName))
+                let why = "The call couldn't be read: give the \(web ? "query as the query" : "titles as the titles") parameter."
+                result = web ? .web(WebSearch(query: "", error: why, round: round))
+                    : .library(LibraryLookup(tool: LibraryLookup.searchToolName, query: "", error: why, round: round))
             }
             var tokens = try tokenize(template.renderToolResult(result, thinking: thinking))
             if cached.count + tokens.count > contextLength - Self.replyRoom / 2 {
-                result = WebSearch(query: result.query, topic: result.topic, error: "The results were too long for this chat.")
+                let why = "The results were too long for this chat."
+                switch result {
+                case .web(let s): result = .web(WebSearch(query: s.query, topic: s.topic, error: why, round: round))
+                case .library(let l): result = .library(LibraryLookup(tool: l.tool, query: l.query, id: l.id, section: l.section, error: why, round: round))
+                }
                 tokens = try tokenize(template.renderToolResult(result, thinking: thinking))
             }
-            searches.append(result)
-            emit(.searched(result))
-            try feed(tokens, batch: batch, isStopped: { false }, emit: { _ in })
+            // Stopped (or the app left, where the GPU may not be used): the reply ends here.
+            if isStopped() { return }
+            guard cached.count + tokens.count < contextLength else {
+                full = true
+                return
+            }
+            switch result {
+            case .web(let s):
+                searches.append(s)
+                emit(.searched(s))
+            case .library(let l):
+                lookups.append(l)
+                emit(.looked(l))
+            }
+            try feed(tokens, batch: batch, isStopped: isStopped, emit: { _ in })
             stats.promptTokens += tokens.count
             parser = template.makeParserAfterToolResult(thinking: thinking)
-            next = llama_sampler_sample(smpl, ctx, -1)
+            guard !isStopped() else { return }  // cut short, so there's nothing to pick from
+            next = pick(-1)
             if let drafter { state = drafter.targetState(ctx, -1) }
         }
-        generation: while stats.generatedTokens < maxTokens, cached.count < contextLength, !isStopped() {
+        generation: while stats.generatedTokens < maxTokens, cached.count < contextLength, !full, !isStopped() {
             guard commit(next) else { break }
             if closedCall != nil {
                 // The call's closing token isn't in the cache yet: put it there, then the result.
@@ -598,7 +689,7 @@ public final class LlamaModel: @unchecked Sendable {
             cached.append(next)
             var i = 0
             while true {
-                let picked = llama_sampler_sample(smpl, ctx, Int32(i))
+                let picked = pick(Int32(i))
                 if i < drafts.count, picked == drafts[i] {
                     stats.acceptedDraftTokens += 1
                     guard stats.generatedTokens < maxTokens, !isStopped(), commit(picked) else { break generation }
@@ -626,7 +717,7 @@ public final class LlamaModel: @unchecked Sendable {
             stats.stopReason = isStopped() ? .stopped : stats.generatedTokens >= maxTokens ? .maxTokens : .contextFull
         }
         if endedCleanly {
-            transcript = (messages + [ChatMessage(role: .assistant, content: answer, searches: searches)], thinking)
+            transcript = (messages + [ChatMessage(role: .assistant, content: answer, searches: searches, lookups: lookups)], thinking)
             // Worth saving only if a later turn could continue it (not Gemma with thinking on).
             if template.canContinue(from: thinking, to: thinking, keepingThinking: !canRewind) { unsaved = checkpoint }
         }
@@ -635,6 +726,15 @@ public final class LlamaModel: @unchecked Sendable {
 
     /// Searches one reply may run; a call past it is told so, and the model answers.
     public static let searchLimit = 3
+    /// Library lookups one reply may make on this device.
+    public static let lookupLimit = 2
+    /// Tokens a search's passages take (`LibraryLookup.passageLength`), and the call.
+    private static let lookupRoom = 1200
+    /// How likely a search has to be, as the first thing in an answer, to be made
+    /// (`lantern-smoke --library` prints it): on questions the library is for, E2B and E4B mostly
+    /// put it far over this, on small talk, sums, writing and translation under it. Left to chance,
+    /// the urgent ones ("she's having a seizure right now") were answered from memory.
+    private static let lookupOdds = 0.004
 
     /// Runs `work` from `queue` (which waits on it), giving up when the reply is stopped.
     private static func wait<T: Sendable>(isStopped: () -> Bool, _ work: @escaping @Sendable () async -> T) -> T? {
@@ -1122,6 +1222,7 @@ struct UTF8Assembler {
 
     mutating func append(_ bytes: [UInt8]) -> String? {
         pending += bytes
+        guard !pending.isEmpty else { return nil }
         var split = pending.count
         // Find the last lead byte within the final 4 bytes; if its sequence is incomplete, hold it.
         for back in 1...min(4, pending.count) {
@@ -1302,7 +1403,8 @@ public final class LlamaModel: @unchecked Sendable {
     }
     public func generate(
         _ messages: [ChatMessage], sampling: Sampling, thinking: Thinking = .off, maxTokens: Int = 2048,
-        checkpoint: URL? = nil, search: (@Sendable (WebSearch) async -> WebSearch)? = nil
+        checkpoint: URL? = nil, search: (@Sendable (WebSearch) async -> WebSearch)? = nil,
+        lookUp: (@Sendable (LibraryLookup, Int) async -> LibraryLookup)? = nil
     ) -> AsyncThrowingStream<Generation, Error> {
         AsyncThrowingStream { $0.finish(throwing: LlamaError.cancelled) }
     }

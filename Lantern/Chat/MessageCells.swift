@@ -527,8 +527,7 @@ final class AssistantCell: UICollectionViewCell, UITextViewDelegate {
         renderedSearches = (searches, lookups)
         let read = Self.articlesRead(lookups)
         sources.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        for article in read {
-            let request = ArticleRequest(read: article)
+        for request in read {
             sources.addArrangedSubview(SourceCard(request) { [weak self] in self?.onOpenArticle?(request) })
         }
         sources.isHidden = read.isEmpty
@@ -591,10 +590,22 @@ final class AssistantCell: UICollectionViewCell, UITextViewDelegate {
     }
 
     /// The articles a reply read, each once (two sections of one article are one article; the same
-    /// title in two of the library's sources is two).
-    static func articlesRead(_ lookups: [LibraryLookup]) -> [LibraryLookup] {
+    /// title in two of the library's sources is two). Of the passages a search on a device brought
+    /// back, the first three articles: the rest are in the answer's menu.
+    static func articlesRead(_ lookups: [LibraryLookup]) -> [ArticleRequest] {
         var seen: Set<String> = []
-        return lookups.filter { $0.isRead && $0.error == nil && seen.insert($0.id ?? $0.title ?? "").inserted }
+        var read: [ArticleRequest] = []
+        for lookup in lookups where lookup.error == nil {
+            if lookup.isRead {
+                let article = ArticleRequest(read: lookup)
+                if seen.insert(article.id).inserted { read.append(article) }
+            } else if lookup.passages == true {
+                for result in lookup.results where read.count < 3 && seen.insert(result.id).inserted {
+                    read.append(ArticleRequest(passages: result))
+                }
+            }
+        }
+        return read
     }
 
     /// What the library searches found and the reply didn't read, each article once, opening in the
@@ -602,7 +613,7 @@ final class AssistantCell: UICollectionViewCell, UITextViewDelegate {
     static func libraryMenu(_ lookups: [LibraryLookup], open: @escaping (ArticleRequest) -> Void) -> [UIMenuElement] {
         guard !lookups.isEmpty else { return [] }
         let warning = UIImage(systemName: "exclamationmark.triangle")
-        var shown = Set(articlesRead(lookups).map { $0.id ?? $0.title ?? "" })
+        var shown = Set(articlesRead(lookups).map(\.id))
         var rows: [UIMenuElement] = []
         for lookup in lookups {
             if let error = lookup.error {
@@ -611,7 +622,8 @@ final class AssistantCell: UICollectionViewCell, UITextViewDelegate {
             }
             for result in lookup.results where shown.insert(result.id).inserted {
                 rows.append(UIAction(title: result.title, subtitle: result.source, image: UIImage(systemName: "book.closed")) { _ in
-                    open(ArticleRequest(id: result.id, title: result.title, source: result.source))
+                    open(lookup.passages == true ? ArticleRequest(passages: result)
+                         : ArticleRequest(id: result.id, title: result.title, source: result.source))
                 })
             }
         }

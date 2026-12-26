@@ -14,10 +14,10 @@ Lantern: they are downloaded or installed separately, by the user.
 Where each part ships:
 
 - **iOS and iPadOS app**: llama.cpp (with ggml, stb_image and miniaudio), TailscaleKit
-  (libtailscale and its Go modules, the Go runtime), and, once the library ships, libzim with
+  (libtailscale and its Go modules, the Go runtime), and libzim with
   Xapian, ICU, Zstandard and liblzma.
 - **Mac app**: Sparkle; the bridge helper (`lantern-bridge`: tailscale.com/tsnet and its Go
-  modules, rsc.io/qr, the Go runtime); and, once the library ships, the `lantern-zim` helper
+  modules, rsc.io/qr, the Go runtime); and the `lantern-zim` helper
   (libzim, Xapian, ICU, Zstandard, liblzma).
 
 This file is generated from the pinned sources: `scripts/fetch-llama.sh`, `scripts/fetch-tailscale.sh`,

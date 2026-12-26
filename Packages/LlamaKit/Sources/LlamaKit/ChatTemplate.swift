@@ -96,21 +96,34 @@ struct ChatTemplate {
         }
     }
 
+    /// Starts the model's thoughts, where it writes that itself.
+    var thoughtStart: String? { format == .gemma4 ? "<|channel>" : nil }
+
+    /// Ends the model's thoughts; the answer follows.
+    var thoughtEnd: String {
+        switch format {
+        case .gemma4: "<channel|>"
+        case .qwen35: "</think>"
+        }
+    }
+
     /// Replaced by an image's tokens when a prompt with images is tokenized (`mtmd_default_marker`).
     static let mediaMarker = "<__media__>"
 
     /// A turn's text with a media marker per image in front, as llama-server places them. A turn
     /// without images is just its content, so text-only prompts are unchanged.
     private func content(_ m: ChatMessage) -> String {
-        (m.images ?? []).map { _ in Self.mediaMarker + "\n" }.joined() + m.content
+        (m.images ?? []).map { _ in Self.mediaMarker + "\n" }.joined() + Self.defused(m.content)
     }
 
     private func gemmaTurn(_ m: ChatMessage, thinking: Thinking) -> String {
         if m.role == .system { return gemmaSystem(m, thinking: .off) }
         guard m.role == .assistant else { return "<|turn>\(m.role.rawValue)\n\(trim(content(m)))<turn|>\n" }
-        // A reply that searched: each call and its result, then the answer, all in one model turn.
-        let searches = (m.searches ?? []).map { gemmaCall($0) + gemmaResponse($0) }.joined()
-        return gemmaModelStart(thinking) + searches + trim(content(m)) + "<turn|>\n"
+        // A reply that looked things up: each call and its result, then the answer, all in one model turn.
+        // This is history being read again (the live cache keeps what it has), so a library search
+        // is only what it found.
+        let steps = ToolStep.steps(of: m).map { gemmaCall($0) + gemmaResponse($0, brief: true) }.joined()
+        return gemmaModelStart(thinking) + steps + trim(content(m)) + "<turn|>\n"
     }
 
     /// The start of a model turn: the generation prompt, and how each past reply begins.
@@ -120,7 +133,8 @@ struct ChatTemplate {
 
     /// The system turn: thinking switch, the prompt, then any tool declarations.
     private func gemmaSystem(_ system: ChatMessage, thinking: Thinking) -> String {
-        "<|turn>system\n" + (thinking.isOn ? "<|think|>\n" : "") + trim(system.content)
+        "<|turn>system\n" + (thinking.isOn ? "<|think|>\n" : "") + trim(Self.defused(system.content))
+            + (system.declaresLibrary ? gemmaLibraryDeclaration : "")
             + (system.declaresWebSearch ? gemmaWebSearchDeclaration : "") + "<turn|>\n"
     }
 
@@ -150,25 +164,41 @@ struct ChatTemplate {
             + ",required:[\(q)query\(q)],type:\(q)OBJECT\(q)}}<tool|>"
     }
 
+    /// `search_library` for a model on this device. One tool, whose results are passages rather than
+    /// excerpts: a small model answers from what one call brings back.
+    private var gemmaLibraryDeclaration: String {
+        let q = Self.q
+        return "<|tool>declaration:\(LibraryLookup.searchToolName){description:\(q)\(LibraryLookup.deviceDescription)\(q)"
+            + ",parameters:{properties:{titles:{description:\(q)\(LibraryLookup.titlesDescription)\(q),type:\(q)STRING\(q)}}"
+            + ",required:[\(q)titles\(q)],type:\(q)OBJECT\(q)}}<tool|>"
+    }
+
     /// Arguments in the order the declaration lists them, as the template writes a call.
-    private func gemmaCall(_ search: WebSearch) -> String {
-        let topic = search.topic.map { ",topic:\(Self.q)\($0)\(Self.q)" } ?? ""
-        return "<|tool_call>call:\(WebSearch.toolName){query:\(Self.q)\(search.query)\(Self.q)\(topic)}<tool_call|>"
-    }
-
-    private func gemmaResponse(_ search: WebSearch) -> String {
-        "<|tool_response>response:\(WebSearch.toolName){value:\(Self.q)\(Self.unquoted(search.modelText))\(Self.q)}<tool_response|>"
-    }
-
-    /// Search results are web text: anything in them that reads as the template's own markup is
-    /// taken out, so a page can't close the result early or open a turn.
-    private static func unquoted(_ text: String) -> String {
-        var out = text
-        for marker in ["<|\"|>", "<|tool_response>", "<tool_response|>", "<|turn>", "<turn|>", "<|im_start|>", "<|im_end|>",
-                       "<tool_response>", "</tool_response>", "<tool_call>", "</tool_call>", "<|tool_call>", "<tool_call|>"] {
-            out = out.replacingOccurrences(of: marker, with: "")
+    private func gemmaCall(_ step: ToolStep) -> String {
+        func call(_ name: String, _ arguments: [(String, String?)]) -> String {
+            let list = arguments.compactMap { key, value in value.map { "\(key):\(Self.q)\(Self.defused($0))\(Self.q)" } }
+            return "<|tool_call>call:\(name){\(list.joined(separator: ","))}<tool_call|>"
         }
-        return out
+        return switch step {
+        case .web(let s): call(WebSearch.toolName, [("query", s.query), ("topic", s.topic)])
+        case .library(let l) where l.isSearch: call(l.tool, [("titles", l.query ?? "")])
+        case .library(let l): call(l.tool, [("id", l.id ?? ""), ("section", l.section)])
+        }
+    }
+
+    private func gemmaResponse(_ step: ToolStep, brief: Bool = false) -> String {
+        "<|tool_response>response:\(step.name){value:\(Self.q)\(Self.defused(step.text(brief: brief)))\(Self.q)}<tool_response|>"
+    }
+
+    /// Text that isn't the template's own (a question, a file, a web page, an article), with
+    /// anything that reads as a control token broken by a zero-width space: the prompt is tokenized
+    /// with its markup live, so a page or a file could otherwise end its turn and open one of its
+    /// own. Broken rather than taken out, in one pass, so nothing can be pieced together by what's
+    /// left, and a question about such markup still shows it.
+    static func defused(_ text: String) -> String {
+        guard text.contains("<") else { return text }
+        return text.replacing(/<(?=\|[A-Za-z0-9_"]+\|?>|\/?[A-Za-z0-9_]+\|>|unused\d+>|\/?(?:bos|eos|pad|unk|mask|think|tool_call|tool_response|start_of_turn|end_of_turn|__media__)>)/,
+                              with: "<\u{200B}")
     }
 
     /// Qwen 3.5 (ChatML): every content trimmed; a past reply is just its answer (the template
@@ -180,9 +210,9 @@ struct ChatTemplate {
             return "<|im_start|>system\n" + qwenWebSearchDeclaration + (prompt.isEmpty ? "" : "\n\n" + prompt) + "<|im_end|>\n"
         }
         let searches = m.role == .assistant ? (m.searches ?? []).map {
-            "<|im_start|>assistant\n" + qwenCall($0) + "<|im_end|>\n" + qwenResponseTurn($0)
+            "<|im_start|>assistant\n" + qwenCall($0) + "<|im_end|>\n" + qwenResponseTurn($0.modelText)
         }.joined() : ""
-        return searches + "<|im_start|>\(m.role.rawValue)\n\(trim(m.content))<|im_end|>\n"
+        return searches + "<|im_start|>\(m.role.rawValue)\n\(trim(Self.defused(m.content)))<|im_end|>\n"
     }
 
     /// The tools block Qwen's template opens the system turn with, `web_search` as `tojson` writes it.
@@ -206,8 +236,8 @@ struct ChatTemplate {
     }
 
     /// A search's result, as the user turn the template wraps tool results in.
-    private func qwenResponseTurn(_ search: WebSearch) -> String {
-        "<|im_start|>user\n<tool_response>\n\(trim(Self.unquoted(search.modelText)))\n</tool_response><|im_end|>\n"
+    private func qwenResponseTurn(_ result: String) -> String {
+        "<|im_start|>user\n<tool_response>\n\(trim(Self.defused(result)))\n</tool_response><|im_end|>\n"
     }
 
     /// Qwen 3.5 thinks only when asked (`enable_thinking`); otherwise the prompt closes an empty
@@ -226,46 +256,55 @@ struct ChatTemplate {
     var toolCallStart: String { format == .gemma4 ? "<|tool_call>" : "<tool_call>" }
     var toolCallEnd: String { format == .gemma4 ? "<tool_call|>" : "</tool_call>" }
 
-    /// The search query in a call's text (what came between `toolCallStart` and `toolCallEnd`), or
-    /// nil if it isn't a `web_search` call with one.
-    func searchQuery(inCall text: String) -> String? {
-        let query: Substring?
-        switch format {
-        case .gemma4:
-            // call:web_search{query:<|"|>…<|"|>}
-            guard text.contains("call:\(WebSearch.toolName)") else { return nil }
-            query = text.firstMatch(of: /query:<\|"\|>(?<q>[\s\S]*?)<\|"\|>/)?.output.q
-                ?? text.firstMatch(of: /query:"(?<q>[^"]*)"/)?.output.q
-        case .qwen35:
-            // <function=web_search> <parameter=query> … </parameter>
-            guard text.contains("<function=\(WebSearch.toolName)>") else { return nil }
-            query = text.firstMatch(of: /<parameter=query>(?<q>[\s\S]*?)<\/parameter>/)?.output.q
+    /// The call in what came between `toolCallStart` and `toolCallEnd`, or nil if it isn't one of
+    /// the tools, or lacks what the tool needs.
+    func step(inCall text: String) -> ToolStep? {
+        let name = switch format {
+        case .gemma4: text.firstMatch(of: /call:\s*(?<n>\w+)/)?.output.n  // call:web_search{query:<|"|>…<|"|>}
+        case .qwen35: text.firstMatch(of: /<function=(?<n>\w+)>/)?.output.n  // <function=web_search> <parameter=query> … </parameter>
         }
-        let trimmed = query.map { trim(String($0)) } ?? ""
-        return trimmed.isEmpty ? nil : trimmed
+        switch name.map(String.init) {
+        case WebSearch.toolName: return argument("query", in: text).map { .web(WebSearch(query: $0, topic: argument("topic", in: text))) }
+        case LibraryLookup.searchToolName: return (argument("titles", in: text) ?? argument("query", in: text)).map { .library(.search($0)) }
+        case LibraryLookup.readToolName:
+            // Only a Mac's models are offered it. A Gemma that makes it up wants that article.
+            if format == .gemma4 {
+                return argument("id", in: text).map { .library(.search(($0.split(separator: "/").last.map(String.init) ?? $0).replacingOccurrences(of: "_", with: " "))) }
+            }
+            return argument("id", in: text).map { .library(.read($0, section: argument("section", in: text))) }
+        default: return nil
+        }
     }
 
-    /// The topic a `web_search` call asked for, as written ("news", "general"), or nil if none.
-    func searchTopic(inCall text: String) -> String? {
-        let topic: Substring? = switch format {
-        case .gemma4:
-            text.firstMatch(of: /topic:<\|"\|>(?<t>[\s\S]*?)<\|"\|>/)?.output.t
-                ?? text.firstMatch(of: /topic:"(?<t>[^"]*)"/)?.output.t
-        case .qwen35:
-            text.firstMatch(of: /<parameter=topic>(?<t>[\s\S]*?)<\/parameter>/)?.output.t
+    /// An argument of a call, as written; nil when it's missing or empty.
+    private func argument(_ name: String, in text: String) -> String? {
+        // Gemma writes several as a list now and then: titles:[<|"|>Burn<|"|>,<|"|>Blister<|"|>]
+        if format == .gemma4, let list = try? Regex("\\b\(name):\\s*\\[([\\s\\S]*?)\\]", as: (Substring, Substring).self),
+           let found = text.firstMatch(of: list) {
+            let items = String(found.output.1).replacingOccurrences(of: Self.q, with: "\"").split(separator: "\"")
+                .map { trim(String($0)) }.filter { !$0.isEmpty && $0 != "," }
+            if !items.isEmpty { return items.joined(separator: ", ") }
         }
-        let trimmed = topic.map { trim(String($0)) } ?? ""
-        return trimmed.isEmpty ? nil : trimmed
+        let patterns = switch format {
+        case .gemma4: ["\\b\(name):<\\|\"\\|>([\\s\\S]*?)<\\|\"\\|>", "\\b\(name):\\s*\"([^\"]*)\""]
+        case .qwen35: ["<parameter=\(name)>([\\s\\S]*?)</parameter>"]
+        }
+        for pattern in patterns {
+            guard let regex = try? Regex(pattern, as: (Substring, Substring).self), let found = text.firstMatch(of: regex) else { continue }
+            let value = trim(String(found.output.1))
+            if !value.isEmpty { return value }
+        }
+        return nil
     }
 
     /// What follows a finished call (the model's output ends with `toolCallEnd`): the result, then
     /// whatever lets the model carry on with its reply. Gemma continues the same turn (into a
     /// fresh thought when thinking); Qwen closes its turn, gets the result as a user turn and
     /// starts a new reply, as its template renders tool results.
-    func renderToolResult(_ search: WebSearch, thinking: Thinking) -> String {
+    func renderToolResult(_ step: ToolStep, thinking: Thinking) -> String {
         switch format {
-        case .gemma4: gemmaResponse(search) + (thinking.isOn ? "<|channel>thought\n" : "")
-        case .qwen35: "<|im_end|>\n" + qwenResponseTurn(search) + qwenGenerationPrompt(thinking)
+        case .gemma4: gemmaResponse(step) + (thinking.isOn ? "<|channel>thought\n" : "")
+        case .qwen35: "<|im_end|>\n" + qwenResponseTurn(step.modelText) + qwenGenerationPrompt(thinking)
         }
     }
 

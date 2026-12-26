@@ -28,6 +28,9 @@ char *zk_open(zk_library *library, const char *folder, int settle_seconds);
 char *zk_sources(zk_library *library);
 /* limit 1–20 (5), excerpt 50–2000 characters (500); 0 for the defaults. */
 char *zk_search(zk_library *library, const char *query, int limit, int excerpt);
+/* The passages that answer a question (may be NULL), whole, from up to three articles. The query
+   names articles or a subject, commas between alternatives. A search's results, whose excerpts hold `length` characters together (300-20000, 0 for 4000). */
+char *zk_passages(zk_library *library, const char *query, const char *question, int length);
 /* section may be NULL; length 100–100000 characters (8000), 0 for the default. */
 char *zk_read(zk_library *library, const char *id, const char *section, int length);
 char *zk_health(zk_library *library);

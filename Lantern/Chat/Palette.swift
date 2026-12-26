@@ -23,6 +23,11 @@ extension UIColor {
         return traits.userInterfaceStyle == .dark ? UIColor(rgb: high ? 0x3A3A3C : dark) : UIColor(rgb: high ? 0xE8E8ED : 0xF4F4F6)
     }
 
+    /// What an answer was written from, marked in its article.
+    static let passage = UIColor { traits in
+        traits.userInterfaceStyle == .dark ? UIColor(rgb: 0x4A3515) : UIColor(rgb: 0xFFEFD2)
+    }
+
     /// Secondary text: a little stronger than the system's, which is under 4.5:1 on white.
     nonisolated static let quietLabel = UIColor { traits in
         let high = traits.accessibilityContrast == .high

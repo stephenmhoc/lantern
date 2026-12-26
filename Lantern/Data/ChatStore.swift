@@ -107,7 +107,9 @@ final class SyncStatus {
     static let shared = SyncStatus()
 
     /// Why the chats don't sync, in a sentence; nil while they do (or nothing has failed yet).
-    private(set) var problem: String?
+    var problem: String? { problems["setup"] ?? problems["upload"] ?? problems["download"] ?? problems["sync"] }
+    /// By what failed: a download that works says nothing about uploads.
+    private var problems: [String: String] = [:]
 
     private var observer: NSObjectProtocol?
 
@@ -132,7 +134,8 @@ final class SyncStatus {
 
     private func record(_ kind: String, succeeded: Bool, error: Error?) {
         if succeeded {
-            problem = nil
+            problems[kind] = nil
+            if problems["setup"] != nil { problems["setup"] = nil }  // it got past that
             return
         }
         guard let error else { return }
@@ -140,7 +143,7 @@ final class SyncStatus {
         // Offline isn't a problem: the chats go up and come down when the network is back.
         if let ck = error as? CKError, [.networkUnavailable, .networkFailure, .serviceUnavailable,
                                         .requestRateLimited, .zoneBusy, .operationCancelled].contains(ck.code) { return }
-        problem = Self.sentence(for: error)
+        problems[kind] = Self.sentence(for: error)
     }
 
     /// What a user can read: their storage, their account, or iCloud turning the chats down.

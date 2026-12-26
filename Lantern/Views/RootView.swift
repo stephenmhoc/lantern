@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import LlamaKit
 import SwiftData
 import SwiftUI
 import UIKit
@@ -30,6 +31,8 @@ struct RootView: View {
     @FocusState private var searchFocused: Bool
     /// What the sidebar shows while a query is typed, computed off the main actor in `search`.
     @State private var results: [ChatSearch.Result] = []
+    /// This device's library articles for the query (iPhone and iPad).
+    @State private var articles: [LibraryLookup.Result] = []
     /// The query `results` are for: "No results" waits until the current one has run.
     @State private var resultsFor: SearchKey?
     @State private var renaming: Conversation?
@@ -39,12 +42,16 @@ struct RootView: View {
     @State private var jumpRequested: PersistentIdentifier?
     /// The welcome is shown once, to someone with no model yet.
     @AppStorage("setup.welcomed") private var welcomed = false
+    /// The `stateID` of the empty chat this device last made.
+    @AppStorage("chat.empty") private var emptyChat = ""
     /// A Mac being paired from its QR code.
     @State private var pairing: PairOffer?
 
-    enum Sheet: String, Identifiable {
+    enum Sheet: Hashable, Identifiable {
         case settings, welcome
-        var id: String { rawValue }
+        /// A library article found by the sidebar's search.
+        case article(ArticleRequest)
+        var id: Self { self }
     }
 
     private func showSettings(_ page: SettingsPage? = nil) {
@@ -117,6 +124,7 @@ struct RootView: View {
             // Short titles for chats that still have their question as the title, after launch settles.
             try? await Task.sleep(for: .seconds(3))
             ChatTitler.shared.backfill(conversations)
+            engine.forgetStates(except: conversations)
         }
     }
 
@@ -127,6 +135,8 @@ struct RootView: View {
             SettingsStack(path: $settingsPath).presentationSizing(.page)
         case .welcome:
             ModelSetupView().presentationSizing(.page)
+        case .article(let article):
+            ArticleReader(article: article, inSheet: true) { sheet = nil }.presentationSizing(.page)
         }
     }
 
@@ -230,6 +240,11 @@ struct RootView: View {
                 ForEach(results) { r in
                     if let c = byID[r.id] { row(c) { SearchResultRow(result: r).padding(.vertical, 2) } }
                 }
+                if !articles.isEmpty {
+                    Section("Library") {
+                        ForEach(articles, id: \.id) { articleRow($0) }
+                    }
+                }
             } else {
                 ForEach(sections) { section in
                     Section(section.title) {
@@ -246,6 +261,22 @@ struct RootView: View {
             }
         }
         .listStyle(.sidebar)
+    }
+
+    /// An article from this device's library, which opens over the chats.
+    private func articleRow(_ article: LibraryLookup.Result) -> some View {
+        Button {
+            sheet = .article(ArticleRequest(id: article.id, title: article.title, source: article.source))
+        } label: {
+            Label {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(article.title).foregroundStyle(Color(.label)).lineLimit(2)
+                    Text(article.source).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                }
+            } icon: {
+                Image(systemName: "book.closed")
+            }
+        }
     }
 
     /// Rename and Delete are the row's swipe actions and its menu.
@@ -309,7 +340,7 @@ struct RootView: View {
             } description: {
                 Text("Your chats show up here. They stay on your devices, synced through iCloud if it's on.")
             }
-        } else if isSearching, resultsFor == searchKey, results.isEmpty {
+        } else if isSearching, resultsFor == searchKey, results.isEmpty, articles.isEmpty {
             ContentUnavailableView.search(text: trimmedQuery)
         }
     }
@@ -398,6 +429,7 @@ struct RootView: View {
     private func search(_ key: SearchKey) async {
         guard !key.query.isEmpty else {
             if !results.isEmpty { results = [] }
+            if !articles.isEmpty { articles = [] }
             if resultsFor != nil { resultsFor = nil }
             SearchIndex.shared.clear()  // folded text of every chat: not kept between searches
             return
@@ -407,8 +439,14 @@ struct RootView: View {
         guard !Task.isCancelled else { return }
         let documents = ChatSearch.documents(conversations)
         let found = await ChatSearch.search(documents, query: key.query)
+        #if targetEnvironment(macCatalyst)
+        let read: [LibraryLookup.Result] = []
+        #else
+        let read = engine.library.isReady ? await engine.library.local.search(key.query, limit: 8) : []
+        #endif
         guard !Task.isCancelled else { return }
         results = found
+        articles = read
         resultsFor = key
     }
 
@@ -488,9 +526,10 @@ struct RootView: View {
             searchFocused = false
             compact = .detail
         }
-        // Reuse an empty chat rather than stacking up empty ones.
-        if let empty = conversations.first(where: {
-            $0.messages.isEmpty && $0 != excluding && !$0.isDeleted && $0.modelContext != nil
+        // Reuse an empty chat rather than stacking up empty ones: this device's own, since they sync,
+        // and another device may be typing in one of its.
+        if !emptyChat.isEmpty, let empty = conversations.first(where: {
+            $0.stateID == emptyChat && $0.messages.isEmpty && $0 != excluding && !$0.isDeleted && $0.modelContext != nil
         }) {
             empty.mode = ChatDefaults.mode
             empty.thinking = ChatDefaults.thinking
@@ -505,6 +544,7 @@ struct RootView: View {
         let c = Conversation(mode: ChatDefaults.mode)
         context.insert(c)
         try? context.save()  // a permanent identifier, for `Engine.running`
+        emptyChat = c.stateID
         selection = c
         return c
     }

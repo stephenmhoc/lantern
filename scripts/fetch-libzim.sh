@@ -245,8 +245,15 @@ xcframework() {
   for p in macos ios iossim; do
     [ -f "$ROOT/$p/lib/libzimall.a" ] && args="$args -library $ROOT/$p/lib/libzimall.a -headers $ROOT/$p/include"
   done
+  # Left alone unless a platform is newer: the Mac's build runs this script each time, and an iOS
+  # build beside it reads the framework.
+  stale=; [ -d "$ROOT/Zim.xcframework" ] || stale=1
+  for stamp in "$ROOT"/*/.stamp; do [ "$stamp" -nt "$ROOT/Zim.xcframework/Info.plist" ] && stale=1; done
+  [ -n "$stale" ] || return 0
+  rm -rf "$ROOT/Zim-new.xcframework"
+  xcodebuild -create-xcframework $args -output "$ROOT/Zim-new.xcframework" >/dev/null
   rm -rf "$ROOT/Zim.xcframework"
-  xcodebuild -create-xcframework $args -output "$ROOT/Zim.xcframework" >/dev/null
+  mv "$ROOT/Zim-new.xcframework" "$ROOT/Zim.xcframework"
 }
 
 fetch_all

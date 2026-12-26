@@ -3,8 +3,8 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// A Mac's library as Settings › Library and the model picker show it: the folder of ZIM archives
-/// its bridge searches (`library` in the bridge's catalog and admin status, Bridge/README.md),
+/// A library as Settings › Library and the model picker show it: this iPhone's or iPad's own
+/// (`LibraryStore`), or a Mac's, the folder of ZIM archives its bridge searches (`library` in the bridge's catalog and admin status, Bridge/README.md),
 /// what state that search is in, and the sources in search order.
 struct LibraryInfo: Equatable {
     enum State: String {
@@ -90,17 +90,44 @@ struct LibraryInfo: Equatable {
         return info.state == .none ? nil : info
     }
 
+    #if !targetEnvironment(macCatalyst)
+    /// This device's own, or nil with nothing downloaded.
+    static var device: LibraryInfo? {
+        let store = LibraryStore.shared
+        guard store.isReady else { return nil }
+        // Counted from the files until the library is open.
+        let sources = store.sources.isEmpty
+            ? LibraryPack.all.filter { store.files[$0.id] != nil }.map {
+                Source(id: $0.id, title: $0.title, search: "full", searched: true, duplicate: false)
+            } : store.sources
+        return LibraryInfo(state: .ready, message: "", folder: "", sources: sources)
+    }
+    #endif
+
+    /// "2026-08-01" as "Aug 2026".
+    static func month(_ date: String) -> String? {
+        let parts = date.split(separator: "-").compactMap { Int($0) }
+        guard parts.count >= 2, let when = Calendar(identifier: .gregorian).date(from: DateComponents(year: parts[0], month: parts[1])) else { return nil }
+        return when.formatted(.dateTime.month(.abbreviated).year())
+    }
+
     /// The model picker's Search Your Library row, for the Mac that answers (nil: this device's Gemma).
     enum PickerRow: Equatable {
         case hidden, setUp
         case toggle(LibraryInfo)
     }
 
-    /// A Mac's model that takes tools gets the row: the switch when that Mac has a library, Set
-    /// Up › on this Mac when it has none. A Gemma, a model without tools, or another Mac with no
-    /// library: no row.
+    /// Each model looks in the library where it runs. A Gemma, or a Mac's model that takes tools,
+    /// gets the row: the switch when there's a library, Set Up › on this device when there's none.
+    /// A model without tools, or another Mac with no library: no row.
     static func pickerRow(_ link: MacLink?) -> PickerRow {
-        guard let link else { return .hidden }  // this device's Gemma never looks things up
+        guard let link else {
+            #if targetEnvironment(macCatalyst)
+            return .hidden
+            #else
+            return device.map(PickerRow.toggle) ?? .setUp
+            #endif
+        }
         #if DEBUG
         if let fake = DebugLibrary.fake { return fake.state == .none ? (link.slot == .own ? .setUp : .hidden) : .toggle(fake) }
         #endif
@@ -138,8 +165,9 @@ extension LibraryInfo {
 
 /// Settings › Library. On a Mac that serves: the folder of ZIM files (Change…, Show in Finder,
 /// Stop Using), what's wrong with it when something is, with its one fix, and the sources in the
-/// order a search reads them. Before a folder: Choose Folder…. Elsewhere (iPhone, iPad, a Mac
-/// that can't run models): the answering Mac's library, to read.
+/// order a search reads them. Before a folder: Choose Folder…. iPhone and iPad: the packs this
+/// device can keep (`PackList`). There, and on a Mac that can't run models, also the answering
+/// Mac's library, to read.
 struct LibraryView: View {
     @Environment(Engine.self) private var engine
     @Environment(\.openURL) private var openURL
@@ -180,12 +208,15 @@ struct LibraryView: View {
 
     var body: some View {
         Form {
+            #if !targetEnvironment(macCatalyst)
+            PackList()
+            #endif
             if let library, library.state != .none {
                 folderSection(library)
                 sourcesSection(library)
             } else if editable {
                 welcome
-            } else {
+            } else if Device.isMac {
                 Section {
                     Text(answeringLink == nil
                          ? "Libraries are kept on a Mac that runs models. Once Lantern answers from one with a library, it shows here."
@@ -525,19 +556,12 @@ private struct LibrarySourceRow: View {
             parts.append(pages == 1 ? "1 page" : "\(Self.count(pages)) pages")
         }
         if let bytes = source.bytes, bytes > 0 { parts.append(LibraryInfo.size(bytes)) }
-        if let date = source.date.flatMap(Self.month) { parts.append(date) }
+        if let date = source.date.flatMap(LibraryInfo.month) { parts.append(date) }
         return parts.joined(separator: " · ")
     }
 
     /// 7,012, 71.7K, 104K, 10.9M.
     private static func count(_ n: Int) -> String {
         n < 10_000 ? n.formatted() : n.formatted(.number.notation(.compactName).precision(.significantDigits(1...3)))
-    }
-
-    /// "2026-08-01" as "Aug 2026".
-    private static func month(_ date: String) -> String? {
-        let parts = date.split(separator: "-").compactMap { Int($0) }
-        guard parts.count >= 2, let when = Calendar(identifier: .gregorian).date(from: DateComponents(year: parts[0], month: parts[1])) else { return nil }
-        return when.formatted(.dateTime.month(.abbreviated).year())
     }
 }

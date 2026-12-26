@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <dirent.h>
 #include <map>
@@ -84,21 +85,28 @@ struct Source {
     // The article titled exactly `q` (as typed, capitalized, or in title case), redirects followed.
     bool exactTitle(const std::string& q, std::string* path, std::string* title) const {
         if (!archive) return false;
-        std::vector<std::string> forms{q};
+        // Capitalised first, as titles are: a lowercase "burn" may be another article's redirect.
         std::string cap = q;
         if (!cap.empty() && cap[0] >= 'a' && cap[0] <= 'z') cap[0] = char(cap[0] - 'a' + 'A');
-        forms.push_back(cap);
+        std::vector<std::string> forms{cap, q};
         std::string tc = q;
         for (size_t i = 0; i < tc.size(); i++)
             if ((i == 0 || tc[i - 1] == ' ') && tc[i] >= 'a' && tc[i] <= 'z') tc[i] = char(tc[i] - 'a' + 'A');
         forms.push_back(tc);
         for (size_t f = 0; f < forms.size(); f++) {
             if (f > 0 && forms[f] == forms[f - 1]) continue;
-            try {
-                zim::Item item = archive->getEntryByTitle(forms[f]).getItem(true);
+            auto found = [&](zim::Item item) {
+                if (item.getTitle().find("(disambiguation)") != std::string::npos) return false;
                 *path = item.getPath();
                 *title = item.getTitle();
                 return true;
+            };
+            try {
+                if (found(archive->getEntryByTitle(forms[f]).getItem(true))) return true;
+                // Two entries may have the title, the article's own being the one at its path.
+                std::string at = forms[f];
+                std::replace(at.begin(), at.end(), ' ', '_');
+                if (found(archive->getEntryByPath(at).getItem(true))) return true;
             } catch (...) {}
         }
         return false;
@@ -265,6 +273,18 @@ std::string excerptFor(const std::vector<Section>& parts, const std::vector<std:
 
 // mwoffliner writes section redirects as tiny pages that refresh to "./Frostbite#Treatment".
 // Returns the entry they point at (and the fragment), or nothing for any other page.
+std::string percentDecoded(const std::string& s) {
+    auto hex = [](char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; };
+    std::string o;
+    for (size_t i = 0; i < s.size(); i++) {
+        if (s[i] == '%' && i + 2 < s.size() && hex(s[i + 1]) >= 0 && hex(s[i + 2]) >= 0) {
+            o += char(hex(s[i + 1]) * 16 + hex(s[i + 2]));
+            i += 2;
+        } else o += s[i];
+    }
+    return o;
+}
+
 std::unique_ptr<zim::Entry> refreshTarget(const zim::Archive& a, const zim::Item& item, std::string* fragment) {
     try {
         if (item.getSize() > 2048 || item.getMimetype().rfind("text/html", 0) != 0) return nullptr;
@@ -292,6 +312,8 @@ std::unique_ptr<zim::Entry> refreshTarget(const zim::Archive& a, const zim::Item
             target = target.substr(0, hash);
         }
         if (target.empty() || target.find("://") != std::string::npos) return nullptr;
+        target = percentDecoded(target);
+        if (fragment) *fragment = percentDecoded(*fragment);
         // Relative to the page's own folder.
         std::string path = item.getPath();
         size_t slash = path.rfind('/');
@@ -521,26 +543,29 @@ Json Library::read(const std::string& id, const std::string* section, int length
     return impl_->withReopen([&] { return readOnce(id, section, length); });
 }
 
-Json Library::searchOnce(const std::string& query, int limit, int excerpt) const {
-    auto t0 = Clock::now();
+namespace {
+
+struct Hit {
+    std::shared_ptr<Source> src;
+    std::string path, title;
+    int score = 0;
+    bool titleHit = false; // from a titles-only archive
+    bool exact = false;    // titled exactly as the query
+};
+
+std::string trimmedQuery(const std::string& query) {
     std::string q = query;
     while (!q.empty() && isspace((unsigned char)q.back())) q.pop_back();
     while (!q.empty() && isspace((unsigned char)q.front())) q.erase(0, 1);
     if (q.empty()) throw Error(kBadParams, "bad_params", "The search needs a query.");
     if (scalarCount(q) > 500) throw Error(kBadParams, "bad_params", "The query is too long (500 characters at most).");
-    limit = std::clamp(limit, 1, 20);
-    excerpt = std::clamp(excerpt, 50, 2000);
-    auto snap = impl_->current();
+    return q;
+}
+
+// The articles for a query, best first.
+std::vector<Hit> ranked(const Snapshot* snap, const std::string& q) {
     std::string folded = foldForMatch(q);
     std::vector<std::string> qwords = words(q);
-
-    struct Hit {
-        std::shared_ptr<Source> src;
-        std::string path, title;
-        int score = 0;
-        bool titleHit = false; // from a titles-only archive
-        bool exact = false;    // titled exactly as the query
-    };
     std::vector<Hit> hits;
 
     // 1. One merged full-text search over every active archive with an index (20 hits).
@@ -578,13 +603,13 @@ Json Library::searchOnce(const std::string& query, int limit, int excerpt) const
     });
 
     // 3. One per title: the best hit's position, the smallest archive's copy.
-    std::vector<Hit> ranked;
+    std::vector<Hit> best;
     std::map<std::string, size_t> byTitle;
     for (auto& h : hits) {
         std::string key = foldForMatch(h.title);
         auto it = byTitle.find(key);
-        if (it == byTitle.end()) { byTitle[key] = ranked.size(); ranked.push_back(h); continue; }
-        Hit& kept = ranked[it->second];
+        if (it == byTitle.end()) { byTitle[key] = best.size(); best.push_back(h); continue; }
+        Hit& kept = best[it->second];
         if (h.src->pages < kept.src->pages) {
             int score = std::max(kept.score, h.score);
             bool exact = kept.exact || h.exact;
@@ -610,10 +635,23 @@ Json Library::searchOnce(const std::string& query, int limit, int excerpt) const
             if (ioFailure(e)) throw;
         } catch (...) {}
     }
-    std::vector<Hit> candidates = ranked;
+    std::vector<Hit> candidates = best;
     if (!strong.empty()) candidates.insert(candidates.begin() + long(std::min<size_t>(2, candidates.size())), strong.front());
     for (size_t i = 1; i < strong.size(); i++) candidates.push_back(strong[i]);
     for (auto& w : weak) candidates.push_back(w);
+    return candidates;
+}
+
+} // namespace
+
+Json Library::searchOnce(const std::string& query, int limit, int excerpt) const {
+    auto t0 = Clock::now();
+    std::string q = trimmedQuery(query);
+    limit = std::clamp(limit, 1, 20);
+    excerpt = std::clamp(excerpt, 50, 2000);
+    auto snap = impl_->current();
+    std::vector<std::string> qwords = words(q);
+    std::vector<Hit> candidates = ranked(snap.get(), q);
 
     // 5. The first `limit`, each read for its excerpt: a section redirect stands for its article
     //    (and is dropped if that article is already in), and the excerpt comes from the clean text.
@@ -648,6 +686,517 @@ Json Library::searchOnce(const std::string& query, int limit, int excerpt) const
             .set("source_id", h.src->id)
             .set("excerpt", text)
             .set("score", h.score);
+        out.push(r);
+    }
+    Json j = Json::object();
+    j.set("results", out).set("searched", snap->full.size() + snap->titles.size()).set("ms", msSince(t0));
+    return j;
+}
+
+namespace {
+
+// A word without its commonest English endings, enough for "burns" to meet "burn" and "treating"
+// "treatment". For comparing words here only; Xapian stems its own.
+std::string stem(std::string w) {
+    static const std::map<std::string, const char*> irregular{
+        {"died", "die"}, {"dying", "die"}, {"dead", "die"}, {"death", "die"}, {"deaths", "die"}, {"broke", "break"}, {"broken", "break"},
+        {"bitten", "bit"}, {"burnt", "burn"}, {"bled", "bleed"}, {"swollen", "swell"}, {"froze", "freez"}, {"frozen", "freez"},
+        {"children", "child"}, {"teeth", "tooth"}, {"feet", "foot"}, {"fell", "fall"}, {"fallen", "fall"}, {"ate", "eat"}, {"eaten", "eat"},
+        {"drank", "drink"}, {"drunk", "drink"}, {"drove", "driv"}, {"driven", "driv"}};
+    auto known = irregular.find(w);
+    if (known != irregular.end()) return known->second;
+    for (const char* end : {"ifications", "ification", "ifying", "ifies", "ified", "ify", "ations", "ation", "ating", "ated", "ates", "ate"}) {
+        size_t n = strlen(end);
+        if (w.size() >= n + 3 && w.compare(w.size() - n, n, end) == 0) { w.resize(w.size() - n); return w; }
+    }
+    for (const char* end : {"ments", "ment", "ings", "ing", "ies", "ied", "ed", "es", "s", "e", "y"}) {
+        size_t n = strlen(end);
+        if (w.size() >= n + 3 && w.compare(w.size() - n, n, end) == 0) { w.resize(w.size() - n); break; }
+    }
+    return w;
+}
+
+// Words that carry no subject: left out of a question before it's searched and scored.
+bool isFiller(const std::string& w) {
+    static const std::set<std::string> filler{
+        "a", "an", "and", "are", "as", "at", "be", "best", "by", "can", "could", "did", "do", "does", "for", "from", "get", "give",
+        "had", "has", "have", "how", "i", "if", "in", "is", "it", "its", "me", "my", "of", "on", "or", "should", "so", "someone",
+        "tell", "that", "the", "their", "them", "there", "they", "this", "to", "was", "we", "were", "what", "when", "where",
+        "away", "far", "long", "many", "much", "old", "right", "now", "just", "please", "am", "he", "she", "his", "her", "him", "our", "us",
+        "which", "who", "why", "will", "with", "would", "you", "your"};
+    return filler.count(w) > 0;
+}
+
+// What a question is after, by the headings such sections go under: "How do I treat a burn?" is
+// answered under Management. 0 when it doesn't say.
+int purpose(const std::vector<std::string>& w) {
+    static const std::map<std::string, int> says = [] {
+        std::map<std::string, int> m;
+        const std::vector<std::vector<const char*>> spoken{
+            {}, {"treat", "treatment", "cure", "manage", "management", "aid", "help", "care", "heal", "therapy", "stop", "fix"},
+            {"symptom", "sign", "feel", "look", "tell"}, {"cause", "why"}, {"prevent", "prevention", "avoid", "safe", "safety"},
+            {"dose", "dosage", "much"}, {"history", "origin", "invent", "invention"}};
+        for (size_t i = 1; i < spoken.size(); i++) for (auto* w : spoken[i]) m.insert({stem(w), int(i)});
+        return m;
+    }();
+    for (auto& x : w) {
+        auto it = says.find(stem(x));
+        if (it != says.end() && it->second) return it->second;
+    }
+    return 0;
+}
+
+// How well a heading fits what's asked: over 1 for the sections it's about, under 1 for the ones
+// nobody asks an assistant about without saying so.
+double fits(const std::string& heading, int purpose) {
+    static const std::vector<std::vector<const char*>> under{
+        {}, {"treatment", "management", "first aid", "therapy", "care", "what to do", "emergency"},
+        {"signs", "symptoms", "presentation", "characteristics"}, {"cause", "risk factor", "mechanism", "pathophysiology", "explanation"},
+        {"prevention", "safety", "precautions", "preparedness", "contraindications", "pregnancy"},
+        {"dose", "dosage", "dosing", "how to take", "how much", "administration", "available forms"},
+        {"history", "discovery", "invention", "origin", "etymology"}};
+    std::string h = foldForMatch(heading);
+    if (h.empty()) return 1;
+    if (purpose > 0) for (auto* u : under[size_t(purpose)]) if (h.find(u) != std::string::npos) return 1.8;
+    if (purpose != 6)
+        for (auto* u : {"history", "etymology", "epidemiology", "society and culture", "research", "economics", "legal", "terminology", "in popular culture", "in animals", "other animals", "veterinary"})
+            if (h.find(u) != std::string::npos) return 0.35;
+    if (purpose == 0) for (auto* u : under[1]) if (h.find(u) != std::string::npos) return 1.25;
+    return 1;
+}
+
+// Whether a question asks, or only says what happened: "I burned my hand on the stove" wants to
+// know what to do about it.
+bool onlyTells(const std::vector<std::string>& w) {
+    static const std::set<std::string> asking{
+        "who", "what", "whats", "when", "where", "why", "how", "which", "is", "are", "was", "were", "do", "does", "did", "can", "could", "should",
+        "will", "would", "tell", "explain", "describe", "define", "list", "compare", "difference"};
+    static const std::set<std::string> people{"i", "my", "me", "he", "she", "his", "her", "we", "our", "someone", "somebody"};
+    bool person = false;
+    for (auto& x : w) {
+        if (asking.count(x)) return false;
+        person = person || people.count(x) > 0;
+    }
+    return person;
+}
+
+// Whether a passage says what to do first, before any hospital.
+bool saysWhatToDoFirst(const std::string& text) {
+    std::string t = foldForMatch(text);
+    for (auto* u : {"first aid", "immediately", "first action", "first step", "early ", "as soon as possible", "at home", "until help", "emergency services"})
+        if (t.find(u) != std::string::npos) return true;
+    return false;
+}
+
+// A title without what a website adds: "Paracetamol for children: medicine for pain and high
+// temperature - NHS" is about paracetamol for children.
+std::string plainTitle(const std::string& title) {
+    size_t end = title.size();
+    for (const char* mark : {" - ", " | ", " – ", " — ", ": "}) {
+        size_t at = title.find(mark);
+        if (at != std::string::npos && at >= 4) end = std::min(end, at);
+    }
+    return title.substr(0, end);
+}
+
+// Sections that hold no text to answer from.
+bool isApparatus(const std::string& heading) {
+    static const std::set<std::string> names{
+        "external links", "see also", "references", "further reading", "notes", "bibliography", "sources", "other websites",
+        "related pages", "citations", "footnotes", "notes and references", "gallery"};
+    return names.count(foldForMatch(heading)) > 0;
+}
+
+// A run of an article's text under one heading, at most about 900 characters.
+struct Passage {
+    size_t article = 0, order = 0;
+    std::string heading, text;
+    std::map<std::string, int> terms;
+    size_t length = 0;  // in words
+};
+
+void addPassages(std::vector<Passage>& out, size_t article, const std::vector<Section>& parts) {
+    size_t order = 0;
+    for (auto& part : parts) {
+        if (isApparatus(part.heading)) continue;
+        std::string sub, text;
+        auto flush = [&] {
+            size_t start = text.find_first_not_of(" \n");
+            if (start != std::string::npos && scalarCount(text) >= 12) {
+                Passage p;
+                p.article = article;
+                p.order = order++;
+                p.heading = part.heading.empty() ? sub : sub.empty() ? part.heading : part.heading + ": " + sub;
+                p.text = text.substr(start);
+                for (auto& w : words(p.text)) { p.terms[stem(w)]++; p.length++; }
+                out.push_back(std::move(p));
+            }
+            text.clear();
+        };
+        size_t i = 0;
+        while (i < part.text.size()) {
+            size_t e = part.text.find('\n', i);
+            if (e == std::string::npos) e = part.text.size();
+            std::string line = part.text.substr(i, e - i);
+            i = e + 1;
+            if (line.empty() || line.rfind("This page is issued from", 0) == 0) continue;
+            if (line[0] == '#') {
+                flush();
+                size_t h = line.find_first_not_of("# ");
+                sub = h == std::string::npos ? "" : line.substr(h);
+                continue;
+            }
+            if (!text.empty() && scalarCount(text) + scalarCount(line) > 900) flush();
+            // A paragraph longer than that on its own is cut at sentences.
+            while (scalarCount(line) > 1100) {
+                size_t cut = line.rfind(". ", 900);
+                if (cut == std::string::npos || cut < 300) break;
+                text += (text.empty() ? "" : "\n") + line.substr(0, cut + 1);
+                line = line.substr(cut + 2);
+                flush();
+            }
+            text += (text.empty() ? "" : "\n") + line;
+        }
+        flush();
+    }
+}
+
+} // namespace
+
+Json Library::passages(const std::string& query, const std::string& question, int length) const {
+    return impl_->withReopen([&] { return passagesOnce(query, question, length); });
+}
+
+// The parts of the best articles that answer a question, for a model with little room: whole
+// passages from up to three articles, `length` characters together. `query` names the articles, or
+// the subject, with commas between alternatives, best first; `question` is what was asked, its first
+// line the newest. Same shape as a search's results.
+Json Library::passagesOnce(const std::string& query, const std::string& question, int length) const {
+    auto t0 = Clock::now();
+    std::string q = trimmedQuery(query);
+    length = std::clamp(length, 300, 20000);
+    auto snap = impl_->current();
+
+    // The subject's words alone find more than a whole question does: every word has to match.
+    auto telling = [](const std::string& text) {
+        std::vector<std::string> out;
+        for (auto& w : words(text)) if (!isFiller(w) && std::find(out.begin(), out.end(), w) == out.end()) out.push_back(w);
+        return out;
+    };
+    auto isNumber = [](const std::string& w) { return !w.empty() && w.find_first_not_of("0123456789") == std::string::npos; };
+    std::vector<std::string> wanted;  // the alternatives
+    std::string split = q;
+    for (const char* versus : {" vs. ", " vs ", " versus "})  // "cold vs flu" is two subjects
+        for (size_t at; (at = split.find(versus)) != std::string::npos;) split.replace(at, strlen(versus), ", ");
+    for (size_t i = 0; i <= split.size() && wanted.size() < 4;) {
+        size_t e = std::min(split.find_first_of(",;\n", i), split.size());
+        std::string part = split.substr(i, e - i);
+        size_t a = part.find_first_not_of(" \"'"), b = part.find_last_not_of(" \"'.");
+        if (a != std::string::npos && b != std::string::npos && b >= a) wanted.push_back(part.substr(a, b - a + 1));
+        i = e + 1;
+    }
+    if (wanted.empty()) wanted.push_back(q);
+    std::string asked = question.substr(0, question.find('\n'));
+    std::vector<std::string> subject = telling(q), about = telling(asked);
+    if (subject.empty()) subject = words(q);
+    // "Contractions 5 minutes apart": the numbers are this person's, not an article's.
+    if (!question.empty()) about.erase(std::remove_if(about.begin(), about.end(), isNumber), about.end());
+    if (about.empty()) about = subject;
+    std::vector<std::string> every = subject;
+    for (auto& w : telling(question)) if (every.size() < 40 && std::find(every.begin(), every.end(), w) == every.end()) every.push_back(w);
+
+    auto saysWhichPart = [](const std::string& w) { return w == "first" || purpose({w}) != 0; };
+    // How much each word says: "moon" more than "distance". From how many pages have it.
+    std::map<std::string, double> rarity;
+    double pages = 1, rarest = 0.1;
+    for (auto& src : snap->full) pages += double(src->pages);
+    for (auto& w : every) {
+        double found = 0;
+        try {
+            std::lock_guard<std::mutex> g(searchLock());
+            if (zim::Searcher* searcher = snap->getSearcher()) found = double(searcher->search(zim::Query(w)).getEstimatedMatches());
+        } catch (...) {}
+        double r = std::log(1 + pages / (found + 20));
+        // "First aid", "treatment", "symptoms" say which part of an article is wanted, not which
+        // article: "burn first aid" is about burns, not First aid kit.
+        if (saysWhichPart(w)) r *= 0.4;
+        rarity[stem(w)] = std::max(rarity[stem(w)], r);
+        rarest = std::max(rarest, r);
+    }
+
+    struct Article { std::shared_ptr<Source> src; std::string path, title; std::set<std::string> titleTerms; double prior = 0; };
+    std::vector<Article> articles;
+    std::vector<Passage> pool;
+    std::map<std::string, size_t> seen;  // articles in the pool (or tried), by archive and path
+    const size_t none = size_t(-1);
+    // Reads an article into the pool. `names`: words of the query it's known by besides its title.
+    auto add = [&](const std::shared_ptr<Source>& src, const std::string& path, double prior, const std::vector<std::string>& names) {
+        try {
+            zim::Item item = src->archive->getEntryByPath(path).getItem(true);
+            if (auto target = refreshTarget(*src->archive, item, nullptr)) item = target->getItem(true);
+            std::string title = item.getTitle();
+            if (title.find("(disambiguation)") != std::string::npos) return;
+            // "Broken" is a hundred songs, and nobody's arm.
+            for (const char* work : {"album", "song", "film", "band", "novel", "ep", "tv series", "video game"})
+                if ((title.find("(" + std::string(work) + ")") != std::string::npos || title.find(" " + std::string(work) + ")") != std::string::npos) && std::find(every.begin(), every.end(), words(work).back()) == every.end()) return;
+            std::string key = src->id + "\n" + item.getPath();
+            auto known = seen.find(key);
+            if (known != seen.end()) {
+                if (known->second == none) return;
+                for (auto& w : names) articles[known->second].titleTerms.insert(stem(w));
+                articles[known->second].prior = std::max(articles[known->second].prior, prior);
+                return;
+            }
+            seen[key] = none;
+            size_t before = pool.size();
+            addPassages(pool, articles.size(), sectionsOf(item));
+            if (pool.size() == before) return;
+            seen[key] = articles.size();
+            Article a{src, item.getPath(), title, {}, prior};
+            for (auto& w : telling(plainTitle(title))) a.titleTerms.insert(stem(w));
+            for (auto& w : names) a.titleTerms.insert(stem(w));
+            articles.push_back(std::move(a));
+        } catch (Error&) {
+        } catch (std::exception& e) {
+            if (ioFailure(e)) throw;
+        } catch (...) {}
+    };
+
+    // By name, but as another article's redirect: a travel guide's Hypothermia is its Cold weather.
+    auto redirected = [](const std::string& title, const std::string& name) { return foldForMatch(title) == foldForMatch(name) ? 0 : 0.3; };
+    // Articles titled as an alternative: what the model asked for by name.
+    for (size_t k = 0; k < wanted.size(); k++)
+        for (auto& src : snap->sources) {
+            std::string path, title;
+            if (src->searched && src->archive && src->exactTitle(wanted[k], &path, &title))
+                add(src, path, 1.6 - 0.25 * double(k) - redirected(title, wanted[k]), telling(wanted[k]));
+        }
+    // Articles titled as a phrase of one, longest first: "hypothermia first aid" is about
+    // Hypothermia. A word found inside a longer title already matched ("attack", in "heart attack")
+    // isn't looked for on its own.
+    for (size_t k = 0; k < wanted.size(); k++) {
+        std::vector<std::string> part = telling(wanted[k]);
+        if (part.empty()) part = words(wanted[k]);
+        std::vector<bool> covered(part.size(), false);
+        double less = 1 - 0.15 * double(k);
+        // What it's about, less the words for a part of it: "burn treatment" asks for Burn by name.
+        std::vector<std::string> named;
+        for (auto& w : part) if (!saysWhichPart(w)) named.push_back(w);
+        for (size_t n = std::min<size_t>(4, part.size()); n > 0; n--) {
+            if (n == part.size() && n > 1 && articles.size() > 8) break;
+            for (size_t at = 0; at + n <= part.size() && articles.size() < 12; at++) {
+                bool inside = true;
+                for (size_t i = at; i < at + n; i++) inside = inside && covered[i];
+                if (inside) continue;
+                std::vector<std::string> names(part.begin() + long(at), part.begin() + long(at + n));
+                // Nor is it about First aid, which a travel guide has as Travel health kit.
+                if (n < part.size() && std::all_of(names.begin(), names.end(), saysWhichPart)) continue;
+                std::string phrase;
+                for (auto& w : names) phrase += (phrase.empty() ? "" : " ") + w;
+                std::vector<std::string> forms{phrase};
+                if (n == 1 && phrase.size() <= 5) {  // CPR, AIDS
+                    std::string upper = phrase;
+                    for (auto& c : upper) if (c >= 'a' && c <= 'z') c = char(c - 'a' + 'A');
+                    forms.push_back(upper);
+                }
+                if (n == 2) forms.push_back(names[0] + names[1]);  // snake bite: Snakebite
+                bool found = false;
+                for (auto& src : snap->sources) {
+                    if (!src->searched || !src->archive) continue;
+                    std::string path, title;
+                    bool hit = false;
+                    for (auto it = forms.rbegin(); it != forms.rend() && !hit; ++it) hit = src->exactTitle(*it, &path, &title);
+                    if (!hit) continue;
+                    double says = 0;
+                    for (auto& w : names) says = std::max(says, rarity[stem(w)] / rarest);
+                    add(src, path, names == named ? 1.6 - 0.25 * double(k) - redirected(title, phrase) : less * (0.2 * double(n) + 0.7 * says - 0.05 * double(at)), names);
+                    found = true;
+                }
+                if (found && n > 1) for (size_t i = at; i < at + n; i++) covered[i] = true;
+            }
+        }
+    }
+    // Then what the full-text search finds for each. Every word has to match, so when that's too
+    // little, again with fewer: without the last word, and without the one that says least.
+    std::vector<std::pair<std::string, double>> tries;
+    auto joined = [](const std::vector<std::string>& w) {
+        std::string s;
+        for (auto& x : w) s += (s.empty() ? "" : " ") + x;
+        return s;
+    };
+    auto attempt = [&](const std::vector<std::string>& w, double weight) {
+        std::string t = joined(w);
+        if (!t.empty() && std::none_of(tries.begin(), tries.end(), [&](auto& x) { return x.first == t; })) tries.push_back({t, weight});
+    };
+    for (size_t k = 0; k < wanted.size(); k++) attempt(telling(wanted[k]), 1 - 0.15 * double(k));
+    if (about != subject && about.size() <= 6) attempt(about, 0.8);
+    if (about.size() > 2) {
+        // The question's two most telling words: "grill", "garage".
+        auto two = about;
+        std::stable_sort(two.begin(), two.end(), [&](auto& a, auto& b) { return rarity[stem(a)] > rarity[stem(b)]; });
+        two.resize(2);
+        attempt(two, 0.75);
+    }
+    for (size_t k = 0; k < wanted.size() && k < 2; k++) {
+        auto shorter = telling(wanted[k]), key = shorter;
+        while (shorter.size() > 1) {
+            shorter.pop_back();
+            key.erase(std::min_element(key.begin(), key.end(), [&](auto& a, auto& b) { return rarity[stem(a)] < rarity[stem(b)]; }));
+            attempt(key, 0.7);
+            attempt(shorter, 0.7);
+        }
+    }
+    size_t limit = articles.size() + 8;
+    for (size_t n = 0; n < tries.size() && n < 8 && articles.size() < limit; n++) {
+        double rank = 0;
+        size_t before = articles.size(), most = n == 0 && wanted.size() == 1 ? 6 : 3;
+        for (auto& h : ranked(snap.get(), tries[n].first)) {
+            if (articles.size() >= limit || articles.size() >= before + most) break;
+            add(h.src, h.path, double(h.score) / 100.0 * tries[n].second - 0.06 * rank++, {});
+        }
+    }
+
+    std::vector<std::string> terms;
+    for (auto& w : every) { std::string t = stem(w); if (std::find(terms.begin(), terms.end(), t) == terms.end()) terms.push_back(t); }
+    // An article is judged by the newest question and the query, a passage by the question before
+    // it as well, a little.
+    std::map<std::string, double> weight;
+    for (auto& t : terms) weight[t] = 0.15;
+    for (auto& w : about) weight[stem(w)] = 0.5;
+    for (auto& w : subject) weight[stem(w)] = wanted.size() == 1 || weight[stem(w)] >= 0.5 ? 1 : 0.5;
+    std::vector<std::vector<const Passage*>> of(articles.size());
+    for (auto& p : pool) of[p.article].push_back(&p);
+    std::vector<std::set<std::string>> headings;
+    for (auto& p : pool) {
+        std::set<std::string> h;
+        for (auto& w : words(p.heading)) h.insert(stem(w));
+        headings.push_back(std::move(h));
+    }
+    auto has = [&](const Passage* p, const std::string& t) { return p->terms.count(t) || headings[size_t(p - pool.data())].count(t); };
+
+    // An article: how much of the query it has anywhere, how much in one place, how much in its
+    // title. One that never mentions a tooth isn't about a tooth knocked out, whatever its title
+    // ("Knocked Out", a song). `told`: words an article already chosen is about; the next is for
+    // the rest of the question ("burn with blisters": Blister, then Burn).
+    std::set<std::string> told, parts;
+    for (auto& w : every) if (saysWhichPart(w)) parts.insert(stem(w));
+    bool onlyParts = std::all_of(subject.begin(), subject.end(), saysWhichPart);
+    auto relevance = [&](size_t a) {
+        const Article& article = articles[a];
+        double all = 0.0001, holds = 0, about = 0, titled = 0, together = 0;
+        for (auto& t : terms) {
+            if (weight[t] < 0.5) continue;
+            double worth = weight[t] * rarity[t] * (told.count(t) ? 0.35 : 1);
+            all += weight[t] * rarity[t];
+            bool title = article.titleTerms.count(t) > 0 && !(parts.count(t) && !onlyParts);
+            if (title) { about += worth; titled += 1; }
+            if (title || std::any_of(of[a].begin(), of[a].end(), [&](auto* p) { return has(p, t); })) holds += worth;
+        }
+        for (auto* p : of[a]) {
+            double here = 0;
+            for (auto& t : terms) if (weight[t] >= 0.5 && (article.titleTerms.count(t) || has(p, t))) here += weight[t] * rarity[t] * (told.count(t) ? 0.35 : 1);
+            together = std::max(together, here);
+        }
+        double exact = titled / double(std::max<size_t>(1, article.titleTerms.size()));
+        // A travel guide is about its place: Wilmington's parking garages say nothing of a grill in one.
+        double place = article.src->id.rfind("wikivoyage", 0) == 0 && exact < 1 && article.prior < 1 ? 0.5 : 1;
+        return place * (holds / all) * (0.3 + together / all) * (1 + article.prior + (1 + 0.5 * exact) * about / all);
+    };
+    // A passage: the words that set it apart in its own article. In "Frostbite" every passage says
+    // frostbite; the ones to read for "frostbite treatment" are those about treatment.
+    std::vector<std::string> spoken = words(asked);
+    int after = purpose(spoken);
+    if (after == 0) after = purpose(words(q));
+    if (after == 0 && onlyTells(spoken)) after = 1;
+    auto ranking = [&](size_t a) {
+        double count = double(of[a].size()), average = 1;
+        for (auto* p : of[a]) average += double(p->length) / count;
+        std::map<std::string, double> holding;  // passages with each word
+        for (auto& t : terms) holding[t] = double(std::count_if(of[a].begin(), of[a].end(), [&](auto* p) { return has(p, t); }));
+        std::vector<std::pair<double, const Passage*>> out;
+        for (auto* p : of[a]) {
+            // The opening says what it is, and in an encyclopedia sums up the rest.
+            double score = p->order > 0 ? 0.01 : after == 1 || after == 5 ? 0.5 : 2;
+            for (auto& t : terms) {
+                double n = holding[t];
+                auto it = p->terms.find(t);
+                double tf = (it == p->terms.end() ? 0 : it->second) + (headings[size_t(p - pool.data())].count(t) ? 3 : 0);
+                double idf = std::log(1 + (count - n + 0.5) / (n + 0.5));
+                score += weight[t] * (0.3 + 0.7 * rarity[t] / rarest) * idf * tf * 2.2 / (tf + 1.2 * (0.25 + 0.75 * double(p->length) / average));
+            }
+            if (after == 1 && saysWhatToDoFirst(p->text)) score += 1.5;
+            out.push_back({(score + 0.3) * fits(p->heading, after), p});
+        }
+        // A section holds together: "Mild" and "Severe", under Signs and symptoms.
+        auto section = [](const Passage* p) { return p->heading.substr(0, p->heading.find(": ")); };
+        std::map<std::string, double> top;
+        for (auto& [score, p] : out) top[section(p)] = std::max(top[section(p)], score);
+        for (auto& [score, p] : out) if (!p->heading.empty()) score += 0.6 * top[section(p)];
+        std::stable_sort(out.begin(), out.end(), [](auto& x, auto& y) { return x.first > y.first; });
+        return out;
+    };
+
+    // Whole passages while they fit: the best article's best, then what a second and a third add.
+    std::vector<size_t> chosenArticles;
+    std::map<size_t, std::vector<const Passage*>> chosen;
+    size_t left = size_t(length);
+    double best = 0;
+    for (int turn = 0; turn < 3 && left >= 200; turn++) {
+        size_t article = none;
+        double top = 0;
+        for (size_t a = 0; a < articles.size(); a++) {
+            // Two archives' articles of one name: only the better one.
+            if (std::any_of(chosenArticles.begin(), chosenArticles.end(), [&](size_t c) { return foldForMatch(articles[c].title) == foldForMatch(articles[a].title); })) continue;
+            double r = relevance(a);
+            if (r > top) { top = r; article = a; }
+        }
+        // With room to spare, an article on the same subject will do.
+        if (article == none || (turn > 0 && top < best * (left * 2 > size_t(length) ? 0.08 : 0.25))) break;
+        if (turn == 0) {
+            best = top;
+            // Nothing found is titled for what was asked, and the best only shares some words with
+            // it: a medical encyclopedia, asked about a faucet. Better to say there's nothing.
+            double titled = 0, all = 0.0001;
+            for (auto& t : terms) if (weight[t] >= 0.5) all += weight[t] * rarity[t];
+            for (auto& a : articles) {
+                double here = 0;
+                for (auto& t : terms) if (weight[t] >= 0.5 && a.titleTerms.count(t)) here += weight[t] * rarity[t];
+                titled = std::max(titled, here);
+            }
+            if (titled < 0.2 * all && best < 1.8) break;
+        }
+        // The first article gets most of the room, unless it isn't about all of the question.
+        bool covers = true;
+        for (auto& t : terms) if (weight[t] >= 1 && rarity[t] > rarest * 0.6 && !articles[article].titleTerms.count(t)) covers = false;
+        size_t share = turn == 2 ? left : turn == 1 ? left * 2 / 3 : size_t(length) * (covers ? 4 : 3) / 5;
+        size_t used = 0;
+        for (auto& [score, p] : ranking(article)) {
+            size_t size = scalarCount(p->text) + scalarCount(p->heading) + 5;
+            if (used > 0 && (used + size > share || size > left)) continue;
+            if (size > left && !chosenArticles.empty()) continue;
+            if (!chosen.count(article)) chosenArticles.push_back(article);
+            chosen[article].push_back(p);
+            used += size;
+            left -= std::min(left, size);
+        }
+        if (!chosen.count(article)) break;
+        for (auto& t : articles[article].titleTerms) told.insert(t);
+    }
+    Json out = Json::array();
+    for (size_t i : chosenArticles) {
+        auto& list = chosen[i];
+        std::sort(list.begin(), list.end(), [](auto* a, auto* b) { return a->order < b->order; });
+        std::string text, heading;
+        for (auto* p : list) {
+            if (!text.empty()) text += "\n";
+            if (!p->heading.empty() && p->heading != heading) text += "## " + p->heading + "\n";
+            heading = p->heading;
+            text += p->text;
+        }
+        const Article& a = articles[i];
+        Json r = Json::object();
+        r.set("id", a.src->id + "/" + a.path).set("title", a.title).set("source", a.src->title).set("source_id", a.src->id)
+            .set("excerpt", excerptOf(text, size_t(length)));
         out.push(r);
     }
     Json j = Json::object();

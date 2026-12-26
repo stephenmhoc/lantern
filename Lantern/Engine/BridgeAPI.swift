@@ -313,11 +313,16 @@ nonisolated enum BridgeAPI {
         let query: String
         var limit = LibraryLookup.resultLimit
         var excerpt = LibraryLookup.excerptLimit
+        /// With these the excerpts are the passages that answer the question, `length` characters
+        /// together. A bridge from before them gives plain results.
+        var question: String?
+        var length: Int?
     }
 
-    struct LibrarySearchAnswer: Decodable {
-        struct Result: Decodable { let id: String; let title: String; let source: String?; let excerpt: String? }
+    struct LibrarySearchAnswer: Decodable, Sendable {
+        struct Result: Decodable, Sendable { let id: String; let title: String; let source: String?; let excerpt: String? }
         let results: [Result]
+        let passages: Bool?
     }
 
     struct LibraryReadRequest: Encodable {
@@ -326,7 +331,7 @@ nonisolated enum BridgeAPI {
         var length = LibraryLookup.readLength
     }
 
-    struct LibraryReadAnswer: Decodable {
+    struct LibraryReadAnswer: Decodable, Sendable {
         let id: String?
         let title: String?
         let source: String?

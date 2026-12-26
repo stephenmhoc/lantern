@@ -86,10 +86,13 @@ type searchHit struct {
 
 type searchResult struct {
 	Results  []searchHit `json:"results"`
-	Searched int         `json:"searched"` // the archives searched
+	Searched int         `json:"searched"`           // the archives searched
+	Passages bool        `json:"passages,omitempty"` // the excerpts are the passages that answer the question
 }
 
-func (l *library) search(ctx context.Context, query string, limit, excerpt int) (*searchResult, *libraryError) {
+// search runs the helper's "search", or its "passages" when asked for a length: the few articles
+// that answer the question, each with its most telling parts, that many characters together.
+func (l *library) search(ctx context.Context, query, question string, limit, excerpt, length int) (*searchResult, *libraryError) {
 	c, done, lerr := l.acquire(ctx)
 	if lerr != nil {
 		return nil, lerr
@@ -97,7 +100,11 @@ func (l *library) search(ctx context.Context, query string, limit, excerpt int) 
 	defer done()
 	ctx, cancel := context.WithTimeout(ctx, searchDeadline)
 	defer cancel()
-	raw, err := c.call(ctx, "search", map[string]any{"query": query, "limit": limit, "excerpt": excerpt})
+	method, params := "search", map[string]any{"query": query, "limit": limit, "excerpt": excerpt}
+	if length > 0 {
+		method, params = "passages", map[string]any{"query": query, "question": question, "length": length}
+	}
+	raw, err := c.call(ctx, method, params)
 	if err != nil {
 		return nil, helperError(err)
 	}
@@ -108,6 +115,7 @@ func (l *library) search(ctx context.Context, query string, limit, excerpt int) 
 	if res.Results == nil {
 		res.Results = []searchHit{}
 	}
+	res.Passages = length > 0
 	return res, nil
 }
 
@@ -179,15 +187,18 @@ func clamp(v, def, lo, hi int) int {
 
 func (b *bridge) librarySearch(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Query   string `json:"query"`
-		Limit   int    `json:"limit"`
-		Excerpt int    `json:"excerpt"`
+		Query    string `json:"query"`
+		Limit    int    `json:"limit"`
+		Excerpt  int    `json:"excerpt"`
+		Question string `json:"question"` // what the person asked, to pick passages for
+		Length   int    `json:"length"`   // the passages' characters; 0 for plain results
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&body); err != nil || strings.TrimSpace(body.Query) == "" {
 		apiErrorCode(w, http.StatusBadRequest, "bad_request", "A search needs a query.", nil)
 		return
 	}
-	res, lerr := b.library.search(r.Context(), strings.TrimSpace(body.Query), clamp(body.Limit, 5, 1, 20), clamp(body.Excerpt, 500, 50, 2000))
+	res, lerr := b.library.search(r.Context(), strings.TrimSpace(body.Query), body.Question,
+		clamp(body.Limit, 5, 1, 20), clamp(body.Excerpt, 500, 50, 2000), clamp(body.Length, 0, 300, 20000))
 	if lerr != nil {
 		writeLibraryError(w, lerr)
 		return

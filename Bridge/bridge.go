@@ -18,7 +18,7 @@ import (
 	"time"
 )
 
-const version = "0.4.0"
+const version = "0.5.0"
 
 // What the bridge keeps in `settings.json`, edited by the Mac app (or by hand).
 type settings struct {

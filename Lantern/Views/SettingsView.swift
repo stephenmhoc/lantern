@@ -10,8 +10,8 @@ enum SettingsPage: Hashable {
     case models
     /// The paired Mac and pairing, on a Mac also what it serves, and Tailscale (`ConnectionsView`).
     case connections
-    /// The Mac's folder of ZIM archives that its models look things up in (`LibraryView`); on
-    /// iPhone and iPad, read-only, the answering Mac's.
+    /// What models look things up in (`LibraryView`): on iPhone and iPad the packs downloaded
+    /// there, on a Mac its folder of ZIM archives.
     case library
     case personalization
     /// The Mac: another Mac it uses, or pairing with one (`ComputersView`), from Connections.
@@ -86,8 +86,7 @@ struct SettingsStack: View {
     }
 }
 
-/// The sheet's root: General, Models, Connections and (once the answering Mac has one) Library,
-/// each with what it's set to, then which build this is.
+/// The sheet's root: General, Models, Library and Connections, each with what it's set to, then which build this is.
 struct SettingsView: View {
     @Environment(Engine.self) private var engine
     @Environment(\.dismiss) private var dismiss
@@ -98,10 +97,10 @@ struct SettingsView: View {
             Section {
                 row(.general, value: nil)
                 row(.models, value: selection.title)
+                #if !targetEnvironment(macCatalyst)
+                row(.library, value: (LibraryInfo.device ?? LibraryInfo.answering(engine))?.summary ?? "None")
+                #endif
                 row(.connections, value: engine.mac.isConfigured ? engine.mac.computerName : "Not Paired")
-                if let library = LibraryInfo.answering(engine) {
-                    row(.library, value: library.summary)
-                }
             } footer: {
                 SettingsAbout().padding(.top, 24)
             }

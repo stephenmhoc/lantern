@@ -190,6 +190,10 @@ def call(m, p):
         hits = [h for h in DATA["search"].get(p["query"].lower(), []) if h[0] in active]
         return {"results": [{"id": a + "/" + path, "title": t, "source": active[a]["title"], "source_id": a, "excerpt": e[: p.get("excerpt", 500)], "score": 50}
                             for a, path, t, e in hits[: p.get("limit", 5)]], "searched": len(active), "ms": 3}
+    if m == "passages":
+        hits = [h for h in DATA["search"].get(p["query"].lower(), []) if h[0] in active][:3]
+        return {"results": [{"id": a + "/" + path, "title": t, "source": active[a]["title"], "source_id": a, "excerpt": "PASSAGE " + e} for a, path, t, e in hits],
+                "searched": len(active), "ms": 3}
     if m == "read":
         time.sleep(flag("hang-read") or 0)
         sid, _, path = p["id"].partition("/")
@@ -218,7 +222,7 @@ def handle(msg):
         try: os.rename(os.path.join(CTL, "silent"), os.path.join(CTL, "silent.used"))
         except OSError: pass
     if silent[0]: return
-    if m in ("open", "search", "read"): log({"pid": os.getpid(), "id": mid, "method": m, "params": p})
+    if m in ("open", "search", "passages", "read"): log({"pid": os.getpid(), "id": mid, "method": m, "params": p})
     if m == "notifications/cancelled": log({"pid": os.getpid(), "cancelled": p.get("requestId")})
     if mid is None: return
     try:
@@ -266,7 +270,7 @@ token = pair(DIR, PORT)
 # No folder.
 _, st = admin(DIR, "GET", "/status")
 l = library(DIR)
-check(st["version"] == "0.4.0" and l["state"] == "none" and l["sources"] == [] and l["waiting"] == 0 and "homebrew" not in l, f"bridge {st['version']}, no folder: {l['state']}")
+check(st["version"] == "0.5.0" and l["state"] == "none" and l["sources"] == [] and l["waiting"] == 0 and "homebrew" not in l, f"bridge {st['version']}, no folder: {l['state']}")
 code, cat = https(PORT, "GET", "/lantern/v1/models", token=token)
 check(code == 200 and cat.get("library", {}).get("state") == "none", "the catalog has the library: none")
 code, e = search("frostbite")
@@ -318,6 +322,10 @@ check(code == 200 and len(r["results"]) == 2 and all(len(h["excerpt"]) <= 60 for
 search("frostbite treatment", excerpt=5000)
 p = [c for c in calls() if c.get("method") == "search"][-1]["params"]
 check(p["excerpt"] == 2000, f"excerpt 5000 asked: the helper's 2000 at most ({p['excerpt']})")
+code, r = search("frostbite treatment", question="my toes are numb", length=8000)
+p = [c for c in calls() if c.get("method") == "passages"][-1]["params"]
+check(code == 200 and r.get("passages") is True and len(r["results"]) == 3 and r["results"][0]["excerpt"].startswith("PASSAGE ")
+      and p == {"query": "frostbite treatment", "question": "my toes are numb", "length": 8000}, f"with a length: passages, picked for the question ({p})")
 c = Unix(DIR, timeout=10); c.request("POST", "/library/install"); code = c.getresponse().status
 check(code in (404, 405), f"POST /library/install is gone: {code}")
 code, r = search("Moby Dick")

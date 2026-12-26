@@ -344,9 +344,9 @@ final class MacLink {
             return nil
         }
         let code = (answer.1 as? HTTPURLResponse)?.statusCode
-        if code == 401 { refusal.withLock { $0 = .notPaired } }
+        if code == 401 { refusal.withLock { $0[slot] = .notPaired } }
         if code == 200, let catalog = try? BridgeAPI.decoder.decode(BridgeAPI.Catalog.self, from: answer.0) {
-            refusal.withLock { $0 = nil }
+            refusal.withLock { $0[slot] = nil }
             return served(catalog)
         }
         guard code == 404 else { return nil }
@@ -354,9 +354,9 @@ final class MacLink {
     }
 
     private static func noteRefusal(_ error: Error, slot: MacPairing.Slot) {
-        if MacPairing.isUntrusted(error, slot: slot) { refusal.withLock { $0 = .untrusted } }
+        if MacPairing.isUntrusted(error, slot: slot) { refusal.withLock { $0[slot] = .untrusted } }
         // Not paired: the bridge's own certificate can't be trusted yet, so nothing was sent.
-        else if !MacPairing.isPaired(slot), MacPairing.isCertificateError(error) { refusal.withLock { $0 = .notPaired } }
+        else if !MacPairing.isPaired(slot), MacPairing.isCertificateError(error) { refusal.withLock { $0[slot] = .notPaired } }
     }
 
     /// What a catalog says the Mac serves, and why it serves nothing.
@@ -398,22 +398,22 @@ final class MacLink {
             return nil
         }
         let code = (answer.1 as? HTTPURLResponse)?.statusCode
-        if code == 401 { refusal.withLock { $0 = .notPaired } }
+        if code == 401 { refusal.withLock { $0[slot] = .notPaired } }
         if code == 503 {
-            refusal.withLock { $0 = nil }
+            refusal.withLock { $0[slot] = nil }
             let message = (try? JSONDecoder().decode(BridgeAPI.ErrorBody.self, from: answer.0))?.message
             return Served(models: [], notServing: message ?? "")
         }
         guard code == 200, let list = try? JSONDecoder().decode(BridgeAPI.ModelList.self, from: answer.0) else { return nil }
-        refusal.withLock { $0 = nil }
+        refusal.withLock { $0[slot] = nil }
         return Served(models: list.data.map {
             ServedModel(name: $0.id, contextLength: $0.lantern?.context_length, capabilities: $0.capabilities)
         }, notServing: nil)
     }
 
-    /// Why the computer last turned Lantern away (no pairing, or not the paired certificate), so a
+    /// Why each computer last turned Lantern away (no pairing, or not the paired certificate), so a
     /// reply that can't reach it says that rather than "can't reach". Cleared when it answers.
-    nonisolated static let refusal = OSAllocatedUnfairLock<MacError?>(initialState: nil)
+    nonisolated static let refusal = OSAllocatedUnfairLock<[MacPairing.Slot: MacError]>(initialState: [:])
 
     /// Stops when the reading task is cancelled. A route that has gone stale (left home, Wi-Fi
     /// dropped) gets one fresh check and retry before giving up. The `Request` returned with the
@@ -450,6 +450,7 @@ final class MacLink {
         var model = model
         var tools = await offeredTools(model: model, search: search, library: library)
         let turns = BridgeAPI.messages(messages)
+        let question = LibraryLookup.question(in: messages)
         // This reply's calls are numbered on from the history's, as `BridgeAPI.messages` will
         // number them when the chat is sent again: the turns stay byte for byte what was streamed.
         let callsBefore = BridgeAPI.callCount(messages)
@@ -477,6 +478,7 @@ final class MacLink {
                     var lookupsMade = 0
                     var callsMade = callsBefore
                     var answerNow = false
+                    var hasText = false
                     var total = GenerationStats()
                     var sent = ContinuousClock.now
                     while true {
@@ -502,6 +504,7 @@ final class MacLink {
                                 }
                                 if let t = delta.content, !t.isEmpty {
                                     if firstToken == nil { firstToken = .now }
+                                    hasText = true
                                     continuation.yield(.text(t))
                                 }
                                 for call in delta.tool_calls ?? [] {
@@ -519,8 +522,11 @@ final class MacLink {
                                 if reason == "length" { total.stopReason = .contextFull }
                             }
                         }
-                        // Ended without finishing: the connection closed (Stop, or the computer went away).
-                        guard finished else { break }
+                        // Ended without finishing: Stop, or the Mac (its Splash, its bridge) went away.
+                        guard finished else {
+                            try Task.checkCancellation()
+                            throw MacError.refused("\(computerName) stopped before the answer was finished.")
+                        }
                         let end = ContinuousClock.now
                         if rounds == 0 {
                             // URLSession reports the connection's metrics as the task ends.
@@ -536,6 +542,10 @@ final class MacLink {
                         let searchCalls = calls.filter { $0.search != nil }
                         let lookupCalls = Array(calls.filter { $0.lookup != nil }.prefix(LibraryLookup.lookupLimit - lookupsMade))
                         guard total.stopReason != .contextFull, rounds < maxRounds, !searchCalls.isEmpty || !lookupCalls.isEmpty else {
+                            // A call that couldn't be read, and nothing said: not an empty answer.
+                            if !hasText, !pending.isEmpty, total.stopReason != .contextFull {
+                                throw MacError.refused("The model tried to look something up and didn't manage it. Try again.")
+                            }
                             request.timings = timings
                             continuation.yield(.done(total))
                             break
@@ -558,7 +568,7 @@ final class MacLink {
                             lookupsMade += 1
                             try Task.checkCancellation()
                             continuation.yield(.looking(Self.lookingText(asked)))
-                            let result = await self.lookUp(asked)
+                            let result = await self.lookUp(asked, question: question)
                             try Task.checkCancellation()
                             lookups.append(result)
                             continuation.yield(.looked(result))
@@ -629,7 +639,7 @@ final class MacLink {
         metrics: ConnectMetrics, retry: Bool
     ) async throws -> (URLSession.AsyncBytes, URLResponse) {
         guard let host = route.host, var request = MacPairing.request(host, "/v1/chat/completions", timeout: 120, slot: slot) else {  // between bytes, not overall
-            throw Self.refusal.withLock { $0 } ?? MacError.unreachable
+            throw Self.refusal.withLock { [slot] in $0[slot] } ?? MacError.unreachable
         }
         guard !model.isEmpty else { throw MacError.noModel }
         request.httpMethod = "POST"
@@ -846,7 +856,8 @@ nonisolated enum MacError: LocalizedError {
     case unreachable, noModel, http(Int, model: String, message: String?), server(String), noVision(String)
     /// The Mac serves another model now (another device switched it): the one it names.
     case modelChanged(String)
-    /// The bridge turned a request down, in its own words (switching or downloading a model).
+    /// The bridge turned a request down, in its own words (switching or downloading a model), or
+    /// what went wrong in a sentence of ours.
     case refused(String)
     /// The computer turned down the access key, or answered with a certificate other than the paired one.
     case notPaired, untrusted

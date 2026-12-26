@@ -24,10 +24,9 @@ final class Conversation {
     /// Whether the model may search the web while answering in this chat (the picker's switch,
     /// beside Think First). It only happens with a Tavily key in Settings.
     var webSearch: Bool = false
-    /// Whether a Mac's model may look things up in that Mac's library while answering in this
-    /// chat (the picker's Search Your Library). Only when the answering Mac has a ready library and
-    /// its model takes tools. False in chats from before it existed; new chats start with
-    /// `ChatDefaults.library` (on until turned off).
+    /// Whether the model answering may look things up in the library: the one downloaded to this
+    /// device for its Gemma, that Mac's for a Mac's model (the picker's Search Your Library). Only
+    /// when that library is ready. New chats take `ChatDefaults.library` (on until turned off).
     var librarySearch: Bool = false
     /// Never used any more (chats could be pinned). Kept so existing stores open.
     var pinned: Bool = false
@@ -162,7 +161,7 @@ struct StoredMessage: Codable, Hashable, Identifiable {
     /// The web searches the model ran for this answer, in order. Nil for none, and for replies
     /// from before searching existed.
     var searches: [WebSearch]?
-    /// The library lookups a Mac's model made for this answer, in order. Nil for none, and for
+    /// The library lookups the model made for this answer, in order. Nil for none, and for
     /// replies from before the library existed. Rendered back after `searches`.
     var lookups: [LibraryLookup]?
 
@@ -204,12 +203,22 @@ struct StoredMessage: Codable, Hashable, Identifiable {
         thinking = chosen.thinking
         footnote = chosen.footnote
         error = chosen.error
+        errorKind = chosen.error == nil ? nil : .other
+        cutOff = chosen.metrics?.cutOff.flatMap(StopReason.init)
         thoughtSeconds = chosen.thoughtSeconds
         metrics = chosen.metrics
         searches = chosen.searches
         lookups = chosen.lookups
         versions = list
         versionIndex = index == list.count ? nil : index
+    }
+
+    /// Forgets the newest answer, one with nothing to show, while an older one shows.
+    mutating func dropLastVersion() {
+        guard versionIndex != nil, var others = versions, !others.isEmpty else { return }
+        others.removeLast()
+        versions = others.isEmpty ? nil : others
+        if versionIndex == others.count { versionIndex = nil }
     }
 }
 

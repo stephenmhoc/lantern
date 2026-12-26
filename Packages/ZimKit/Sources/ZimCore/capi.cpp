@@ -51,6 +51,7 @@ Json call(Library& library, const std::string& method, const Json& params) {
     if (method == "sources") return library.sources();
     if (method == "search")
         return library.search(stringParam(params, "query", true), intParam(params, "limit", 5), intParam(params, "excerpt", 500));
+    if (method == "passages") return library.passages(stringParam(params, "query", true), stringParam(params, "question", false), intParam(params, "length", 4000));
     if (method == "read") {
         int length = intParam(params, "length", intParam(params, "max", 8000));
         const Json& sec = params["section"];
@@ -120,6 +121,10 @@ char* zk_sources(zk_library* l) {
 
 char* zk_search(zk_library* l, const char* query, int limit, int excerpt) {
     return guarded(l, [&] { return l->library.search(orEmpty(query), limit ? limit : 5, excerpt ? excerpt : 500); });
+}
+
+char* zk_passages(zk_library* l, const char* query, const char* question, int length) {
+    return guarded(l, [&] { return l->library.passages(orEmpty(query), orEmpty(question), length ? length : 4000); });
 }
 
 char* zk_read(zk_library* l, const char* id, const char* section, int length) {

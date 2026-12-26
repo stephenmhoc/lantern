@@ -213,7 +213,7 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UIGe
                 guard let self, let reply = conversation.messages.last else { return }
                 switch ui {
                 case "article":
-                    if let read = AssistantCell.articlesRead(reply.lookups ?? []).first { onOpenArticle?(ArticleRequest(read: read)) }
+                    if let read = AssistantCell.articlesRead(reply.lookups ?? []).first { onOpenArticle?(read) }
                 case "compare" where reply.comparison != nil: showComparison(reply.id)
                 case "comparepicker" where !reply.isUser: showComparePicker(for: reply.id)
                 default: break

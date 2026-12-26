@@ -13,8 +13,11 @@ struct ArticleRequest: Identifiable, Hashable {
     let source: String
     /// The section the model asked for, where the article opens.
     var section: String?
-    /// The text the model was shown, kept with the reply: what there is to read with the Mac away.
+    /// The text the model was shown, kept with the reply: what there is to read when the article
+    /// isn't here any more, or its Mac is away.
     var excerpt: String?
+    /// Whether `excerpt` is passages from around the article, which are marked in it.
+    var isPassages = false
 
     /// "Wikipedia, in your library".
     var place: String { source.isEmpty ? "In your library" : "\(source), in your library" }
@@ -25,10 +28,15 @@ extension ArticleRequest {
         self.init(id: lookup.id ?? "", title: lookup.title ?? lookup.id ?? "Article", source: lookup.sourceTitle ?? "",
                   section: lookup.section, excerpt: lookup.text)
     }
+
+    /// What a search on a device brought back from one article.
+    init(passages result: LibraryLookup.Result) {
+        self.init(id: result.id, title: result.title, source: result.source, excerpt: result.excerpt, isPassages: true)
+    }
 }
 
-/// A library article, as the Mac's library has it: beside the chat on the Mac and a wide iPad, a
-/// sheet on iPhone. With the Mac out of reach, the part of it the reply kept.
+/// A library article, whole, from this device's library or a Mac's: beside the chat on the Mac and
+/// a wide iPad, a sheet on iPhone. With neither to hand, the part of it the reply kept.
 struct ArticleReader: View {
     let article: ArticleRequest
     /// In a sheet the title sits between the buttons; beside the chat they're together at the left.
@@ -152,11 +160,15 @@ struct ArticleReader: View {
 }
 
 extension Engine {
-    /// An article's whole text (up to what the bridge gives at once), from the Mac whose library
-    /// has it: the one that answers now if it does, else either Mac this device uses.
+    /// An article's whole text (up to what a library gives at once): from this device's library if
+    /// it's there, else from the Mac whose library has it: the one that answers now if it does,
+    /// else either Mac this device uses.
     func article(_ id: String) async -> LibraryLookup {
         #if DEBUG
         if DebugLibrary.fake != nil, let text = DebugLibrary.article(id) { return text }
+        #endif
+        #if !targetEnvironment(macCatalyst)
+        if library.isReady, let read = await library.local.read(id, length: 100_000) { return read }
         #endif
         var links = [ModelSelection.shared.link, thisMac, mac].compactMap { $0 }.filter(\.isConfigured)
         links = links.enumerated().filter { i, link in !links[..<i].contains { $0 === link } }.map(\.element)
@@ -165,7 +177,7 @@ extension Engine {
         let known = links.filter { $0.library?.sources?.contains { $0.id == archive } == true }
         links = known + links.filter { link in !known.contains { $0 === link } }
         var answer = LibraryLookup.read(id)
-        answer.error = "The library is on a Mac, and none is paired."
+        answer.error = Device.isMac ? "It's in another device's library." : "It isn't in this \(Device.name)'s library."
         for (i, link) in links.enumerated() where !Task.isCancelled {
             if link.route.host == nil { await link.resolve() }
             let read = await link.lookUp(.read(id), length: 50_000)
@@ -249,6 +261,14 @@ private struct ArticleText: UIViewRepresentable {
             return name.localizedCaseInsensitiveContains(section) || section.localizedCaseInsensitiveContains(name)
         }
         let body = UIFont.preferredFont(forTextStyle: .body)
+        // The passages the answer was written from are marked, and it opens at the first of them.
+        // (One may be part of a long paragraph, or cut short with an ellipsis.)
+        let marked = article.isPassages && note == nil
+            ? (article.excerpt ?? "").components(separatedBy: "\n")
+                .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "…").union(.whitespaces)) }
+                .filter { !$0.hasPrefix("#") && $0.count > 24 }
+            : []
+        var heading: Int?
         add(article.title, UIFont.preferredFont(forTextStyle: .title1).bold(), after: 4)
         add(article.place, .preferredFont(forTextStyle: .subheadline), .quietLabel, after: 12)
         if let note { add(note, .preferredFont(forTextStyle: .footnote), .quietLabel, after: 14) }
@@ -258,15 +278,29 @@ private struct ArticleText: UIViewRepresentable {
             if line.hasPrefix("## ") {
                 let name = String(line.dropFirst(3))
                 if isTarget(name) { target = out.length }
+                heading = out.length
                 add(name, UIFont.preferredFont(forTextStyle: .title3).bold(), before: 14, after: 6)
             } else if line.hasPrefix("###") {
                 let name = String(line.drop { $0 == "#" || $0 == " " })
                 if isTarget(name) { target = out.length }
+                heading = heading ?? out.length
                 add(name, UIFont.preferredFont(forTextStyle: .headline), before: 8, after: 4)
-            } else if line.hasPrefix("- ") {
-                add("•\t" + line.dropFirst(2), body, after: 4, indent: 18)
             } else {
-                add(line, body)
+                let start = out.length
+                if line.hasPrefix("- ") {
+                    add("•\t" + line.dropFirst(2), body, after: 4, indent: 18)
+                } else {
+                    add(line, body)
+                }
+                let shown = (out.string as NSString).substring(from: start) as NSString
+                for passage in marked where line.contains(passage) {
+                    // As shown: a list's "- " is a bullet.
+                    let range = shown.range(of: passage.hasPrefix("- ") ? String(passage.dropFirst(2)) : passage)
+                    guard range.location != NSNotFound else { continue }
+                    if target == nil { target = heading ?? start }
+                    out.addAttribute(.backgroundColor, value: UIColor.passage, range: NSRange(location: start + range.location, length: range.length))
+                }
+                heading = nil
             }
         }
         return (out, target)

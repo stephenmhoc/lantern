@@ -265,16 +265,15 @@ struct ModelMenu: View {
         }
     }
 
-    /// Search Your Library: only for a Mac's model that takes tools. With a library there, the
-    /// chat's switch; on this Mac with none yet, a row to Settings › Library; else nothing (an
-    /// iPhone never sets one up).
+    /// Search Your Library, in the library where the model runs. With one there, the chat's switch;
+    /// on this device with none yet, a row to Settings › Library; for another Mac's model, nothing.
     @ViewBuilder private var library: some View {
         switch LibraryInfo.pickerRow(selection.link) {
         case .hidden:
             EmptyView()
         case .setUp:
             Divider().padding(.leading, 16)
-            setUp("books.vertical", "Search Your Library", "Offline Wikipedia and more", hint: "Opens Settings to pick a folder of ZIM files", showLibrary)
+            setUp("books.vertical", "Search Your Library", "Offline Wikipedia and more", hint: Device.isMac ? "Opens Settings to pick a folder of ZIM files" : "Opens Settings to download a library", showLibrary)
         case .toggle(let library):
             Divider().padding(.leading, 16)
             Toggle(isOn: librarySearch) { text("books.vertical", "Search Your Library", libraryNote(library)) }
@@ -283,7 +282,11 @@ struct ModelMenu: View {
     }
 
     private func libraryNote(_ library: LibraryInfo) -> String {
-        let place = selection.place == .thisMac ? "this Mac" : selection.link?.computerName ?? "your Mac"
+        let place = switch selection.place {
+        case .device: "this \(Device.name)"
+        case .thisMac: "this Mac"
+        case .pairedMac: selection.link?.computerName ?? "your Mac"
+        }
         return switch library.state {
         case .ready: "\(library.summary) on \(place)"
         case .starting: "Starting on \(place)"
@@ -390,12 +393,11 @@ struct ModelMenu: View {
         })
     }
 
-    /// Only a Mac's model looks things up, and the Mac runs the lookups: nothing on this device to
-    /// prepare when it flips.
     private var librarySearch: Binding<Bool> {
         Binding(get: { conversation.librarySearch }, set: { on in
             conversation.librarySearch = on
             ChatDefaults.remember(conversation)
+            engine.prepare(conversation)  // a Gemma's system turn changed, as with the web
         })
     }
 }

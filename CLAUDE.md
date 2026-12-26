@@ -43,7 +43,9 @@ Apple Intelligence only names chats (`ChatTitler`).
 - `Lantern/Engine`: `Engine` owns the one generation (send, stop, retry, compare, `prepare`, saved
   state, leaving the app); `ModelSelection` the pick; `ModelContracts` (`ModelPlace`,
   `AvailableModel`, `MacProblem`); `ModelCatalog` the Gemmas and their options; `ModelStore` their
-  downloads; `MacLink`/`MacLink+Models`/`BridgeAPI`/`MacPairing`/`Tailnet` the Macs; `WebSearcher`
+  files; `Downloads` the one background session (`DownloadOwner`: the models and the packs);
+  `LibraryStore` the library on this device (`LibraryPack.all`, checked and updated),
+  `KiwixCatalog` its newest editions, `LocalLibrary` ZimCore over them; `MacLink`/`MacLink+Models`/`BridgeAPI`/`MacPairing`/`Tailnet` the Macs; `WebSearcher`
   Tavily; `ChatTitler` titles.
 - `Lantern/Chat`: the chat screen, in UIKit (`ChatViewController`; `ChatScreen` at its end is the
   SwiftUI wrapper with the title and `ChatBanner`). `ComposerView` (one row, a
@@ -78,8 +80,8 @@ Apple Intelligence only names chats (`ChatTitler`).
   own under it, its version and its one fix; a model Splash is missing or too old for has a
   Download that updates Splash first, in the bridge: `update_splash`),
   `ModelSetupView` (the welcome only), `SettingsView` (`SettingsPage`; four parts: General, the
-  masked Tavily key, Personalization, Show Reply Stats, iCloud; Models; Library (`LibraryView`, the
-  Mac's ZIM folder; also on a device paired to a Mac with one); Connections, the Mac and
+  masked Tavily key, Personalization, Show Reply Stats, iCloud; Models; Library (`LibraryView`:
+  `PackList`, the packs on an iPhone or iPad; on the Mac its ZIM folder; also a paired Mac's); Connections, the Mac and
   Tailscale; the sheet's root lists them with their values, then the build and its expiry, then
   the GPL line, Source Code and Acknowledgements),
   `PersonalizationView`, `Computers/` (Settings › Connections: the paired Mac, or pairing;
@@ -92,7 +94,8 @@ Apple Intelligence only names chats (`ChatTitler`).
   switch starts the next only once the last (launcher and engine, its whole process group) has
   exited (`procs.go`, Bridge/README.md "One Splash, ever"); `bridge-e2e.sh --fake` proves it. It also runs `lantern-zim` for the library (below). `scripts/mac-bundle.sh` builds both into the Mac app with its LaunchAgent.
 - `Packages/ZimKit` (C++): the library's core over our own libzim build (`scripts/fetch-libzim.sh`,
-  no mmap) and `lantern-zim`, its helper on the Mac, newline JSON-RPC over stdio. Its protocol is in
+  no mmap), linked into the iPhone and iPad app (the C API, `zimkit.h`) and run on the Mac as
+  `lantern-zim`, a helper, newline JSON-RPC over stdio. Its protocol is in
   its README.
 
 ## Commands
@@ -100,7 +103,7 @@ Apple Intelligence only names chats (`ChatTitler`).
 ```sh
 scripts/fetch-llama.sh      # pinned llama.cpp xcframework into Vendor/ (gitignored)
 scripts/fetch-tailscale.sh  # TailscaleKit (needs Go)
-scripts/fetch-libzim.sh     # libzim + Xapian + ICU for the library's helper (Mac; mac-bundle runs it)
+scripts/fetch-libzim.sh all # libzim + Xapian + ICU for the library: macos ios iossim
 xcodegen generate           # after changing project.yml or adding files
 ```
 
@@ -122,6 +125,9 @@ cd Packages/LlamaKit && swift build -c release
 .build/release/lantern-smoke <model.gguf> --render    # template renders, to compare with the Jinja
 # Load flags, as CatalogModel.options: `--lazy --f16`.
 
+# 1b. Can the Gemmas use the library? 92 questions (library-questions.json) through the app's search.
+scripts/device-library-eval.sh <folder of the packs' .zim files> [E2B|E4B]
+
 # 2. The app, in the booted simulator: ask, answer, retry, reopen, follow up. Prints E2E PASS/FAIL.
 scripts/e2e.sh          # this device's model (E2B files cloned from Models/)
 scripts/e2e.sh --mac    # the paired Mac, if the simulator is paired
@@ -129,12 +135,12 @@ scripts/e2e.sh --mac    # the paired Mac, if the simulator is paired
 
 Debug launch arguments (`DebugLaunch.swift`): `-model e2b|e4b`, `-seedChats`,
 `-ui welcome|modelpage|settings|general|mac|othermac|pairsheet|personalization|sidebar|sidebarhidden|sidebarstress|sidebarframes|search:<text>|find|chat|chathidden|picker|compare|comparepicker|article|answermenu|composer|composerstop|newtyping|modelclick|open|ask|pairlink`
-(`open -open <title>`, `ask -ask <text> [-mac]`, `pairlink -link <url>`; `article` with `-libraryState ready`; `modelpage` is Models, `mac` Connections; `pairsheet` (the Mac) opens Connections › Another Mac and presents the pairing sheet for a typed code; `sidebarstress` hides and shows the sidebar 40 times, resizing and changing chats, and prints `STRESS done`;
+(`open -open <title>`, `ask -ask <text> [-mac]`, `pairlink -link <url>`; `article` with `-libraryState ready`, or `-open <title>` for a real one; `modelpage` is Models, `mac` Connections; `pairsheet` (the Mac) opens Connections › Another Mac and presents the pairing sheet for a typed code; `sidebarstress` hides and shows the sidebar 40 times, resizing and changing chats, and prints `STRESS done`;
 `sidebarframes` (the Mac) opens a chat, then hides and shows the sidebar once with the title bar's
 sidebar button, printing it every 5 ms as `FRAME` lines and ends with `FRAME check PASS|FAIL` (one view, one place ±0.5 pt, opaque), and
 `-frameshots <path>` saves the window as drawn mid-animation;
 `answermenu` opens and closes the last answer's ⋯ menu and prints `MENU` lines; `composer` types in the message box, `composerstop` shows its Stop),
-`-testflight`, `-initCloudSchema` (Debug; see the iCloud rule), `-e2e [-mac]` (`-mac` picks the Mac for the run), `-pairCode <code> [-pairAt host:port@fingerprint]`.
+`-pack <pack or model id> [-packPause|-packCancel|-packWatch] [-packRemove]` (downloads it, or only watches, printing `PACK` lines), `-testflight`, `-initCloudSchema` (Debug; see the iCloud rule), `-e2e [-mac]` (`-mac` picks the Mac for the run), `-pairCode <code> [-pairAt host:port@fingerprint]`.
 `-model` picks that Gemma for the run, not stored. The Mac also takes
 `-noBridge` (only the window: no helper registered, no iCloud; what an ad hoc signed build needs), `-ui pair`, `-freshMac` (Debug: unregisters the agent and forgets both pairings, as a first launch), `-light`/`-dark` and `-snapshot <path> [-snapshotDelay s]`
 (saves the windows and any sheet as PNGs, then quits). Launch the Mac app with
@@ -260,12 +266,23 @@ DEVELOPER_ID_CERT_PASSWORD and SPARKLE_PRIVATE_KEY.
   the key), so flipping it makes the next reply read the chat again; the Mac is offered it per
   request. Searches are stored on the reply (`StoredMessage.searches`) and rendered back from
   those fields byte for byte, `topic` exactly as the model wrote it (`news` for anything recent).
-- **The library** (Mac models only, 2.2): Settings › Library picks a folder of ZIM files on the
+- **The library on this device** (iPhone and iPad, for its Gemma): Settings › Library downloads packs
+  from Kiwix (`LibraryPack.all`), checked by SHA-256, kept out of backups; nothing downloads by
+  itself. Gemma has one tool, `search_library`, and at most two searches a reply; the result *is* what it
+  reads: `Library::passages` picks up to three articles and their most telling passages, by the
+  query, the question and the one before, to fit the 8,192-token context. A small model can't be
+  trusted to open articles or read long ones, so nothing is asked of it. Whether it searches is
+  decided by the odds of its first token (`LlamaModel.lookupOdds`), not left to sampling. The lookup is stored
+  with `passages` set and rendered back like any other. The sidebar's search finds articles too.
+  After any change to it: `scripts/device-library-eval.sh`.
+- **The library on a Mac** (2.2): Settings › Library picks a folder of ZIM files on the
   serving Mac; the bridge runs `lantern-zim` on it (one archive per `Name`, newest; the folder is
   only ever read) and serves `/lantern/v1/library/search|read`. The Mac's models are offered
   `search_library` and `read_article` per request when the chat's Search Your Library is on
   (`Conversation.librarySearch`, new chats take `ChatDefaults.library`, on once a folder is
-  chosen) and the catalog's library is ready. Lookups are stored on the reply
+  chosen) and the catalog's library is ready. A search sends the
+  question too and gets passages back, as on a device (`macPassageLength`; bridge 0.5.0 on, an older
+  one gives plain excerpts), and the model may still read an article. Lookups are stored on the reply
   (`StoredMessage.lookups`) and rendered back byte for byte (`LibraryLookup.modelText`), after the
   reply's searches. Checks: `bridge-e2e.sh --fake` (stand-in helper), `--library [folder]` (the
   real one), and `scripts/library-eval.py` (do the models reach for the right tool; 12/12 on

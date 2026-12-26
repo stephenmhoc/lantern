@@ -235,7 +235,8 @@ extension MacLink {
     /// `/read`, on this link's route and session) and returns it with what came back, or why it
     /// failed. Never throws: a failed lookup is told to the model, which answers anyway. `length`:
     /// a read's characters, more for a person (`ArticleReader`) than for a model.
-    func lookUp(_ asked: LibraryLookup, length: Int = LibraryLookup.readLength) async -> LibraryLookup {
+    /// `question`: what the person asked, which a search picks passages for.
+    func lookUp(_ asked: LibraryLookup, question: String? = nil, length: Int = LibraryLookup.readLength) async -> LibraryLookup {
         var lookup = asked
         let path = asked.isSearch ? "/lantern/v1/library/search" : "/lantern/v1/library/read"
         // The bridge's own deadlines are 6 s for a search and 10 s for a read; the rest is the trip.
@@ -247,7 +248,8 @@ extension MacLink {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         do {
             request.httpBody = asked.isSearch
-                ? try JSONEncoder().encode(BridgeAPI.LibrarySearchRequest(query: asked.query ?? ""))
+                ? try JSONEncoder().encode(BridgeAPI.LibrarySearchRequest(
+                    query: asked.query ?? "", question: question, length: question == nil ? nil : LibraryLookup.macPassageLength))
                 : try JSONEncoder().encode(BridgeAPI.LibraryReadRequest(id: asked.id ?? "", section: asked.section, length: length))
             let (data, response) = try await session.data(for: request)
             let code = (response as? HTTPURLResponse)?.statusCode ?? 0
@@ -267,6 +269,7 @@ extension MacLink {
                 lookup.results = answer.results.map {
                     LibraryLookup.Result(id: $0.id, title: $0.title, source: $0.source ?? "", excerpt: $0.excerpt ?? "")
                 }
+                if answer.passages == true { lookup.passages = true }
             } else {
                 let answer = try JSONDecoder().decode(BridgeAPI.LibraryReadAnswer.self, from: data)
                 lookup.title = answer.title

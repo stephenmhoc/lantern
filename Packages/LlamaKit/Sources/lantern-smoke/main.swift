@@ -20,6 +20,10 @@ import LlamaKit
 //     Declares web search and answers the model's calls with Tavily (TAVILY_API_KEY), as the app
 //     does: a question that needs a search, a follow-up that must append to the cache with the
 //     searches in its history, one needing none, and a reload from the saved state.
+// lantern-smoke <model.gguf> --library <lantern-zim> --zims <folder> --questions <file> [--closed] [--warm]
+//     The library on a device (scripts/device-library-eval.sh): every question in a new chat, with
+//     the app's own tool, budget and prompt. --closed: without the library, to compare. --warm:
+//     the app's sampling instead of greedy.
 // lantern-smoke <model.gguf> --render
 //     The hand-written template's renders as JSON lines, to compare with the GGUF's Jinja.
 //
@@ -76,9 +80,9 @@ if args.contains("--render") {
     }
     exit(0)
 }
-let firstPrompt = args.enumerated().first { !$0.element.hasPrefix("--") && ($0.offset == 0 || !["--mmproj", "--image", "--draft"].contains(args[$0.offset - 1])) }?.element ?? "In two sentences: how do I purify water if the power is out?"
+let firstPrompt = args.enumerated().first { !$0.element.hasPrefix("--") && ($0.offset == 0 || !["--mmproj", "--image", "--draft", "--library", "--zims", "--questions"].contains(args[$0.offset - 1])) }?.element ?? "In two sentences: how do I purify water if the power is out?"
 let thinking: Thinking = args.contains("--think") ? .low : .off
-let sampling = Sampling(temperature: 0, topK: 40, topP: 0.95)
+let sampling = args.contains("--warm") ? Sampling(temperature: 1, topK: 64, topP: 0.95) : Sampling(temperature: 0, topK: 40, topP: 0.95)
 var options = ModelOptions(
     lazyEmbeddings: args.contains("--lazy"), f16Cache: args.contains("--f16"), draftModel: value(after: "--draft"))
 let system = ChatMessage(role: .system, content: "You are Lantern, a helpful assistant. This conversation began on Sunday, November 22, 2026.")
@@ -149,6 +153,11 @@ struct Reply {
     if !ok { exit(1) }
 }
 
+
+if let helper = value(after: "--library"), let folder = value(after: "--zims"), let file = value(after: "--questions") {
+    try await LibraryEval.run(helper: helper, folder: folder, questions: URL(fileURLWithPath: file))
+    exit(0)
+}
 
 let second = thinking == .off ? "Now say it in one short sentence. Use an emoji." : "Thanks. Which one is quickest?"
 

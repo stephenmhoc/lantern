@@ -8,6 +8,8 @@ options:
 packages:
   LlamaKit:
     path: Packages/LlamaKit
+  ZimKit:  # the library on iPhone and iPad (libzim: scripts/fetch-libzim.sh)
+    path: Packages/ZimKit
   Sparkle:  # the Mac app's updates (MacSupport)
     url: https://github.com/sparkle-project/Sparkle
     from: 2.8.0
@@ -35,6 +37,9 @@ targets:
         buildPhase: resources
     dependencies:
       - package: LlamaKit  # on the Mac its llama binary is left out by the package itself
+      - package: ZimKit  # the Mac's library is searched by its bridge's helper instead
+        product: ZimCore
+        platformFilter: iOS
       - framework: Vendor/TailscaleKit.xcframework  # scripts/fetch-tailscale.sh; iOS only
         embed: true
         platformFilter: iOS

@@ -54,6 +54,19 @@ nonisolated enum Folders {
         #endif
     }
 
+    #if !targetEnvironment(macCatalyst)
+    /// This device's library, its ZIM files (`LibraryStore`). They can be downloaded again, so
+    /// they're kept out of backups.
+    static let library: URL = {
+        var url = URL.applicationSupportDirectory.appending(path: "Library", directoryHint: .isDirectory)
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? url.setResourceValues(values)
+        return url
+    }()
+    #endif
+
     /// Saved model states and other things that can be made again.
     static var caches: URL {
         #if targetEnvironment(macCatalyst)

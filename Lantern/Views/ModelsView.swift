@@ -219,15 +219,7 @@ struct ModelsView: View {
     }
 
     private func capsule(_ title: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.subheadline.weight(.semibold))
-                .padding(.horizontal, 4)
-                .modifier(ProminentLabel())
-        }
-        .buttonStyle(.borderedProminent)
-        .buttonBorderShape(.capsule)
-        .controlSize(.small)
+        CapsuleButton(title, action: action)
     }
 
     // MARK: - Actions
@@ -343,7 +335,7 @@ private struct SplashRowView: View {
 
 /// A download's progress as a ring with a stop square in it, as the App Store has: a tap pauses
 /// (this device) or stops (a Mac).
-private struct DownloadProgress: View {
+struct DownloadProgress: View {
     let fraction: Double?
     let stop: () -> Void
 
@@ -370,5 +362,28 @@ private struct DownloadProgress: View {
         }
         .buttonStyle(.borderless)
         .accessibilityValue(fraction.map { "\(Int($0 * 100)) percent" } ?? "")
+    }
+}
+
+/// A row's one button: Download, Resume, Try Again.
+struct CapsuleButton: View {
+    let title: String
+    let action: () -> Void
+
+    init(_ title: String, action: @escaping () -> Void) {
+        self.title = title
+        self.action = action
+    }
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+                .padding(.horizontal, 4)
+                .modifier(ProminentLabel())
+        }
+        .buttonStyle(.borderedProminent)
+        .buttonBorderShape(.capsule)
+        .controlSize(.small)
     }
 }
