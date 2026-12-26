@@ -124,7 +124,7 @@ struct SettingsWindowView: View {
                         .safeAreaInset(edge: .top, spacing: 0) {
                             PushedHeader(title: page.title, back: tab.title) {
                                 if !path.wrappedValue.isEmpty { path.wrappedValue.removeLast() }
-                            }
+                            } buttons: {}
                         }
                 }
         }
@@ -136,10 +136,12 @@ struct SettingsWindowView: View {
 
 /// A pushed page's header: "‹ General" (or the tab it's in) on the left, the page's title in the
 /// middle, with room above it under the window's rule.
-private struct PushedHeader: View {
+struct PushedHeader<Buttons: View>: View {
     let title: String
     let back: String
     let action: () -> Void
+    /// At the right.
+    @ViewBuilder var buttons: () -> Buttons
 
     var body: some View {
         ZStack {
@@ -154,6 +156,7 @@ private struct PushedHeader: View {
                 .accessibilityLabel("Back to \(back)")
                 .keyboardShortcut("[", modifiers: .command)
                 Spacer()
+                buttons()
             }
         }
         .padding(.horizontal, 20)

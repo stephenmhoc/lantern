@@ -42,7 +42,8 @@ public:
 
     Json open(const std::string& folder, int settleSeconds = 60);
     Json sources() const;
-    Json search(const std::string& query, int limit = 5, int excerpt = 500) const;
+    // `source`: only in the archive with this id (all of them when empty).
+    Json search(const std::string& query, int limit = 5, int excerpt = 500, const std::string& source = "") const;
     Json passages(const std::string& query, const std::string& question, int length = 4000) const;
     Json read(const std::string& id, const std::string* section, int length = 8000) const;
     Json health() const;
@@ -51,7 +52,7 @@ public:
     static const char* libzimVersion(); // the libzim it was built with
 
 private:
-    Json searchOnce(const std::string& query, int limit, int excerpt) const;
+    Json searchOnce(const std::string& query, int limit, int excerpt, const std::string& source) const;
     Json passagesOnce(const std::string& query, const std::string& question, int length) const;
     Json readOnce(const std::string& id, const std::string* section, int length) const;
     struct Impl;

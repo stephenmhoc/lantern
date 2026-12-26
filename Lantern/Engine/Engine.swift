@@ -523,7 +523,8 @@ final class Engine {
             conversation.messages.removeLast()
         }
         guard conversation.messages.last?.isUser == true else { return }
-        generate(in: conversation, trim: true)
+        // The answers it was to replace stay, as when it's tried again.
+        generate(in: conversation, trim: true, versions: last.versions ?? [])
     }
 
     /// The other way out of a full chat: a new one that starts with the last exchange, so the

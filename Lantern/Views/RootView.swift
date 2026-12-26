@@ -15,6 +15,9 @@ struct RootView: View {
     @Environment(\.openWindow) private var openWindow
     @Query(sort: \Conversation.lastActive, order: .reverse) private var conversations: [Conversation]
     @State private var selection: Conversation?
+    /// Library or Kept, open in the chat's place (`selection` is still the chat behind it).
+    @State private var page: SidebarPage?
+    @State private var pagePath: [LibraryStep] = []
     @State private var started = false
     @State private var sheet: Sheet?
     @State private var settingsPath: [SettingsPage] = []
@@ -51,6 +54,8 @@ struct RootView: View {
         case settings, welcome
         /// A library article found by the sidebar's search.
         case article(ArticleRequest)
+        /// One shelf of the library, from the new chat's page on iPhone.
+        case shelf(LibraryShelf)
         var id: Self { self }
     }
 
@@ -91,10 +96,11 @@ struct RootView: View {
         .environment(\.showLibrary, OpenSheetAction { showSettings(.library) })
         .environment(\.openChat, OpenChatAction { show($0) })
         .environment(\.renameChat, OpenChatAction { startRename($0) })
+        .environment(\.openHome, OpenHomeAction { openHome($0) })
         .focusedSceneValue(\.sceneActions, sceneActions)
         .onAppear(perform: start)
         #if targetEnvironment(macCatalyst)
-        .onChange(of: selection?.title, initial: true) { _, title in MacWindow.configure(title: title) }
+        .onChange(of: page?.title ?? selection?.title, initial: true) { _, title in MacWindow.configure(title: title) }
         #endif
         .task(id: searchKey) { await search(searchKey) }
         .onChange(of: query) { deleting = nil }  // its row may be gone
@@ -136,7 +142,9 @@ struct RootView: View {
         case .welcome:
             ModelSetupView().presentationSizing(.page)
         case .article(let article):
-            ArticleReader(article: article, inSheet: true) { sheet = nil }.presentationSizing(.page)
+            ArticleReader(article: article, place: .sheet) { sheet = nil }.presentationSizing(.page)
+        case .shelf(let shelf):
+            ShelfSheet(shelf: shelf, ask: ask)
         }
     }
 
@@ -163,12 +171,16 @@ struct RootView: View {
                 .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { if $0 > 0 { sidebarWidth = $0 } }
                 .navigationSplitViewColumnWidth(min: 220, ideal: 240, max: 400)
         } detail: {
-            chat
-                .toolbar(.hidden, for: .navigationBar)
+            if let page {
+                pageView(page)
+            } else {
+                chat
+                    .toolbar(.hidden, for: .navigationBar)
+            }
         }
-        .overlay { MacTitleBar.Title(title: selection?.title ?? "", sidebarWidth: columns == .detailOnly ? nil : sidebarWidth) }
+        .overlay { MacTitleBar.Title(title: pagePath.last?.title ?? page?.title ?? selection?.title ?? "", sidebarWidth: columns == .detailOnly ? nil : sidebarWidth) }
         .background(MacTitleBar.Host(bar: titleBar))
-        .background { if let selection { MacModelItem(conversation: selection, bar: titleBar) } }
+        .background { if let selection { MacModelItem(conversation: selection, isAway: page != nil, bar: titleBar) } }
         .onAppear {
             titleBar.toggleSidebar = { toggleSidebar() }
             titleBar.newChat = { newChat() }
@@ -177,7 +189,10 @@ struct RootView: View {
         NavigationSplitView(columnVisibility: $columns, preferredCompactColumn: $compact) {
             sidebar
         } detail: {
-            chat
+            if let page {
+                pageView(page)
+            } else {
+                chat
                 // iPad: the title after the leading items (the sidebar button).
                 .toolbarRole(isWide ? .editor : .automatic)
                 .toolbar {
@@ -194,6 +209,7 @@ struct RootView: View {
                         newChatButton.disabled(selection?.messages.isEmpty ?? false)
                     }
                 }
+            }
         }
         #endif
     }
@@ -203,6 +219,12 @@ struct RootView: View {
         if let selection {
             ChatScreen(conversation: selection, isPhone: !isWide).id(selection.persistentModelID)
         }
+    }
+
+    private func pageView(_ page: SidebarPage) -> some View {
+        SidebarPageView(page: page, path: $pagePath, openAnswer: { openAnswer(in: $0, message: $1, version: $2) }, ask: ask,
+                        newChat: isWide ? { newChat() } : nil)
+            .id(page)
     }
 
     private var newChatButton: some View {
@@ -218,16 +240,26 @@ struct RootView: View {
 
     // MARK: - Sidebar
 
+    /// A row of the sidebar: a page, or a chat.
+    private enum Item: Hashable {
+        case page(SidebarPage)
+        case chat(Conversation)
+    }
+
     /// The list's selection. On iPhone nothing is selected while the chats show, so tapping the
     /// chat you came from opens it again; going back there, or a click on nothing, picks nothing
     /// and keeps the chat.
-    private var picked: Binding<Conversation?> {
+    private var picked: Binding<Item?> {
         Binding(
-            get: { isWide || compact == .detail ? selection : nil },
-            set: { c in
-                guard let c else { return }
-                if isSearching, let r = results.first(where: { $0.id == c.persistentModelID }) { requestJump(to: r) }
-                show(c)
+            get: { isWide || compact == .detail ? page.map { .page($0) } ?? selection.map { .chat($0) } : nil },
+            set: { item in
+                switch item {
+                case .chat(let c):
+                    if isSearching, let r = results.first(where: { $0.id == c.persistentModelID }) { requestJump(to: r) }
+                    show(c)
+                case .page(let new): show(new)
+                case nil: break
+                }
             })
     }
 
@@ -246,6 +278,15 @@ struct RootView: View {
                     }
                 }
             } else {
+                Section {
+                    pageRow(.library, "books.vertical")
+                    pageRow(.kept, "bookmark")
+                } footer: {
+                    if history.isEmpty {
+                        Text("Your chats show up here. They stay on your devices, synced through iCloud if it's on.")
+                            .padding(.top, 8)
+                    }
+                }
                 ForEach(sections) { section in
                     Section(section.title) {
                         ForEach(section.chats) { c in
@@ -261,6 +302,10 @@ struct RootView: View {
             }
         }
         .listStyle(.sidebar)
+    }
+
+    private func pageRow(_ page: SidebarPage, _ symbol: String) -> some View {
+        Label(page.title, systemImage: symbol).tag(Item.page(page))
     }
 
     /// An article from this device's library, which opens over the chats.
@@ -282,7 +327,7 @@ struct RootView: View {
     /// Rename and Delete are the row's swipe actions and its menu.
     private func row(_ c: Conversation, @ViewBuilder label: () -> some View) -> some View {
         label()
-            .tag(c)
+            .tag(Item.chat(c))
             .contextMenu { chatMenu(c) }
             #if !targetEnvironment(macCatalyst)
             // On the row, which it points at.
@@ -308,7 +353,7 @@ struct RootView: View {
         chatList
             .overlay { sidebarEmpty }
             .scrollDismissesKeyboard(.immediately)
-            .navigationTitle("Chats")
+            .navigationTitle("Lantern")
             .searchable(text: $query)
             .searchFocused($searchFocused)
             .toolbar {
@@ -334,13 +379,7 @@ struct RootView: View {
     #endif
 
     @ViewBuilder private var sidebarEmpty: some View {
-        if history.isEmpty, !isSearching {
-            ContentUnavailableView {
-                Label("No Chats Yet", systemImage: "bubble.left.and.bubble.right")
-            } description: {
-                Text("Your chats show up here. They stay on your devices, synced through iCloud if it's on.")
-            }
-        } else if isSearching, resultsFor == searchKey, results.isEmpty, articles.isEmpty {
+        if isSearching, resultsFor == searchKey, results.isEmpty, articles.isEmpty {
             ContentUnavailableView.search(text: trimmedQuery)
         }
     }
@@ -358,34 +397,7 @@ struct RootView: View {
         .overlay { sidebarEmpty }
     }
 
-    /// The sidebar's search field, as the system drew it there: a glass capsule under the title bar.
-    private var macSearchField: some View {
-        HStack(spacing: 7) {
-            Image(systemName: "magnifyingglass").fontWeight(.medium).foregroundStyle(.secondary).accessibilityHidden(true)
-            TextField("Search", text: $query, prompt: Text("Search").fontWeight(.medium))
-                .textFieldStyle(.plain)
-                .focused($searchFocused)
-                .submitLabel(.search)
-                .autocorrectionDisabled()
-                .onKeyPress(.escape) {
-                    query = ""
-                    searchFocused = false
-                    return .handled
-                }
-            if !query.isEmpty {
-                Button("Clear Search", systemImage: "xmark.circle.fill") { query = "" }
-                    .labelStyle(.iconOnly)
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .padding(.horizontal, 12.5)
-        .frame(height: 36)
-        .modifier(SearchGlass())
-        .padding(.horizontal, 8)
-        .padding(.top, 10)
-        .padding(.bottom, 8)
-    }
+    private var macSearchField: some View { MacSearchField(prompt: "Search", text: $query, focused: $searchFocused) }
     #endif
 
     @ViewBuilder private func chatMenu(_ c: Conversation) -> some View {
@@ -475,8 +487,49 @@ struct RootView: View {
 
     /// Opens a chat: on iPhone, over the list.
     private func show(_ c: Conversation) {
+        page = nil
+        pagePath = []
         selection = c
         compact = .detail
+    }
+
+    private func show(_ new: SidebarPage, at path: [LibraryStep] = []) {
+        page = new
+        pagePath = path
+        compact = .detail
+    }
+
+    /// What the new chat's page leads to. A shelf there is a sheet on iPhone, so closing it is
+    /// back at the question; with the sidebar beside it, the Library's page.
+    private func openHome(_ destination: HomeDestination) {
+        switch destination {
+        case .shelf(let shelf): if isWide { show(.library, at: [.shelf(shelf)]) } else { sheet = .shelf(shelf) }
+        case .allKept: show(.kept)
+        case .kept(let item):
+            switch item.kind {
+            case .answer(let chat, let message, let version): openAnswer(in: chat, message: message, version: version)
+            case .article(let article): if isWide { show(.kept, at: [.article(article, from: SidebarPage.kept.title)]) } else { sheet = .article(article) }
+            }
+        }
+    }
+
+    /// A kept answer, in its chat: another version than the one shown there is shown.
+    private func openAnswer(in chat: Conversation, message: UUID, version: Int?) {
+        guard !chat.isDeleted, chat.modelContext != nil else { return }
+        if let version, let i = chat.index(of: message),
+           engine.running != chat.persistentModelID || i != chat.messages.count - 1 {
+            chat.messages[i].showVersion(version)
+            try? context.save()
+        }
+        ChatJump.shared.request(.init(conversation: chat.persistentModelID, message: message, version: nil, query: ""))
+        jumpRequested = chat.persistentModelID
+        show(chat)
+    }
+
+    /// Asks in a new chat, from a page's search.
+    private func ask(_ text: String) {
+        guard !engine.isBusy else { return }
+        engine.send(text, in: newChat())
     }
 
     // MARK: - Chats
@@ -522,6 +575,8 @@ struct RootView: View {
     private func newChat(excluding: Conversation? = nil) -> Conversation {
         // Deleting the open chat stays in the list, and in its search.
         if excluding == nil {
+            page = nil
+            pagePath = []
             query = ""
             searchFocused = false
             compact = .detail
@@ -570,14 +625,14 @@ struct RootView: View {
     /// One of the open chat's settings, for the menu bar: nil while it can't change (no chat, or
     /// it's answering).
     private func chatSetting(_ value: (Conversation) -> Bool) -> Bool? {
-        guard let selection, engine.running != selection.persistentModelID else { return nil }
+        guard page == nil, let selection, engine.running != selection.persistentModelID else { return nil }
         return value(selection)
     }
 
     /// Changes the open chat's Think First, Search the Web or Search Your Library from the menu bar, as the model
     /// picker does: remembered for new chats, and the model gets ready for the new system turn.
     private func changeChat(_ change: (Conversation) -> Void) {
-        guard let selection, engine.running != selection.persistentModelID else { return }
+        guard page == nil, let selection, engine.running != selection.persistentModelID else { return }
         change(selection)
         ChatDefaults.remember(selection)
         engine.prepare(selection)
@@ -608,12 +663,15 @@ struct RootView: View {
     /// What `-ui` can open from outside the view (see `DebugLaunch`).
     private var debugHooks: DebugLaunch.Hooks {
         DebugLaunch.Hooks(
+            engine: engine,
             settings: { showSettings($0) },
             sheet: { sheet = $0 },
             sidebar: { if isWide { columns = .all } else { compact = .sidebar } },
             toggleSidebar: { toggleSidebar() },
             search: { query = $0 },
             find: { find() },
+            page: { show($0, at: $1) },
+            home: { openHome($0) },
             open: { title in if let c = conversations.first(where: { $0.title == title }) { show(c) } },
             newChat: { newChat() },
             link: { openLink($0) },
@@ -654,15 +712,15 @@ struct RootView: View {
         toolbar.autosavesConfiguration = false
     }
 
-    /// The model button. Dimmed while its chat answers; it and its item are always enabled.
+    /// The model button. Dimmed while its chat answers or a page is in the chat's place; it and its item are always enabled.
     let modelButton = UIButton(configuration: .plain())
     weak var modelMenu: UIViewController?
     private var look: ModelLook?
-    var isAnswering = false {
+    var isDimmed = false {
         didSet {
-            modelButton.alpha = isAnswering ? 0.45 : 1
-            modelButton.isUserInteractionEnabled = !isAnswering
-            if isAnswering { modelButton.accessibilityTraits.insert(.notEnabled) } else { modelButton.accessibilityTraits.remove(.notEnabled) }
+            modelButton.alpha = isDimmed ? 0.45 : 1
+            modelButton.isUserInteractionEnabled = !isDimmed
+            if isDimmed { modelButton.accessibilityTraits.insert(.notEnabled) } else { modelButton.accessibilityTraits.remove(.notEnabled) }
         }
     }
     private(set) lazy var modelItem: NSToolbarItem = {
@@ -834,8 +892,8 @@ private struct DeleteQuestion: ViewModifier {
             titleVisibility: .visible, presenting: deleting
         ) { c in
             Button("Delete Chat", role: .destructive) { withAnimation { delete(c) } }
-        } message: { _ in
-            Text("This can't be undone.")
+        } message: { c in
+            Text(c.pinned ? "What you kept from it goes too. This can't be undone." : "This can't be undone.")
         }
     }
 }
@@ -856,6 +914,41 @@ struct BottomBar<Bar: View>: ViewModifier {
 }
 
 #if targetEnvironment(macCatalyst)
+/// The Mac's search field, as the system drew it in the sidebar: a glass capsule under the title bar.
+struct MacSearchField: View {
+    let prompt: String
+    @Binding var text: String
+    let focused: FocusState<Bool>.Binding
+
+    var body: some View {
+        HStack(spacing: 7) {
+            Image(systemName: "magnifyingglass").fontWeight(.medium).foregroundStyle(.secondary).accessibilityHidden(true)
+            TextField(prompt, text: $text, prompt: Text(prompt).fontWeight(.medium))
+                .textFieldStyle(.plain)
+                .focused(focused)
+                .submitLabel(.search)
+                .autocorrectionDisabled()
+                .onKeyPress(.escape) {
+                    text = ""
+                    focused.wrappedValue = false
+                    return .handled
+                }
+            if !text.isEmpty {
+                Button("Clear Search", systemImage: "xmark.circle.fill") { text = "" }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 12.5)
+        .frame(height: 36)
+        .modifier(SearchGlass())
+        .padding(.horizontal, 8)
+        .padding(.top, 10)
+        .padding(.bottom, 8)
+    }
+}
+
 /// The Mac sidebar's search field's capsule: glass on macOS 26, a fill before.
 private struct SearchGlass: ViewModifier {
     func body(content: Content) -> some View {

@@ -28,7 +28,8 @@ final class Conversation {
     /// device for its Gemma, that Mac's for a Mac's model (the picker's Search Your Library). Only
     /// when that library is ready. New chats take `ChatDefaults.library` (on until turned off).
     var librarySearch: Bool = false
-    /// Never used any more (chats could be pinned). Kept so existing stores open.
+    /// Whether some answer in it is kept (`StoredMessage.kept`), so listing those doesn't read
+    /// every chat. True may be stale (it once meant a pinned chat; the answer may be gone since).
     var pinned: Bool = false
     /// In order. Written when a turn starts and ends (and every few seconds while streaming), never
     /// per token: the live reply lives in `Engine.live` until then.
@@ -164,6 +165,8 @@ struct StoredMessage: Codable, Hashable, Identifiable {
     /// The library lookups the model made for this answer, in order. Nil for none, and for
     /// replies from before the library existed. Rendered back after `searches`.
     var lookups: [LibraryLookup]?
+    /// When this answer was kept (`Kept`); nil if it isn't. Each version has its own.
+    var kept: Date?
 
     nonisolated var hasAttachments: Bool { !(attachments ?? []).isEmpty }
 
@@ -209,6 +212,7 @@ struct StoredMessage: Codable, Hashable, Identifiable {
         metrics = chosen.metrics
         searches = chosen.searches
         lookups = chosen.lookups
+        kept = chosen.kept
         versions = list
         versionIndex = index == list.count ? nil : index
     }
@@ -244,6 +248,7 @@ struct ReplyVersion: Codable, Hashable {
     var metrics: ReplyMetrics?
     var searches: [WebSearch]?
     var lookups: [LibraryLookup]?
+    var kept: Date?
 
     init(_ m: StoredMessage) {
         content = m.content
@@ -254,6 +259,7 @@ struct ReplyVersion: Codable, Hashable {
         metrics = m.metrics
         searches = m.searches
         lookups = m.lookups
+        kept = m.kept
     }
 }
 

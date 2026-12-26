@@ -124,6 +124,7 @@ final class AssistantCell: UICollectionViewCell, UITextViewDelegate {
     private let previousButton = HitButton(configuration: .plain())
     private let nextButton = HitButton(configuration: .plain())
     private let versionLabel = UILabel()
+    private let keepButton = HitButton(configuration: .plain())
     private let copyButton = HitButton(configuration: .plain())
     /// Try Again, on the chat's last answer.
     private let retryButton = HitButton(configuration: .plain())
@@ -132,7 +133,7 @@ final class AssistantCell: UICollectionViewCell, UITextViewDelegate {
     private let compareButton = HitButton(configuration: .plain())
     private lazy var statusRow = UIStackView(arrangedSubviews: [glow, status])
     private lazy var versionRow = HitStackView(arrangedSubviews: [previousButton, versionLabel, nextButton])
-    private lazy var footerButtons = HitStackView(arrangedSubviews: [compareButton, copyButton, retryButton, moreButton])
+    private lazy var footerButtons = HitStackView(arrangedSubviews: [compareButton, keepButton, copyButton, retryButton, moreButton])
     /// Keeps the buttons at the trailing edge while the footnote is on its own line below.
     private let footerSpacer = UIView()
     /// One row, or at accessibility text sizes a column (pager, then footnote, then buttons), so the
@@ -149,6 +150,8 @@ final class AssistantCell: UICollectionViewCell, UITextViewDelegate {
     var onSwitchVersion: ((Int) -> Void)?
     var onCompare: (() -> Void)?
     var onRetry: (() -> Void)?
+    /// Keeps the answer, or lets it go.
+    var onKeep: (() -> Void)?
     var onOpenArticle: ((ArticleRequest) -> Void)?
     /// The message's actions, built when a menu opens so they're never stale.
     var menuItems: (() -> [UIMenuElement])?
@@ -234,7 +237,7 @@ final class AssistantCell: UICollectionViewCell, UITextViewDelegate {
         footnote.adjustsFontForContentSizeCategory = true
         footnote.numberOfLines = 0
 
-        for (button, symbol, label) in [(copyButton, "square.on.square", "Copy"),
+        for (button, symbol, label) in [(keepButton, "bookmark", "Keep"), (copyButton, "square.on.square", "Copy"),
                                         (retryButton, "arrow.clockwise", "Try Again"),
                                         (moreButton, "ellipsis", "More"),
                                         (previousButton, "chevron.left", "Previous answer"),
@@ -261,11 +264,12 @@ final class AssistantCell: UICollectionViewCell, UITextViewDelegate {
         }
         previousButton.hitOutsets = UIEdgeInsets(top: 0, left: 0, bottom: 0, right: 20)
         nextButton.hitOutsets = UIEdgeInsets(top: 0, left: 4, bottom: 0, right: 16)
-        for button in [copyButton, retryButton, moreButton] {
+        for button in [keepButton, copyButton, retryButton, moreButton] {
             button.widthAnchor.constraint(equalToConstant: Device.isMac ? 30 : 44).isActive = true
         }
         copyButton.toolTip = Device.isMac ? "Copy" : nil
         retryButton.toolTip = Device.isMac ? "Try Again" : nil
+        keepButton.addAction(UIAction { [weak self] _ in self?.onKeep?() }, for: .primaryActionTriggered)
         copyButton.addAction(UIAction { [weak self] _ in self?.copyAnswer() }, for: .primaryActionTriggered)
         retryButton.addAction(UIAction { [weak self] _ in self?.onRetry?() }, for: .primaryActionTriggered)
         moreButton.showsMenuAsPrimaryAction = true
@@ -328,7 +332,7 @@ final class AssistantCell: UICollectionViewCell, UITextViewDelegate {
         footerButtons.spacing = Device.isMac ? 2 : 0
         footerButtons.setCustomSpacing(8, after: compareButton)
         // On the Mac a plain button's symbol takes the tint, not its foreground colour.
-        for button in [thinkingButton, searchButton, previousButton, nextButton, compareButton, copyButton, retryButton] {
+        for button in [thinkingButton, searchButton, previousButton, nextButton, compareButton, keepButton, copyButton, retryButton] {
             button.tintColor = .quietLabel
         }
         footerButtons.alignment = .center
@@ -513,6 +517,13 @@ final class AssistantCell: UICollectionViewCell, UITextViewDelegate {
 
         compareButton.isHidden = message.comparison == nil || live != nil
         copyButton.isHidden = text.isEmpty
+        let isKept = message.kept != nil
+        keepButton.isHidden = !message.finished || message.error != nil || text.isEmpty
+        keepButton.configuration?.image = UIImage(systemName: isKept ? "bookmark.fill" : "bookmark")
+        keepButton.configuration?.baseForegroundColor = isKept ? GlowView.amber : .quietLabel
+        keepButton.tintColor = isKept ? GlowView.amber : .quietLabel
+        keepButton.accessibilityLabel = isKept ? "Remove from Kept" : "Keep"
+        keepButton.toolTip = Device.isMac ? keepButton.accessibilityLabel : nil
         retryButton.isHidden = !content.canRetry
         footerRow.isHidden = live != nil
         footnote.isHidden = live != nil  // also when it's below the row
@@ -528,7 +539,7 @@ final class AssistantCell: UICollectionViewCell, UITextViewDelegate {
         let read = Self.articlesRead(lookups)
         sources.arrangedSubviews.forEach { $0.removeFromSuperview() }
         for request in read {
-            sources.addArrangedSubview(SourceCard(request) { [weak self] in self?.onOpenArticle?(request) })
+            sources.addArrangedSubview(SourceCard(request) { [weak self] in self?.openArticle(request) })
         }
         sources.isHidden = read.isEmpty
         // With cards, the line is only the web's.
@@ -566,7 +577,14 @@ final class AssistantCell: UICollectionViewCell, UITextViewDelegate {
             }
             return UIMenu(title: "“\(search.query)”", options: .displayInline, children: rows)
         }
-        searchButton.menu = UIMenu(children: web + Self.libraryMenu(lookups) { [weak self] in self?.onOpenArticle?($0) })
+        searchButton.menu = UIMenu(children: web + Self.libraryMenu(lookups) { [weak self] in self?.openArticle($0) })
+    }
+
+    /// Opens it with the answer it was read for, whose sentences the reader marks.
+    private func openArticle(_ request: ArticleRequest) {
+        var request = request
+        request.answer = text
+        onOpenArticle?(request)
     }
 
     /// The line's words. The web: "Searched for “…”", "Searched the web 3 times". The library, with

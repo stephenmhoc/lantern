@@ -25,6 +25,8 @@ import UIKit
 ///   title bar's sidebar button, printing its view, x and opacity and the chat's x every 5 ms
 ///   (`FRAME` lines), ends with `FRAME check PASS|FAIL`, and with
 ///   `-frameshots <path>` saves the window as drawn mid-animation.
+/// - `-ui librarypage|keptpage` opens the sidebar's Library or Kept; `shelf` a shelf as the new chat's
+///   page does (`-open <its title>`), `shelfarticle` its first article; `shelves` checks them all.
 /// - `-ui library` opens Settings › Library; `-ui librarychat` the seeded chat whose answer looked
 ///   things up (`librarymenu`: with its sources' menu open, iPhone and iPad). `-libraryState none|starting|ready|empty|folder_missing|no_access|failed`
 ///   (`-libraryWaiting <n>`: that many files still copying)
@@ -103,12 +105,15 @@ enum DebugLaunch {
 
     /// What `RootView` lets `-ui` do.
     struct Hooks {
+        let engine: Engine
         var settings: (SettingsPage?) -> Void
         var sheet: (RootView.Sheet) -> Void
         var sidebar: () -> Void
         var toggleSidebar: () -> Void
         var search: (String) -> Void
         var find: () -> Void
+        var page: (SidebarPage, [LibraryStep]) -> Void
+        var home: (HomeDestination) -> Void
         var open: (_ title: String) -> Void
         var newChat: () -> Void
         var link: (URL) -> Void
@@ -144,6 +149,17 @@ enum DebugLaunch {
             try? await Task.sleep(for: .seconds(1))
             switch ui {
             case "library": hooks.settings(.library)
+            case "librarypage": hooks.page(.library, [])
+            case "keptpage": hooks.page(.kept, [])
+            case "shelf", "shelfarticle":
+                // `-open <title>`: that shelf, as the new chat's page opens it (the first otherwise).
+                let engine = hooks.engine
+                let title = value(after: "-open")
+                guard let shelf = LibraryShelf.all(engine).first(where: { title == nil || $0.title == title }) else { break }
+                if ui == "shelf" { hooks.home(.shelf(shelf)) } else if let topic = shelf.topics.first {
+                    hooks.page(.library, [.shelf(shelf), .article(shelf.article(topic), from: shelf.title)])
+                }
+            case "shelves": await checkShelves(hooks.engine)
             case "librarychat", "article": hooks.open(value(after: "-open") ?? libraryTitle)
             case "librarymenu":
                 // The line under the answer, its menu open (UIKit's: on the Mac it's AppKit's,
@@ -206,6 +222,25 @@ enum DebugLaunch {
             default: break
             }
         }
+    }
+
+    /// `-ui shelves`: opens every shelf's starting articles as the reader does, and prints any that
+    /// aren't there. After a pack's new edition, or a change to `LibraryShelf`.
+    private static func checkShelves(_ engine: Engine) async {
+        setvbuf(stdout, nil, _IOLBF, 0)
+        for _ in 0..<20 where LibraryShelf.all(engine).isEmpty { try? await Task.sleep(for: .milliseconds(250)) }
+        let shelves = LibraryShelf.all(engine)
+        var missing = 0
+        for shelf in shelves {
+            for topic in shelf.topics {
+                let read = await engine.article(shelf.article(topic).id)
+                if read.error != nil || (read.text ?? "").count < 400 {
+                    missing += 1
+                    print("SHELF missing: \(shelf.title), \(topic.title) (\(topic.path)): \(read.error ?? "\((read.text ?? "").count) characters")")
+                }
+            }
+        }
+        print("SHELF \(shelves.isEmpty || missing > 0 ? "FAIL" : "PASS"): \(shelves.map { "\($0.title) \($0.topics.count)" }.joined(separator: ", "))")
     }
 
     /// `-ui sidebarstress`: hides and shows the sidebar 40 times, resizing the window and moving
@@ -435,6 +470,7 @@ enum DebugLaunch {
                 StoredMessage(isUser: true, content: title + "?"),
                 StoredMessage(isUser: false, content: "Here's a short answer about \(title.lowercased()).", footnote: device),
             ]
+            if title.hasPrefix("How") || title.hasPrefix("Packing") { c.keep(true, message: c.messages[1].id) }
             context.insert(c)
         }
 

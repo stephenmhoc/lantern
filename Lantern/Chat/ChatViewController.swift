@@ -36,6 +36,8 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UIGe
     var onOpenSettings: (() -> Void)?
     /// Opens a library article an answer used.
     var onOpenArticle: ((ArticleRequest) -> Void)?
+    /// What the new chat's page opens: a shelf of the library, something kept.
+    var onOpenHome: ((HomeDestination) -> Void)?
     /// Shows another chat in this window ("Continue in New Chat").
     var onOpenChat: ((Conversation) -> Void)?
     /// Called when typing starts in a chat whose model isn't loaded (or whose Mac route isn't known),
@@ -138,11 +140,12 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UIGe
         composer.onTextChange = { [unowned self] text in textChanged(text) }
         composer.onCancelEdit = { [unowned self] in cancelEditing() }
         composer.textView.onPasteFiles = { [unowned self] providers in attach(providers) }
+        conversation.repairKept()
         composer.text = conversation.draft
         wasTyping = !conversation.draft.isEmpty
         view.addSubview(composer)
 
-        let empty = host(EmptyChat(room: emptyRoom))
+        let empty = host(EmptyChat(room: emptyRoom) { [weak self] in self?.onOpenHome?($0) }.modelContainer(ChatStore.container))
         collectionView.backgroundView = empty.view
 
         jumpButton.configuration?.image = UIImage(systemName: "chevron.down")
@@ -213,7 +216,10 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UIGe
                 guard let self, let reply = conversation.messages.last else { return }
                 switch ui {
                 case "article":
-                    if let read = AssistantCell.articlesRead(reply.lookups ?? []).first { onOpenArticle?(read) }
+                    if var read = AssistantCell.articlesRead(reply.lookups ?? []).first {
+                        read.answer = reply.content
+                        onOpenArticle?(read)
+                    }
                 case "compare" where reply.comparison != nil: showComparison(reply.id)
                 case "comparepicker" where !reply.isUser: showComparePicker(for: reply.id)
                 default: break
@@ -258,6 +264,8 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UIGe
         }
         let keyboard = max(0, view.bounds.maxY - composer.frame.maxY - max(view.safeAreaInsets.bottom, Chrome.sideInset))
         if emptyRoom.keyboard != keyboard { emptyRoom.keyboard = keyboard }
+        let box = max(0, view.bounds.maxY - keyboard - composer.frame.minY)
+        if emptyRoom.composer != box { emptyRoom.composer = box }
         let overlap = max(0, view.bounds.maxY - composer.frame.minY - view.safeAreaInsets.bottom)
         guard collectionView.contentInset.bottom != overlap else { return }
         collectionView.contentInset.bottom = overlap
@@ -308,6 +316,7 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UIGe
 
         if let id = editingID, conversation.index(of: id) == nil { cancelEditing() }
         collectionView.backgroundView?.isHidden = !ids.isEmpty
+        if emptyRoom.isShown != ids.isEmpty { emptyRoom.isShown = ids.isEmpty }
         let runningHere = live != nil
         composer.isRunning = runningHere
         composer.canSend = !engine.isBusy
@@ -391,6 +400,7 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UIGe
         cell.onSwitchVersion = { [unowned self] delta in switchVersion(id, by: delta) }
         cell.onCompare = { [unowned self] in showComparison(id) }
         cell.onRetry = { [unowned self] in retry() }
+        cell.onKeep = { [unowned self] in toggleKept(id) }
         cell.onOpenArticle = { [unowned self] in onOpenArticle?($0) }
     }
 
@@ -622,7 +632,11 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UIGe
                 UIAction(title: "Share…", image: UIImage(systemName: "square.and.arrow.up")) { [unowned self] _ in
                     share(m.content, from: id)
                 },
-            ]))
+            ] + (m.finished && m.error == nil ? [
+                UIAction(title: m.kept == nil ? "Keep" : "Remove from Kept", image: UIImage(systemName: m.kept == nil ? "bookmark" : "bookmark.slash")) {
+                    [unowned self] _ in toggleKept(id)
+                },
+            ] : [])))
         }
         if m.comparison != nil {
             items.append(UIAction(title: "Compare Answers", image: UIImage(systemName: "rectangle.split.2x1")) {
@@ -631,7 +645,11 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UIGe
         }
         // With the articles read as cards under the answer, what else the search found is here.
         if !AssistantCell.articlesRead(m.lookups ?? []).isEmpty {
-            items += AssistantCell.libraryMenu(m.lookups ?? []) { [unowned self] in onOpenArticle?($0) }
+            items += AssistantCell.libraryMenu(m.lookups ?? []) { [unowned self] article in
+                var article = article
+                article.answer = m.content
+                onOpenArticle?(article)
+            }
         }
         if isLast(id), !engine.isBusy {
             var retries: [UIMenuElement] = [
@@ -657,6 +675,15 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UIGe
             UIAction(title: "Edit & Resend", image: UIImage(systemName: "pencil"),
                      attributes: engine.isBusy ? .disabled : []) { [unowned self] _ in beginEditing(id) },
         ]
+    }
+
+    /// Keeps the answer shown, or lets it go.
+    private func toggleKept(_ id: UUID) {
+        guard let m = message(id), live?.id != id else { return }
+        conversation.keep(m.kept == nil, message: id)
+        UISelectionFeedbackGenerator().selectionChanged()
+        announce(m.kept == nil ? "Kept" : "Removed from Kept")
+        refresh()
     }
 
     private func share(_ text: String, from id: UUID) {
@@ -1020,6 +1047,7 @@ struct ChatScreen: View {
     @Environment(\.showModel) private var showModel
     @Environment(\.showSettings) private var showSettings
     @Environment(\.openChat) private var openChat
+    @Environment(\.openHome) private var openHome
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var comparing: ComparisonRequest?
     @State private var article: ArticleRequest?
@@ -1062,7 +1090,7 @@ struct ChatScreen: View {
                 .presentationDetents([.large])
         }
         .sheet(item: Binding(get: { hasRoom ? nil : article }, set: { if !hasRoom { article = $0 } })) { shown in
-            ArticleReader(article: shown, inSheet: true) { article = nil }
+            ArticleReader(article: shown, place: .sheet) { article = nil }
                 .environment(engine)
                 .presentationDetents([.large])
                 .presentationDragIndicator(.visible)
@@ -1071,7 +1099,7 @@ struct ChatScreen: View {
 
     private var chat: some View {
         ChatControllerView(conversation: conversation, engine: engine, revision: revision, ref: controller, showModel: showModel,
-                           showSettings: showSettings, openChat: openChat,
+                           showSettings: showSettings, openChat: openChat, openHome: openHome,
                            showComparison: { comparing = ComparisonRequest(reply: $0) }, showArticle: { show($0) })
             // To the screen's bottom, under the message box; the UIKit side follows the keyboard.
             .ignoresSafeArea(edges: .bottom)
@@ -1271,6 +1299,7 @@ private struct ChatControllerView: UIViewControllerRepresentable {
     let showModel: OpenSheetAction
     let showSettings: OpenSheetAction
     let openChat: OpenChatAction
+    let openHome: OpenHomeAction
     let showComparison: (UUID) -> Void
     let showArticle: (ArticleRequest) -> Void
 
@@ -1280,6 +1309,7 @@ private struct ChatControllerView: UIViewControllerRepresentable {
         controller.onOpenSettings = { showSettings() }
         controller.onOpenArticle = { showArticle($0) }
         controller.onOpenChat = { openChat($0) }
+        controller.onOpenHome = { openHome($0) }
         controller.onShowComparison = { showComparison($0) }
         ref.controller = controller
         controller.onBeginTyping = { [conversation, engine] in engine.prepare(conversation) }

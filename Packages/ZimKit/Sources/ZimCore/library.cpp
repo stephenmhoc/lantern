@@ -154,6 +154,23 @@ struct Snapshot {
     // Used only under searchLock().
     mutable std::unique_ptr<zim::Searcher> searcher;
 
+    // One archive as a library of its own, with its own searcher, for a search of only that one.
+    // Kept, so typing a search opens its index once. Made and found under searchLock().
+    mutable std::map<std::string, std::shared_ptr<Snapshot>> alone;
+
+    std::shared_ptr<Snapshot> only(const std::string& id) const {
+        auto it = byId.find(id);
+        if (it == byId.end()) throw Error(kNotFound, "not_found", "The library has no source “" + id + "”.");
+        std::lock_guard<std::mutex> g(searchLock());
+        auto& one = alone[id];
+        if (!one) {
+            one = std::make_shared<Snapshot>();
+            for (auto& s : full) if (s == it->second) one->full.push_back(s);
+            for (auto& s : titles) if (s == it->second) one->titles.push_back(s);
+        }
+        return one;
+    }
+
     zim::Searcher* getSearcher() const {
         if (searcher || full.empty()) return searcher.get();
         std::vector<zim::Archive> archives;
@@ -535,8 +552,8 @@ std::shared_ptr<const Snapshot> Library::Impl::open(const std::string& folder, i
 
 Json Library::sources() const { return impl_->current()->json(); }
 
-Json Library::search(const std::string& query, int limit, int excerpt) const {
-    return impl_->withReopen([&] { return searchOnce(query, limit, excerpt); });
+Json Library::search(const std::string& query, int limit, int excerpt, const std::string& source) const {
+    return impl_->withReopen([&] { return searchOnce(query, limit, excerpt, source); });
 }
 
 Json Library::read(const std::string& id, const std::string* section, int length) const {
@@ -644,14 +661,16 @@ std::vector<Hit> ranked(const Snapshot* snap, const std::string& q) {
 
 } // namespace
 
-Json Library::searchOnce(const std::string& query, int limit, int excerpt) const {
+Json Library::searchOnce(const std::string& query, int limit, int excerpt, const std::string& source) const {
     auto t0 = Clock::now();
     std::string q = trimmedQuery(query);
     limit = std::clamp(limit, 1, 20);
     excerpt = std::clamp(excerpt, 50, 2000);
     auto snap = impl_->current();
     std::vector<std::string> qwords = words(q);
-    std::vector<Hit> candidates = ranked(snap.get(), q);
+    std::shared_ptr<Snapshot> one;
+    if (!source.empty()) one = snap->only(source);
+    std::vector<Hit> candidates = ranked(one ? one.get() : snap.get(), q);
 
     // 5. The first `limit`, each read for its excerpt: a section redirect stands for its article
     //    (and is dropped if that article is already in), and the excerpt comes from the clean text.
@@ -689,7 +708,7 @@ Json Library::searchOnce(const std::string& query, int limit, int excerpt) const
         out.push(r);
     }
     Json j = Json::object();
-    j.set("results", out).set("searched", snap->full.size() + snap->titles.size()).set("ms", msSince(t0));
+    j.set("results", out).set("searched", one ? one->full.size() + one->titles.size() : snap->full.size() + snap->titles.size()).set("ms", msSince(t0));
     return j;
 }
 

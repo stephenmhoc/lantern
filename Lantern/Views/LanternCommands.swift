@@ -39,7 +39,23 @@ struct OpenChatAction: Equatable {
     static func == (_: Self, _: Self) -> Bool { true }
 }
 
+/// What the new chat's page leads to.
+enum HomeDestination: Hashable {
+    case shelf(LibraryShelf)
+    case kept(KeptItem)
+    case allKept
+}
+
+/// Opens one of those. Set by `RootView`; always equal, like `OpenSheetAction`.
+struct OpenHomeAction: Equatable {
+    let action: (HomeDestination) -> Void
+    init(_ action: @escaping (HomeDestination) -> Void = { _ in }) { self.action = action }
+    func callAsFunction(_ d: HomeDestination) { action(d) }
+    static func == (_: Self, _: Self) -> Bool { true }
+}
+
 extension EnvironmentValues {
+    @Entry var openHome = OpenHomeAction()
     /// Opens the page that downloads this device's model.
     @Entry var showModel = OpenSheetAction()
     @Entry var showSettings = OpenSheetAction()

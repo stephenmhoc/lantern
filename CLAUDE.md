@@ -45,7 +45,8 @@ Apple Intelligence only names chats (`ChatTitler`).
   `AvailableModel`, `MacProblem`); `ModelCatalog` the Gemmas and their options; `ModelStore` their
   files; `Downloads` the one background session (`DownloadOwner`: the models and the packs);
   `LibraryStore` the library on this device (`LibraryPack.all`, checked and updated),
-  `KiwixCatalog` its newest editions, `LocalLibrary` ZimCore over them; `MacLink`/`MacLink+Models`/`BridgeAPI`/`MacPairing`/`Tailnet` the Macs; `WebSearcher`
+  `KiwixCatalog` its newest editions, `LocalLibrary` ZimCore over them, `LibraryShelf` its archives as
+  shelves (First Aid, not WikiMed) with articles to start from; `MacLink`/`MacLink+Models`/`BridgeAPI`/`MacPairing`/`Tailnet` the Macs; `WebSearcher`
   Tavily; `ChatTitler` titles.
 - `Lantern/Chat`: the chat screen, in UIKit (`ChatViewController`; `ChatScreen` at its end is the
   SwiftUI wrapper with the title and `ChatBanner`). `ComposerView` (one row, a
@@ -60,10 +61,14 @@ Apple Intelligence only names chats (`ChatTitler`).
   (a library article beside the chat, a sheet where it's narrow; the Mac away, the text the reply
   kept), `Attachments`, `ModelPicker` (`ModelButton`, the top bar's: iPhone's has the chat's title
   over the model; `ModelMenu`: the model's row, Think First, Search the Web, Search Your Library;
-  `MacModelItem`), `EmptyChatView` (the flame, "Ask anything" and the glow), `Palette` (its colours).
+  `MacModelItem`), `EmptyChatView` (the page Lantern opens on: the flame, "Ask anything" and the glow, then
+  up to four of the library's shelves and what was last kept; only the flame with neither, or over the
+  keyboard), `UsedSentences` (which of an article's sentences the answer used, for the reader to mark),
+  `Palette` (its colours).
   The look is "Clear, lit": a white or black page, the glow only on a new chat, amber for what's
   yours or can act, neutral cards for the rest.
-- `Lantern/Data`: `Conversation` (the one stored model) and `ChatStore` (its container).
+- `Lantern/Data`: `Conversation` (the one stored model), `ChatStore` (its container) and `Kept`
+  (kept answers and articles).
 - `Lantern/Compare`: `CompareView`, two answers side by side with Continue With.
 - `Lantern/Views`: `RootView` (one window, one `NavigationSplitView`: the chats and the open chat side
   by side on iPad and the Mac, one behind the other on iPhone, which opens on the chat
@@ -71,7 +76,8 @@ Apple Intelligence only names chats (`ChatTitler`).
   `.sidebar` list with its own selection, title, `.searchable`, sidebar and back buttons, Settings as
   a gear at the top right with the system's badge, and on iPhone New Chat beside the search field (before iOS 26 the badge is
   in the symbol, and New Chat is at the bottom with search at the top);
-  no drawer, header, row highlight or pill of our own. Rename and Delete by swipe or menu; New Chat,
+  no drawer, header, row highlight or pill of our own. Over the chats are Library and Kept
+  (`SidebarPage`), which open in the chat's place (`LibraryPage`). Rename and Delete by swipe or menu; New Chat,
   a plain glass `square.and.pencil`, is the chat's top bar's one trailing item, at the far right
   always, on iPhone, iPad and the Mac; the
   Mac's title bar is below), `ModelsView`
@@ -134,8 +140,8 @@ scripts/e2e.sh --mac    # the paired Mac, if the simulator is paired
 ```
 
 Debug launch arguments (`DebugLaunch.swift`): `-model e2b|e4b`, `-seedChats`,
-`-ui welcome|modelpage|settings|general|mac|othermac|pairsheet|personalization|sidebar|sidebarhidden|sidebarstress|sidebarframes|search:<text>|find|chat|chathidden|picker|compare|comparepicker|article|answermenu|composer|composerstop|newtyping|modelclick|open|ask|pairlink`
-(`open -open <title>`, `ask -ask <text> [-mac]`, `pairlink -link <url>`; `article` with `-libraryState ready`, or `-open <title>` for a real one; `modelpage` is Models, `mac` Connections; `pairsheet` (the Mac) opens Connections › Another Mac and presents the pairing sheet for a typed code; `sidebarstress` hides and shows the sidebar 40 times, resizing and changing chats, and prints `STRESS done`;
+`-ui welcome|modelpage|settings|general|mac|othermac|pairsheet|personalization|sidebar|sidebarhidden|sidebarstress|sidebarframes|search:<text>|find|chat|chathidden|picker|compare|comparepicker|article|librarypage|keptpage|shelf|shelfarticle|shelves|answermenu|composer|composerstop|newtyping|modelclick|open|ask|pairlink`
+(`open -open <title>`, `ask -ask <text> [-mac]`, `pairlink -link <url>`; `article` with `-libraryState ready`, or `-open <title>` for a real one; `shelves` opens every shelf's starting articles in the real library and prints `SHELF PASS|FAIL`: run it when a pack's edition or `LibraryShelf` changes; `modelpage` is Models, `mac` Connections; `pairsheet` (the Mac) opens Connections › Another Mac and presents the pairing sheet for a typed code; `sidebarstress` hides and shows the sidebar 40 times, resizing and changing chats, and prints `STRESS done`;
 `sidebarframes` (the Mac) opens a chat, then hides and shows the sidebar once with the title bar's
 sidebar button, printing it every 5 ms as `FRAME` lines and ends with `FRAME check PASS|FAIL` (one view, one place ±0.5 pt, opaque), and
 `-frameshots <path>` saves the window as drawn mid-animation;
@@ -275,6 +281,11 @@ DEVELOPER_ID_CERT_PASSWORD and SPARKLE_PRIVATE_KEY.
   decided by the odds of its first token (`LlamaModel.lookupOdds`), not left to sampling. The lookup is stored
   with `passages` set and rendered back like any other. The sidebar's search finds articles too.
   After any change to it: `scripts/device-library-eval.sh`.
+- **Kept** is a date on the exact answer (`StoredMessage.kept`, `ReplyVersion.kept`), so it stays with
+  that version through Try Again and Compare, and syncs with the chat. `Conversation.pinned` says a chat
+  has one, so listing them doesn't read every chat. It never reaches the model. Articles are kept per
+  device (`KeptArticles`, UserDefaults), as each has its own library.
+- **US guides and US words first** where there's a choice ("Acetaminophen (paracetamol)").
 - **The library on a Mac** (2.2): Settings › Library picks a folder of ZIM files on the
   serving Mac; the bridge runs `lantern-zim` on it (one archive per `Name`, newest; the folder is
   only ever read) and serves `/lantern/v1/library/search|read`. The Mac's models are offered

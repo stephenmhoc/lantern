@@ -135,6 +135,8 @@ struct ModelLook: Equatable {
 /// saying what `ModelButton` does, and opens the same menu from it.
 struct MacModelItem: View {
     let conversation: Conversation
+    /// Library or Kept is open in the chat's place: the menu's switches would be a chat's that isn't there.
+    let isAway: Bool
     let bar: MacTitleBar
     @Environment(Engine.self) private var engine
     @Environment(\.showModel) private var showModel
@@ -144,7 +146,7 @@ struct MacModelItem: View {
     var body: some View {
         Color.clear
             .onChange(of: ModelLook(conversation, engine: engine), initial: true) { _, look in bar.show(look) }
-            .onChange(of: engine.running == conversation.persistentModelID, initial: true) { _, answering in bar.isAnswering = answering }
+            .onChange(of: isAway || engine.running == conversation.persistentModelID, initial: true) { _, off in bar.isDimmed = off }
             .onChange(of: conversation.persistentModelID, initial: true) {
                 bar.modelMenu?.dismiss(animated: true)  // it's the last chat's
                 bar.openModel = open

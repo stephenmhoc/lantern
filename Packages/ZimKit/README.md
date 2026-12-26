@@ -35,7 +35,7 @@ devices; iPhone and iPad will link ZimCore directly.
 | `ping` | none | `{}` |
 | `open` | `{"folder": "/Users/…/Offline", "settle": 60}` | the **library** (below). Lists the folder's top-level `*.zim` again: archives already open with the same path, device, inode, size and mtime are kept, new ones opened, gone ones dropped. A file modified less than `settle` seconds ago (default 60; 0 to take everything) isn't opened: it's in `waiting`; one dated in the future has settled. A folder missing or refused closes every archive before the error (then `search`/`read` are `not_open` until an `open` works). Safe while searches run (they finish on the library they started with). Call it at start and for every recheck. |
 | `sources` | none | the library from the last `open` (no rescan) |
-| `search` | `{"query": "frostbite treatment", "limit": 5, "excerpt": 500}` | `{"results": [{"id", "title", "source", "source_id", "excerpt", "score"}], "searched": 11, "ms": 23}` |
+| `search` | `{"query": "frostbite treatment", "limit": 5, "excerpt": 500}`; with `"source": "<id>"`, only that archive | `{"results": [{"id", "title", "source", "source_id", "excerpt", "score"}], "searched": 11, "ms": 23}` |
 | `read` | `{"id": "wikipedia_en_medicine/Frostbite", "section": "Treatment", "length": 8000}` | `{"id", "title", "source", "source_id", "text", "sections": ["Signs and symptoms", …], "section": "Treatment", "section_found": true, "total": 26782}` |
 | `health` | none | `{"ok": true, "version": "1.0.0", "libzim": "9.8.2", "folder": "/…" or null, "open": 12, "rss": 41943040, "uptime": 812, "busy": 0}` |
 

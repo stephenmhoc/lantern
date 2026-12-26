@@ -18,6 +18,8 @@ struct ArticleRequest: Identifiable, Hashable {
     var excerpt: String?
     /// Whether `excerpt` is passages from around the article, which are marked in it.
     var isPassages = false
+    /// The answer it was read for, whose sentences are marked in the article (`UsedSentences`).
+    var answer: String?
 
     /// "Wikipedia, in your library".
     var place: String { source.isEmpty ? "In your library" : "\(source), in your library" }
@@ -39,13 +41,27 @@ extension ArticleRequest {
 /// a wide iPad, a sheet on iPhone. With neither to hand, the part of it the reply kept.
 struct ArticleReader: View {
     let article: ArticleRequest
-    /// In a sheet the title sits between the buttons; beside the chat they're together at the left.
-    var inSheet = false
+    var place = Place.beside
+    /// iPad, pushed: New Chat after the article's own buttons, at the far right.
+    var newChat: (() -> Void)?
     let close: () -> Void
     @Environment(Engine.self) private var engine
     @State private var state = Loading.loading
     @State private var finder = ArticleText.Finder()
     @State private var attempt = 0
+    @State private var kept = KeptArticles.shared
+
+    /// Where it is, which its header follows.
+    enum Place: Equatable {
+        /// Beside the chat: its buttons are together at the left.
+        case beside
+        /// In a sheet of its own: the title sits between them.
+        case sheet
+        /// Pushed from the page named: the system's bar has the buttons (the Mac draws a row).
+        case pushed(from: String)
+    }
+
+    private var inSheet: Bool { place == .sheet }
 
     private struct Load: Equatable {
         let article: ArticleRequest
@@ -86,34 +102,63 @@ struct ArticleReader: View {
         .accessibilityAction(.escape, close)
     }
 
-    private var header: some View {
-        ZStack {
-            if inSheet { Text("Article").font(.headline) }
-            HStack(spacing: 4) {
-                if inSheet {
-                    button("Find in Article", "magnifyingglass") { finder.find() }.disabled(!hasText)
-                    Spacer()
-                    button("Close", "xmark", action: close)
-                } else {
-                    button("Close Article", "xmark", action: close)
-                    button("Find in Article", "magnifyingglass") { finder.find() }.disabled(!hasText)
-                    Spacer()
+    @ViewBuilder private var header: some View {
+        if case .pushed(let page) = place {
+            #if targetEnvironment(macCatalyst)
+            PushedHeader(title: "", back: page, action: close) {
+                keepButton
+                button("Find in Article", "magnifyingglass") { finder.find() }.disabled(!hasText)
+            }
+            #else
+            Color.clear.frame(height: 0).toolbar {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button("Find in Article", systemImage: "magnifyingglass") { finder.find() }.disabled(!hasText)
+                    Button(isKept ? "Remove from Kept" : "Keep", systemImage: isKept ? "bookmark.fill" : "bookmark") { kept.toggle(article) }
+                        .disabled(!hasText && !isKept)
+                        .tint(isKept ? Color(uiColor: GlowView.amber) : nil)
+                }
+                NewChatItem(newChat: newChat)
+            }
+            #endif
+        } else {
+            ZStack {
+                if inSheet { Text("Article").font(.headline) }
+                HStack(spacing: inSheet ? 8 : 4) {
+                    if inSheet {
+                        button("Find in Article", "magnifyingglass") { finder.find() }.disabled(!hasText)
+                        keepButton
+                        Spacer()
+                        button("Close", "xmark", action: close)
+                    } else {
+                        button("Close Article", "xmark", action: close)
+                        button("Find in Article", "magnifyingglass") { finder.find() }.disabled(!hasText)
+                        keepButton
+                        Spacer()
+                    }
                 }
             }
+            .padding(.horizontal, inSheet ? 16 : 10)
+            .frame(height: Device.isMac ? 44 : inSheet ? 68 : 52)
         }
-        .padding(.horizontal, inSheet ? 16 : 10)
-        .frame(height: Device.isMac ? 44 : inSheet ? 68 : 52)
+    }
+
+    private var isKept: Bool { kept.contains(article.id) }
+
+    private var keepButton: some View {
+        button(isKept ? "Remove from Kept" : "Keep", isKept ? "bookmark.fill" : "bookmark",
+               color: isKept ? Color(uiColor: GlowView.amber) : Color(.label)) { kept.toggle(article) }
+            .disabled(!hasText && !isKept)
     }
 
     private var hasText: Bool {
         switch state { case .shown, .excerpt: true; default: false }
     }
 
-    private func button(_ title: String, _ symbol: String, action: @escaping () -> Void) -> some View {
+    private func button(_ title: String, _ symbol: String, color: Color = Color(.label), action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
                 .font(.system(size: Device.isMac ? 14 : 17, weight: Device.isMac ? .regular : .medium))
-                .foregroundStyle(Color(.label))
+                .foregroundStyle(color)
                 .frame(width: Device.isMac ? 30 : 44, height: Device.isMac ? 30 : 44)
                 .background { if inSheet, !Device.isMac { Circle().fill(Color(.tertiarySystemFill)) } }
                 .contentShape(.circle)
@@ -261,13 +306,14 @@ private struct ArticleText: UIViewRepresentable {
             return name.localizedCaseInsensitiveContains(section) || section.localizedCaseInsensitiveContains(name)
         }
         let body = UIFont.preferredFont(forTextStyle: .body)
-        // The passages the answer was written from are marked, and it opens at the first of them.
-        // (One may be part of a long paragraph, or cut short with an ellipsis.)
-        let marked = article.isPassages && note == nil
-            ? (article.excerpt ?? "").components(separatedBy: "\n")
-                .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "…").union(.whitespaces)) }
-                .filter { !$0.hasPrefix("#") && $0.count > 24 }
-            : []
+        // The sentences the answer used are marked, and it opens at the first of them; with none
+        // to tell, at the first passage the model was given, unmarked. (A passage may be part of a
+        // long paragraph, or cut short with an ellipsis.)
+        let passages = article.isPassages && note == nil ? article.excerpt ?? "" : ""
+        let marked = passages.isEmpty ? [] : UsedSentences.find(in: passages, answer: article.answer ?? "")
+        let first = marked.isEmpty ? passages.components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "…- ").union(.whitespaces)) }
+            .first { !$0.hasPrefix("#") && $0.count > 24 } : nil
         var heading: Int?
         add(article.title, UIFont.preferredFont(forTextStyle: .title1).bold(), after: 4)
         add(article.place, .preferredFont(forTextStyle: .subheadline), .quietLabel, after: 12)
@@ -292,10 +338,10 @@ private struct ArticleText: UIViewRepresentable {
                 } else {
                     add(line, body)
                 }
-                let shown = (out.string as NSString).substring(from: start) as NSString
-                for passage in marked where line.contains(passage) {
-                    // As shown: a list's "- " is a bullet.
-                    let range = shown.range(of: passage.hasPrefix("- ") ? String(passage.dropFirst(2)) : passage)
+                if target == nil, let first, line.contains(first) { target = heading ?? start }
+                for sentence in marked where line.contains(sentence) {
+                    let shown = out.mutableString.substring(from: start) as NSString
+                    let range = shown.range(of: sentence)
                     guard range.location != NSNotFound else { continue }
                     if target == nil { target = heading ?? start }
                     out.addAttribute(.backgroundColor, value: UIColor.passage, range: NSRange(location: start + range.location, length: range.length))

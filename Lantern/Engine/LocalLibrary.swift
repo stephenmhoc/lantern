@@ -58,9 +58,11 @@ nonisolated final class LocalLibrary: Sendable {
         return lookup
     }
 
-    /// The best articles for words someone typed.
-    func search(_ query: String, limit: Int) async -> [LibraryLookup.Result] {
-        let answer = await run { Self.decode(BridgeAPI.LibrarySearchAnswer.self, zk_search($0.library, query, Int32(limit), 120)) }
+    /// The best articles for words someone typed, in one archive or (`source` nil) all of them.
+    func search(_ query: String, source: String? = nil, limit: Int) async -> [LibraryLookup.Result] {
+        struct Search: Encodable { let query: String, source: String?, limit: Int, excerpt = 120 }
+        guard let asked = try? JSONEncoder().encode(Search(query: query, source: source, limit: limit)) else { return [] }
+        let answer = await run { Self.decode(BridgeAPI.LibrarySearchAnswer.self, zk_call($0.library, "search", String(decoding: asked, as: UTF8.self))) }
         return (answer ?? nil)?.results.filter { !$0.title.contains("(disambiguation)") }
             .map { .init(id: $0.id, title: $0.title, source: $0.source ?? "", excerpt: $0.excerpt ?? "") } ?? []
     }

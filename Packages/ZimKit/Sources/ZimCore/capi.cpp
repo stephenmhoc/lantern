@@ -50,7 +50,7 @@ Json call(Library& library, const std::string& method, const Json& params) {
     if (method == "open") return library.open(stringParam(params, "folder", true), intParam(params, "settle", 60));
     if (method == "sources") return library.sources();
     if (method == "search")
-        return library.search(stringParam(params, "query", true), intParam(params, "limit", 5), intParam(params, "excerpt", 500));
+        return library.search(stringParam(params, "query", true), intParam(params, "limit", 5), intParam(params, "excerpt", 500), stringParam(params, "source", false));
     if (method == "passages") return library.passages(stringParam(params, "query", true), stringParam(params, "question", false), intParam(params, "length", 4000));
     if (method == "read") {
         int length = intParam(params, "length", intParam(params, "max", 8000));
