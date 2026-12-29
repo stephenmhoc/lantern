@@ -6,11 +6,14 @@
 #   scripts/e2e.sh          this device's model (Gemma 4 E2B: the simulator runs it on the CPU)
 #   scripts/e2e.sh --mac    the paired Mac instead (the simulator must already be paired)
 #
-# Needs a booted simulator (E2E_DEVICE, default "booted") and, for the on-device run, the E2B
-# files in Models/ (weights, drafter, projector), which are cloned into the app's Documents.
+# Runs in the simulator E2E_DEVICE (a UDID), or this session's own where there's `simlease`, which keeps
+# sessions that share a Mac off each other's, or else the first booted one. The on-device run also needs the
+# E2B files in Models/ (weights, drafter, projector), which are cloned into the app's Documents.
 set -e
 cd "$(dirname "$0")/.."
-DEVICE=${E2E_DEVICE:-booted}
+DEVICE=${E2E_DEVICE:-}
+if [ -z "$DEVICE" ] && command -v simlease >/dev/null; then DEVICE=$(simlease get); fi
+DEVICE=${DEVICE:-booted}
 APP=com.merimerimeri.Lantern
 ARGS="-e2e -model e2b"
 [ "$1" = "--mac" ] && ARGS="$ARGS -mac"

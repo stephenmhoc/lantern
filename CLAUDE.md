@@ -134,9 +134,9 @@ cd Packages/LlamaKit && swift build -c release
 # 1b. Can the Gemmas use the library? 92 questions (library-questions.json) through the app's search.
 scripts/device-library-eval.sh <folder of the packs' .zim files> [E2B|E4B]
 
-# 2. The app, in the booted simulator: ask, answer, retry, reopen, follow up. Prints E2E PASS/FAIL.
+# 2. The app, in this session's own simulator (`simlease`; or E2E_DEVICE=<UDID>): ask, answer, retry, reopen, follow up. Prints E2E PASS/FAIL.
 scripts/e2e.sh          # this device's model (E2B files cloned from Models/)
-scripts/e2e.sh --mac    # the paired Mac, if the simulator is paired
+scripts/e2e.sh --mac    # the paired Mac, if that simulator is paired (a new session's isn't)
 ```
 
 Debug launch arguments (`DebugLaunch.swift`): `-model e2b|e4b`, `-seedChats`,

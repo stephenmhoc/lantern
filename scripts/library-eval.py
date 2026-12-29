@@ -18,8 +18,8 @@ model looks something up, gets results, and answers within 4 rounds.
 
 The tools come from the app itself, so the eval can't drift from it: a Debug build launched with
 -dumpTools prints them (BridgeAPI.dumpToolsIfAsked). Either pass that output (--tools FILE) or let
-the script launch the app in the booted simulator (--dump; the Debug app must be installed there,
-as scripts/e2e.sh leaves it).
+the script launch the app in the simulator scripts/e2e.sh uses (--dump; the Debug app must be
+installed there, as that script leaves it).
 
   scripts/library-eval.py --dump [--base http://127.0.0.1:8000] [--model ID]
       [--sources "MDWiki Medical Encyclopedia|WikiMed Medical Encyclopedia|…"]
@@ -34,6 +34,7 @@ import argparse
 import http.client
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -63,15 +64,23 @@ LOOKUP_LIMIT = 5  # LibraryLookup.lookupLimit
 CAP_TEXT = "That's as many lookups as one answer can make."
 
 
+def simulator():
+    """The one scripts/e2e.sh uses: E2E_DEVICE, or this session's own from simlease, or the booted one."""
+    device = os.environ.get("E2E_DEVICE")
+    if not device and shutil.which("simlease"):
+        device = subprocess.run(["simlease", "get"], stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
+    return device or "booted"
+
+
 def dump_tools(sources):
-    args = ["xcrun", "simctl", "launch", "--console-pty", "booted", "com.merimerimeri.Lantern", "-dumpTools"]
+    args = ["xcrun", "simctl", "launch", "--console-pty", simulator(), "com.merimerimeri.Lantern", "-dumpTools"]
     if sources:
         args.append(sources)
     out = subprocess.run(args, capture_output=True, text=True, timeout=120).stdout
     for line in out.splitlines():
         if line.startswith("TOOLS "):
             return json.loads(line[6:])
-    sys.exit("library-eval: the app printed no TOOLS line (is the Debug build installed in the booted simulator?)")
+    sys.exit("library-eval: the app printed no TOOLS line (is the Debug build installed in the simulator? scripts/e2e.sh does it)")
 
 
 def chat(base, model, messages, tools, effort):
@@ -207,7 +216,7 @@ def main():
     ap.add_argument("--base", default="http://127.0.0.1:8000", help="the OpenAI-compatible server (default Splash's dev port)")
     ap.add_argument("--model", help="the model id (default: the first the server lists)")
     ap.add_argument("--tools", help="a file with the app's -dumpTools output (the JSON, or the TOOLS line)")
-    ap.add_argument("--dump", action="store_true", help="get the tools from the Debug app in the booted simulator")
+    ap.add_argument("--dump", action="store_true", help="get the tools from the Debug app in the simulator")
     ap.add_argument("--sources", help="the library's source titles in search order, separated by |, for --dump")
     ap.add_argument("--socket", help="a bridge's admin.sock with a ready library, for the full loop")
     ap.add_argument("--efforts", default="minimal,high", help="reasoning_effort values to try (Splash's own: minimal, high)")
