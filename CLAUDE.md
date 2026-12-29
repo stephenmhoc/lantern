@@ -76,8 +76,8 @@ Apple Intelligence only names chats (`ChatTitler`).
   `.sidebar` list with its own selection, title, `.searchable`, sidebar and back buttons, Settings as
   a gear at the top right with the system's badge, and on iPhone New Chat beside the search field (before iOS 26 the badge is
   in the symbol, and New Chat is at the bottom with search at the top);
-  no drawer, header, row highlight or pill of our own. Over the chats are Library and Kept
-  (`SidebarPage`), which open in the chat's place (`LibraryPage`). Rename and Delete by swipe or menu; New Chat,
+  no drawer, header, row highlight or pill of our own. Over the chats are Get Ready (iPhone and
+  iPad: `GetReadyView`), Library and Kept (`SidebarPage`), which open in the chat's place (`LibraryPage`). Rename and Delete by swipe or menu; New Chat,
   a plain glass `square.and.pencil`, is the chat's top bar's one trailing item, at the far right
   always, on iPhone, iPad and the Mac; the
   Mac's title bar is below), `ModelsView`
@@ -140,13 +140,14 @@ scripts/e2e.sh --mac    # the paired Mac, if that simulator is paired (a new ses
 ```
 
 Debug launch arguments (`DebugLaunch.swift`): `-model e2b|e4b`, `-seedChats`,
-`-ui welcome|modelpage|settings|general|mac|othermac|pairsheet|personalization|sidebar|sidebarhidden|sidebarstress|sidebarframes|search:<text>|find|chat|chathidden|picker|compare|comparepicker|article|librarypage|keptpage|shelf|shelfarticle|shelves|answermenu|composer|composerstop|newtyping|modelclick|open|ask|pairlink`
+`-ui welcome|modelpage|settings|general|mac|othermac|pairsheet|personalization|sidebar|sidebarhidden|sidebarstress|sidebarframes|search:<text>|find|chat|chathidden|picker|compare|comparepicker|article|getready|offlinetest|librarypage|keptpage|shelf|shelfarticle|shelves|answermenu|composer|composerstop|newtyping|modelclick|open|ask|pairlink`
 (`open -open <title>`, `ask -ask <text> [-mac]`, `pairlink -link <url>`; `article` with `-libraryState ready`, or `-open <title>` for a real one; `shelves` opens every shelf's starting articles in the real library and prints `SHELF PASS|FAIL`: run it when a pack's edition or `LibraryShelf` changes; `modelpage` is Models, `mac` Connections; `pairsheet` (the Mac) opens Connections › Another Mac and presents the pairing sheet for a typed code; `sidebarstress` hides and shows the sidebar 40 times, resizing and changing chats, and prints `STRESS done`;
 `sidebarframes` (the Mac) opens a chat, then hides and shows the sidebar once with the title bar's
 sidebar button, printing it every 5 ms as `FRAME` lines and ends with `FRAME check PASS|FAIL` (one view, one place ±0.5 pt, opaque), and
 `-frameshots <path>` saves the window as drawn mid-animation;
 `answermenu` opens and closes the last answer's ⋯ menu and prints `MENU` lines; `composer` types in the message box, `composerstop` shows its Stop),
 `-pack <pack or model id> [-packPause|-packCancel|-packWatch] [-packRemove]` (downloads it, or only watches, printing `PACK` lines), `-testflight`, `-initCloudSchema` (Debug; see the iCloud rule), `-e2e [-mac]` (`-mac` picks the Mac for the run), `-pairCode <code> [-pairAt host:port@fingerprint]`.
+`-offline` makes Get Ready's test take the device as offline (a simulator can't be).
 `-model` picks that Gemma for the run, not stored. The Mac also takes
 `-noBridge` (only the window: no helper registered, no iCloud; what an ad hoc signed build needs), `-ui pair`, `-freshMac` (Debug: unregisters the agent and forgets both pairings, as a first launch), `-light`/`-dark` and `-snapshot <path> [-snapshotDelay s]`
 (saves the windows and any sheet as PNGs, then quits). Launch the Mac app with
@@ -237,7 +238,7 @@ DEVELOPER_ID_CERT_PASSWORD and SPARKLE_PRIVATE_KEY.
   downloaded Gemma never silently stands in for another. Use `answeringMode`, not `mode`, to
   decide where a reply goes.
 - **A model not downloaded can't be picked.** Its row has one Download button; a finished
-  download never picks itself (the welcome's does).
+  download never picks itself (the welcome's and Get Ready's do).
 - **One model in memory per machine.** `Engine.load` frees another Gemma first; picking a Mac
   unloads the Gemma.
 - **A Mac's model is what it serves.** A device never asks a Mac for a model it isn't serving
@@ -281,6 +282,12 @@ DEVELOPER_ID_CERT_PASSWORD and SPARKLE_PRIVATE_KEY.
   decided by the odds of its first token (`LlamaModel.lookupOdds`), not left to sampling. The lookup is stored
   with `passages` set and rendered back like any other. The sidebar's search finds articles too.
   After any change to it: `scripts/device-library-eval.sh`.
+- **Get Ready** (`Readiness`; iPhone and iPad): three questions, then `ModelStore` and `LibraryStore`
+  download what they call for, on Wi‑Fi only, and the page says what's here, arriving or stopped. The
+  answers change the size and Read These First, never a prompt. The model it downloads is picked when it
+  arrives, unless a Mac answers. Try It Offline counts only an answer from this device with no
+  connection from start to end. It's the one place that speaks of outages; nothing of it on the new
+  chat's page.
 - **Kept** is a date on the exact answer (`StoredMessage.kept`, `ReplyVersion.kept`), so it stays with
   that version through Try Again and Compare, and syncs with the chat. `Conversation.pinned` says a chat
   has one, so listing them doesn't read every chat. It never reaches the model. Articles are kept per
@@ -326,7 +333,7 @@ DEVELOPER_ID_CERT_PASSWORD and SPARKLE_PRIVATE_KEY.
   properties with defaults; unused ones stay, like `pinned` and the old timings). Never name a
   stored property after an NSManagedObject key (`updated`, `deleted`…).
 - **`Conversation.stateID` never changes** once set.
-- **The system prompt is neutral**: no disaster framing in the prompt or copy.
+- **The system prompt is neutral**: no disaster framing in the prompt, or in copy outside Get Ready.
 - **Offline first.** Nothing may need the network to launch or to open an existing chat.
 - **The only `lantern://` link is `pair`** (`PairOffer`), from the Mac's QR code. One opened from
   outside the app asks first (`PairingSheet.asksFirst`): anyone can make one.

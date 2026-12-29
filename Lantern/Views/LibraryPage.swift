@@ -7,9 +7,16 @@ import SwiftUI
 /// The sidebar's pages, in the chat's place while they're open.
 enum SidebarPage: Hashable {
     case library, kept
+    #if !targetEnvironment(macCatalyst)
+    /// Get Ready, for the model and guides an iPhone or iPad keeps (`GetReadyView`).
+    case ready
+    #endif
 
     var title: String {
         switch self {
+        #if !targetEnvironment(macCatalyst)
+        case .ready: "Get Ready"
+        #endif
         case .library: "Library"
         case .kept: "Kept"
         }
@@ -21,11 +28,17 @@ enum LibraryStep: Hashable {
     case shelf(LibraryShelf)
     /// `from`: the page it was opened on, for the Mac's back button.
     case article(ArticleRequest, from: String)
+    #if !targetEnvironment(macCatalyst)
+    case offlineTest
+    #endif
 
     var title: String {
         switch self {
         case .shelf(let shelf): shelf.title
         case .article(let article, _): article.title
+        #if !targetEnvironment(macCatalyst)
+        case .offlineTest: "Try It Offline"
+        #endif
         }
     }
 }
@@ -38,6 +51,8 @@ struct SidebarPageView: View {
     let openAnswer: (Conversation, UUID, Int?) -> Void
     /// Asks a new chat.
     let ask: (String) -> Void
+    /// Asks a new chat, as Get Ready's test.
+    let test: (String) -> Void
     /// iPad: New Chat, at the far right as in a chat. (The Mac's is in its title bar, iPhone's beside the chats.)
     let newChat: (() -> Void)?
 
@@ -46,6 +61,9 @@ struct SidebarPageView: View {
             Group {
                 switch page {
                 case .library: ShelvesView(ask: ask) { path.append($0) }
+                #if !targetEnvironment(macCatalyst)
+                case .ready: GetReadyView { path.append($0) }
+                #endif
                 case .kept: KeptView(openAnswer: openAnswer) { path.append(.article($0, from: page.title)) }
                 }
             }
@@ -53,6 +71,12 @@ struct SidebarPageView: View {
             .toolbar { NewChatItem(newChat: newChat) }
             .navigationDestination(for: LibraryStep.self) { step in
                 switch step {
+                #if !targetEnvironment(macCatalyst)
+                case .offlineTest:
+                    OfflineTestView(ask: test)
+                        .modifier(PageTitle(title: step.title, back: page.title, pop: pop))
+                        .toolbar { NewChatItem(newChat: newChat) }
+                #endif
                 case .shelf(let shelf):
                     ShelfView(shelf: shelf, ask: ask) { path.append(.article($0, from: shelf.title)) }
                         .modifier(PageTitle(title: shelf.title, back: page.title, pop: pop))
@@ -302,7 +326,7 @@ private struct ArticleSearch<Browse: View>: View {
     }
 }
 
-private struct Chevron: View {
+struct Chevron: View {
     var body: some View {
         Image(systemName: "chevron.forward").font(.footnote.weight(.semibold)).foregroundStyle(Color(.tertiaryLabel)).accessibilityHidden(true)
     }

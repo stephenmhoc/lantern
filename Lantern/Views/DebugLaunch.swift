@@ -25,6 +25,7 @@ import UIKit
 ///   title bar's sidebar button, printing its view, x and opacity and the chat's x every 5 ms
 ///   (`FRAME` lines), ends with `FRAME check PASS|FAIL`, and with
 ///   `-frameshots <path>` saves the window as drawn mid-animation.
+/// - `-ui getready|offlinetest` opens Get Ready or its test (`-offline`: as if there were no connection).
 /// - `-ui librarypage|keptpage` opens the sidebar's Library or Kept; `shelf` a shelf as the new chat's
 ///   page does (`-open <its title>`), `shelfarticle` its first article; `shelves` checks them all.
 /// - `-ui library` opens Settings › Library; `-ui librarychat` the seeded chat whose answer looked
@@ -151,6 +152,10 @@ enum DebugLaunch {
             case "library": hooks.settings(.library)
             case "librarypage": hooks.page(.library, [])
             case "keptpage": hooks.page(.kept, [])
+            #if !targetEnvironment(macCatalyst)
+            case "getready": hooks.page(.ready, [])
+            case "offlinetest": hooks.page(.ready, [.offlineTest])
+            #endif
             case "shelf", "shelfarticle":
                 // `-open <title>`: that shelf, as the new chat's page opens it (the first otherwise).
                 let engine = hooks.engine
@@ -240,6 +245,16 @@ enum DebugLaunch {
                 }
             }
         }
+        #if !targetEnvironment(macCatalyst)
+        for article in Readiness.allReading {
+            let read = await engine.article(article.id)
+            if read.error != nil || (read.text ?? "").count < 400 {
+                missing += 1
+                print("SHELF missing: Get Ready, \(article.title) (\(article.id))")
+            }
+        }
+        print("SHELF Get Ready \(Readiness.allReading.count)")
+        #endif
         print("SHELF \(shelves.isEmpty || missing > 0 ? "FAIL" : "PASS"): \(shelves.map { "\($0.title) \($0.topics.count)" }.joined(separator: ", "))")
     }
 

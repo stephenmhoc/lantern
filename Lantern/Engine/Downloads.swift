@@ -34,15 +34,24 @@ final class Downloads: NSObject {
 
     /// Every file that's on its way or stopped part-way.
     private(set) var states: [String: State] = [:]
-    /// Bytes so far, per file. Changes many times a second while one is arriving.
+    /// Bytes so far, per file. Changes a few times a second while one is arriving.
     private(set) var received: [String: Int64] = [:]
 
     /// Whether the network is one that isn't metered.
     private(set) var freeNetwork = false
     /// Whether there is one, and it's cellular, a hotspot or in Low Data Mode.
     private(set) var metered = false
+    /// Whether there's known to be none, and how many times one has been seen: it may come and go.
+    private(set) var offline = false
+    @ObservationIgnored private(set) var connections = 0
     /// Whether the downloads that kept going while the app was closed have been looked up.
     private(set) var isKnown = false
+
+    /// Files that wait for Wi‑Fi. One carried on with keeps the networks it was first allowed:
+    /// they're part of what was saved of it.
+    private(set) var freeOnly = Set(UserDefaults.standard.stringArray(forKey: "downloads.freeOnly") ?? []) {
+        didSet { UserDefaults.standard.set(Array(freeOnly), forKey: "downloads.freeOnly") }
+    }
 
     @ObservationIgnored private let monitor = NWPathMonitor()
     @ObservationIgnored private var tasks: [String: URLSessionDownloadTask] = [:]
@@ -54,6 +63,8 @@ final class Downloads: NSObject {
     @ObservationIgnored private var wanted: [String: Request] = [:]
     /// Started from saved data: if that turns out to be no use, they start over, once.
     @ObservationIgnored private var resumed: [String: Request] = [:]
+    /// When each file's `received` last changed: a few times a second is enough to draw.
+    @ObservationIgnored private var counted: [String: Date] = [:]
     @ObservationIgnored private var eventsDone = false
     @ObservationIgnored private var waiting: [CheckedContinuation<Void, Never>] = []
 
@@ -106,6 +117,8 @@ final class Downloads: NSObject {
                 guard let self else { return }
                 let free = path.status == .satisfied && !path.isExpensive && !path.isConstrained
                 let metered = path.status == .satisfied && !free
+                if path.status == .satisfied { self.connections += 1 }
+                if self.offline != (path.status != .satisfied) { self.offline.toggle() }
                 if metered != self.metered { self.metered = metered }
                 guard free != self.freeNetwork else { return }
                 self.freeNetwork = free
@@ -120,6 +133,9 @@ final class Downloads: NSObject {
     private func isWanted(_ task: URLSessionTask, _ name: String) -> Bool {
         tasks[name] === task || (tasks[name] == nil && !ended.contains(task.taskIdentifier))
     }
+
+    /// Whether `name` is on its way, or stopped part-way, and was allowed cellular data.
+    func mayUseCellular(_ name: String) -> Bool { states[name] != nil && (received[name] ?? 0) > 0 && !freeOnly.contains(name) }
 
     func isActive(_ name: String) -> Bool { states[name] == .running || states[name] == .pausing }
 
@@ -141,6 +157,7 @@ final class Downloads: NSObject {
             http.allowsExpensiveNetworkAccess = request.cellular
             http.allowsConstrainedNetworkAccess = request.cellular
             task = session.downloadTask(with: http)
+            if request.cellular { freeOnly.remove(name) } else { freeOnly.insert(name) }
         }
         Self.forget(name)
         task.taskDescription = name
@@ -244,6 +261,8 @@ extension Downloads: URLSessionDownloadDelegate {
         MainActor.assumeIsolated {
             guard tasks[name] === downloadTask else { return }
             resumed[name] = nil  // the saved data was good
+            guard received[name] == nil || Date.now.timeIntervalSince(counted[name] ?? .distantPast) > 0.25 else { return }
+            counted[name] = .now
             received[name] = written
         }
     }

@@ -144,7 +144,7 @@ struct RootView: View {
         case .article(let article):
             ArticleReader(article: article, place: .sheet) { sheet = nil }.presentationSizing(.page)
         case .shelf(let shelf):
-            ShelfSheet(shelf: shelf, ask: ask)
+            ShelfSheet(shelf: shelf, ask: { ask($0) })
         }
     }
 
@@ -222,7 +222,7 @@ struct RootView: View {
     }
 
     private func pageView(_ page: SidebarPage) -> some View {
-        SidebarPageView(page: page, path: $pagePath, openAnswer: { openAnswer(in: $0, message: $1, version: $2) }, ask: ask,
+        SidebarPageView(page: page, path: $pagePath, openAnswer: { openAnswer(in: $0, message: $1, version: $2) }, ask: { ask($0) }, test: testOffline,
                         newChat: isWide ? { newChat() } : nil)
             .id(page)
     }
@@ -279,6 +279,9 @@ struct RootView: View {
                 }
             } else {
                 Section {
+                    #if !targetEnvironment(macCatalyst)
+                    GetReadyLabel().tag(Item.page(.ready))
+                    #endif
                     pageRow(.library, "books.vertical")
                     pageRow(.kept, "bookmark")
                 } footer: {
@@ -530,6 +533,18 @@ struct RootView: View {
     private func ask(_ text: String) {
         guard !engine.isBusy else { return }
         engine.send(text, in: newChat())
+    }
+
+    /// Get Ready's question: with the library, whatever new chats start with, and not the web.
+    private func testOffline(_ question: String) {
+        #if !targetEnvironment(macCatalyst)
+        guard !engine.isBusy else { return }
+        let chat = newChat()
+        chat.librarySearch = LibraryStore.shared.isReady
+        chat.webSearch = false
+        engine.send(question, in: chat)
+        Readiness.shared.watch(chat, engine: engine)
+        #endif
     }
 
     // MARK: - Chats

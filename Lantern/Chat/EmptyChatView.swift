@@ -174,13 +174,15 @@ private struct HomePage: View {
 struct ShelfIcon: View {
     let symbol: String
     var size: CGFloat = 32
+    /// Grey for what isn't here yet.
+    var lit = true
 
     var body: some View {
         Image(systemName: symbol)
             .font(.system(size: size * 0.48, weight: .semibold))
-            .foregroundStyle(.black)
+            .foregroundStyle(lit ? .black : .secondary)
             .frame(width: size, height: size)
-            .background(Color(uiColor: GlowView.amber), in: .rect(cornerRadius: size * 0.27, style: .continuous))
+            .background(lit ? Color(uiColor: GlowView.amber) : Color(.tertiarySystemFill), in: .rect(cornerRadius: size * 0.27, style: .continuous))
             .accessibilityHidden(true)
     }
 }

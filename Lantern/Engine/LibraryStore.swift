@@ -153,6 +153,9 @@ final class LibraryStore: DownloadOwner {
         pending[pack.id].map { (downloads.received[$0.filename] ?? 0) > 0 } ?? false
     }
 
+    /// Whether what it carries on with may use cellular data.
+    func mayUseCellular(_ pack: LibraryPack) -> Bool { carriesOn(pack) && cellularAllowed.contains(pack.id) }
+
     /// Starts, or carries on with, a pack's download. An edition already here stays until the new
     /// one has been checked.
     func download(_ pack: LibraryPack, cellular: Bool) {

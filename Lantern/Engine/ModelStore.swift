@@ -73,6 +73,9 @@ final class ModelStore: DownloadOwner {
             return "The download didn't arrive intact."
         }
         fetchExtras()
+        #if !targetEnvironment(macCatalyst)
+        Readiness.shared.modelArrived()
+        #endif
         return nil
     }
 
@@ -124,6 +127,12 @@ final class ModelStore: DownloadOwner {
         return have > 0 || !states.isEmpty ? .paused(fraction) : .missing
     }
 
+    /// Whether `model`'s download may only use Wi‑Fi, and there's none.
+    func waitsForWiFi(_ model: CatalogModel) -> Bool {
+        let running = model.files.map(\.filename).filter { downloads.states[$0] == .running }
+        return !downloads.freeNetwork && !running.isEmpty && downloads.freeOnly.isSuperset(of: running)
+    }
+
     /// The offered Gemmas as Settings › Models lists them.
     var available: [AvailableModel] {
         let current = ModelSelection.shared.resolved
@@ -141,7 +150,8 @@ final class ModelStore: DownloadOwner {
     }
 
     /// Starts, or carries on, downloading whatever of `model` isn't here yet.
-    func download(_ model: CatalogModel) {
+    /// `cellular`: whether it may use cellular data; Get Ready's waits for Wi‑Fi.
+    func download(_ model: CatalogModel, cellular: Bool = true) {
         guard !Device.isMac else { return }
         failures[model.id] = nil
         let missing = model.files.filter { !done.contains($0.filename) && downloads.states[$0.filename] != .running }
@@ -151,7 +161,7 @@ final class ModelStore: DownloadOwner {
             failures[model.id] = "Not enough space. Free up \(short) and try again."
             return
         }
-        for file in missing { start(file) }
+        for file in missing { start(file, cellular: cellular) }
     }
 
     private func start(_ file: ModelFile, cellular: Bool = true) {
@@ -182,6 +192,9 @@ final class ModelStore: DownloadOwner {
     func cancelDownload(_ model: CatalogModel) {
         model.files.forEach { downloads.cancel($0.filename) }
         failures[model.id] = nil
+        #if !targetEnvironment(macCatalyst)
+        Readiness.shared.forgetPick(model)
+        #endif
         if !isDownloaded(model) {
             for file in model.files { try? FileManager.default.removeItem(at: url(for: file)) }
         }
